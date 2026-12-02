@@ -1,0 +1,518 @@
+import { createFakeApi, decodeCursorJson, jsonResponse, pullRequest, test, assert, workflowRun } from "./helpers";
+import { evaluateSettlement, pollChecksSettled } from "../src/ci_settled";
+
+const REPO = "example/playground";
+
+function runsRoute(runs: Array<Record<string, unknown>>) {
+  return {
+    match: (url: string) => url.includes("/actions/runs") && url.includes("head_sha="),
+    respond: () => jsonResponse({ total_count: runs.length, workflow_runs: runs }),
+  };
+}
+
+function repoRunsRoute(runs: Array<Record<string, unknown>>) {
+  return {
+    match: (url: string) => url.includes("/actions/runs"),
+    respond: () => jsonResponse({ total_count: runs.length, workflow_runs: runs }),
+  };
+}
+
+function pullRoute(pull: Record<string, unknown>) {
+  return { match: (url: string) => url.endsWith("/pulls/55"), respond: () => jsonResponse(pull) };
+}
+
+function evidence(overrides: Record<string, unknown> = {}) {
+  return {
+    runId: 9001,
+    workflowId: 77,
+    event: "pull_request",
+    attempt: 1,
+    headSha: "abcdef1234567890",
+    createdAt: "2026-12-02T10:00:00Z",
+    updatedAt: "2026-12-02T10:05:00Z",
+    status: "completed",
+    conclusion: "success",
+    name: "ci",
+    htmlUrl: null,
+    ...overrides,
+  };
+}
+
+test("evaluateSettlement: no runs stays quiet", () => {
+  assert.equal(
+    evaluateSettlement({ runs: [], expected: undefined, state: {}, nowMs: 0, timeoutMs: 1000 }),
+    null,
+  );
+});
+
+test("evaluateSettlement: first actionable failure flushes immediately", () => {
+  const outcome = evaluateSettlement({
+    runs: [evidence({ conclusion: "failure", status: "completed" })],
+    expected: [77],
+    state: {},
+    nowMs: Date.parse("2026-12-02T10:06:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.ok(outcome);
+  assert.equal(outcome!.phase, "first_failure");
+  assert.ok(outcome!.summary.includes("first failure"));
+  assert.ok(outcome!.summary.includes("1 failed"));
+});
+
+test("evaluateSettlement: unknown expected set only completes when all observed runs succeeded", () => {
+  const runs = [evidence({ conclusion: "success" }), evidence({ runId: 9002, workflowId: 78, name: "lint", conclusion: "success" })];
+  const complete = evaluateSettlement({
+    runs,
+    expected: undefined,
+    state: {},
+    nowMs: Date.parse("2026-12-02T10:06:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.ok(complete);
+  assert.equal(complete!.phase, "settled");
+  assert.ok(complete!.summary.includes("observed set only"));
+
+  const notComplete = evaluateSettlement({
+    runs: [evidence({ conclusion: "success" }), evidence({ runId: 9002, workflowId: 78, name: "lint", conclusion: "failure" })],
+    expected: undefined,
+    state: {},
+    nowMs: Date.parse("2026-12-02T10:06:00Z"),
+    timeoutMs: 3600_000,
+  });
+  // A failure with an unknown expected set is not a completion claim; without
+  // prior notification state it surfaces as first_failure instead.
+  assert.ok(notComplete);
+  assert.equal(notComplete!.phase, "first_failure");
+});
+
+test("evaluateSettlement: derived expected set requires every expected workflow", () => {
+  const runs = [evidence({ conclusion: "success" })];
+  const outcome = evaluateSettlement({
+    runs,
+    expected: [77, 78],
+    state: {},
+    nowMs: Date.parse("2026-12-02T10:06:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.equal(outcome, null);
+
+  const timedOut = evaluateSettlement({
+    runs,
+    expected: [77, 78],
+    state: { startedAt: "2026-12-02T09:00:00Z" },
+    nowMs: Date.parse("2026-12-02T11:00:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.ok(timedOut);
+  assert.equal(timedOut!.phase, "incomplete");
+  assert.ok(timedOut!.summary.includes("missing workflows: 78"));
+});
+
+test("evaluateSettlement: pending intermediate states stay silent", () => {
+  const outcome = evaluateSettlement({
+    runs: [evidence({ status: "in_progress", conclusion: null })],
+    expected: [77],
+    state: { startedAt: "2026-12-02T10:00:00Z" },
+    nowMs: Date.parse("2026-12-02T10:10:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.equal(outcome, null);
+});
+
+test("evaluateSettlement: identical fingerprints do not re-notify", () => {
+  const runs = [evidence({ conclusion: "failure" })];
+  const first = evaluateSettlement({
+    runs,
+    expected: [77],
+    state: {},
+    nowMs: Date.parse("2026-12-02T10:06:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.ok(first);
+  const fingerprint = JSON.stringify([
+    runs[0].headSha,
+    runs.map((run) => [run.workflowId, run.runId, run.attempt, run.status, run.conclusion]),
+  ]);
+  const second = evaluateSettlement({
+    runs,
+    expected: [77],
+    state: { firstFingerprint: fingerprint, finalFingerprint: fingerprint, notifiedFailures: ["9001:1"] },
+    nowMs: Date.parse("2026-12-02T10:07:00Z"),
+    timeoutMs: 3600_000,
+  });
+  assert.equal(second, null);
+});
+
+test("poll: first poll on an already-settled generation delivers it immediately", async () => {
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([workflowRun()]),
+    repoRunsRoute([workflowRun()]),
+  ]);
+  const outcome = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.phase, "settled");
+  assert.equal(outcome.events[0]._meta?.["io.holon.inbox"]?.wakeClass, "immediate");
+  assert.equal(outcome.hasMore, false);
+  assert.equal(outcome.nextPollMs, 30000);
+  const state = decodeCursorJson(outcome.cursor);
+  assert.equal(state.kind, "pr.checks");
+  assert.equal(state.headSha, "abcdef1234567890");
+  assert.ok(state.observedWorkflowsByEvent);
+  assert.deepEqual((state.observedWorkflowsByEvent as Record<string, number[]>).pull_request, [77]);
+});
+
+test("poll: first poll on a mid-flight generation records a record-only baseline", async () => {
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([workflowRun({ status: "in_progress", conclusion: null, created_at: "2026-12-02T11:55:00Z", updated_at: "2026-12-02T11:58:00Z" })]),
+    repoRunsRoute([workflowRun({ status: "in_progress", conclusion: null, created_at: "2026-12-02T11:55:00Z", updated_at: "2026-12-02T11:58:00Z" })]),
+  ]);
+  const outcome = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, {});
+  assert.equal(outcome.events.length, 1);
+  const baseline = outcome.events[0];
+  assert.equal(baseline.data.phase, "baseline");
+  const meta = baseline._meta?.["io.holon.inbox"];
+  assert.ok(meta);
+  assert.equal(meta!.wakeClass, "record_only");
+  assert.ok(String(baseline.data.summary).includes("1 pending"));
+  // Completion after the baseline still notifies immediately.
+  const settled = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    outcome.cursor,
+    {},
+  );
+  assert.equal(settled.events.length, 1);
+  assert.equal(settled.events[0].data.phase, "settled");
+  assert.equal(settled.events[0]._meta?.["io.holon.inbox"]?.wakeClass, "immediate");
+});
+
+test("poll: all green with derived expected set emits one settled event", async () => {
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([workflowRun()]),
+    repoRunsRoute([workflowRun()]),
+  ]);
+  const first = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, {});
+  // State now has expected learned via observedWorkflowsByEvent; next poll
+  // with all runs still green completes.
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 0);
+  const event = first.events[0];
+  assert.equal(event.name, "github.pr.checks_settled");
+  assert.equal(event.data.phase, "settled");
+  assert.equal(event.data.complete, true);
+  assert.deepEqual(event.data.expectedWorkflowIds, [77]);
+  const meta = event._meta?.["io.holon.inbox"];
+  assert.ok(meta);
+  assert.equal(meta!.groupKey, "repo:example/playground:pr:55:ci");
+  assert.equal(meta!.wakeClass, "immediate");
+  // Idempotent re-poll: no duplicate settled event.
+  const third = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    second.cursor ?? first.cursor,
+    {},
+  );
+  assert.deepEqual(third.events, []);
+});
+
+test("poll: failure emits first_failure event with failed workflow details", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+  ).toString("base64url");
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([workflowRun({ conclusion: "failure" })]),
+    repoRunsRoute([workflowRun({ conclusion: "failure" })]),
+  ]);
+  const outcome = await pollChecksSettled(api, { repo: REPO, number: 55 }, cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.phase, "first_failure");
+  assert.deepEqual(outcome.events[0].data.failedWorkflows, [
+    { workflowId: 77, runId: 9001, name: "ci", status: "completed", conclusion: "failure", attempt: 1, event: "pull_request", htmlUrl: "https://github.test/example/playground/actions/runs/9001" },
+  ]);
+  const counts = outcome.events[0].data.counts as Record<string, number>;
+  assert.equal(counts.failed, 1);
+});
+
+test("poll: merged PR emits a terminal event that retires the subscription", async () => {
+  const mergedPull = pullRequest({ state: "closed", merged: true, merged_at: "2026-12-02T11:55:00Z", closed_at: "2026-12-02T11:55:00Z" });
+  const api = createFakeApi([
+    pullRoute(mergedPull),
+    runsRoute([workflowRun({ conclusion: "success" })]),
+    repoRunsRoute([workflowRun({ conclusion: "success" })]),
+  ]);
+  const first = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, {});
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(mergedPull),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    {},
+  );
+  const terminal = first.events.find((event) => event.data.phase === "terminal");
+  assert.ok(terminal);
+  assert.equal(terminal!.data.merged, true);
+  const meta = terminal!._meta?.["io.holon.inbox"];
+  assert.ok(meta);
+  assert.equal(meta!.lifecycle!.terminal, true);
+  assert.equal(meta!.lifecycle!.result, "merged");
+  // Subsequent polls on the dead PR stay quiet.
+  const third = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(mergedPull),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    second.cursor ?? first.cursor,
+    {},
+  );
+  assert.deepEqual(third.events, []);
+});
+
+test("poll: a new head sha resets the generation so the new push can notify again", async () => {
+  const first = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    null,
+    {},
+  );
+  const settled = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    {},
+  );
+  assert.equal(settled.events.length, 0);
+  const newPull = pullRequest({ head: { ref: "feature-2", sha: "1234567890abcdef", repo: { full_name: "example/playground" } } });
+  const rebased = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(newPull),
+      runsRoute([workflowRun({ head_sha: "1234567890abcdef", conclusion: "success" })]),
+      repoRunsRoute([workflowRun({ head_sha: "1234567890abcdef", conclusion: "success" })]),
+    ]),
+    { repo: REPO, number: 55 },
+    settled.cursor,
+    {},
+  );
+  assert.equal(rebased.events.length, 1);
+  assert.equal(rebased.events[0].data.phase, "settled");
+  assert.equal(rebased.events[0].data.headSha, "1234567890abcdef");
+});
+
+test("poll: retries of one workflow collapse to the newest attempt", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+  ).toString("base64url");
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([
+      workflowRun({ run_attempt: 1, conclusion: "failure", created_at: "2026-12-02T10:00:00Z" }),
+      workflowRun({ run_attempt: 2, conclusion: "success", created_at: "2026-12-02T10:30:00Z" }),
+    ]),
+    repoRunsRoute([]),
+  ]);
+  const outcome = await pollChecksSettled(api, { repo: REPO, number: 55 }, cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.phase, "settled");
+  assert.deepEqual(outcome.events[0].data.counts, { total: 1, passed: 1, failed: 0, pending: 0 });
+});
+
+test("poll: explicit expectedWorkflowIds skip the learning fetch", async () => {
+  let repoRunsFetched = false;
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([workflowRun({ conclusion: "failure" })]),
+    {
+      match: (url) => {
+        if (url.includes("/actions/runs") && !url.includes("head_sha=")) {
+          repoRunsFetched = true;
+        }
+        return false;
+      },
+      respond: () => jsonResponse({ workflow_runs: [] }),
+    },
+  ]);
+  const first = await pollChecksSettled(api, { repo: REPO, number: 55, expectedWorkflowIds: [77] }, null, {});
+  assert.equal(repoRunsFetched, false);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "first_failure");
+  assert.deepEqual(first.events[0].data.expectedWorkflowIds, [77]);
+  const second = await pollChecksSettled(
+    createFakeApi([pullRoute(pullRequest()), runsRoute([workflowRun({ conclusion: "failure" })])]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77] },
+    first.cursor,
+    {},
+  );
+  assert.deepEqual(second.events, []);
+});
+
+test("poll: duplicate workflow ids in expectedWorkflowIds are rejected", async () => {
+  const api = createFakeApi([]);
+  await assert.rejects(
+    () => pollChecksSettled(api, { repo: REPO, number: 55, expectedWorkflowIds: [77, 77] }, null, {}),
+    /duplicates/,
+  );
+});
+
+test("poll: a truncated response drops the terminal event without persisting its marker", async () => {
+  const mergedPull = pullRequest({ state: "closed", merged: true, merged_at: "2026-12-02T11:55:00Z", closed_at: "2026-12-02T11:55:00Z" });
+  const api = createFakeApi([
+    pullRoute(mergedPull),
+    runsRoute([workflowRun()]),
+    repoRunsRoute([workflowRun()]),
+  ]);
+  const first = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, { maxEvents: 1 });
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "settled");
+  assert.equal(first.hasMore, true);
+  // The dropped terminal event must re-derive on the next poll instead of
+  // being permanently suppressed by a persisted marker.
+  assert.equal(decodeCursorJson(first.cursor).terminalFingerprint, undefined);
+
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(mergedPull),
+      runsRoute([workflowRun()]),
+      repoRunsRoute([workflowRun()]),
+    ]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].data.phase, "terminal");
+  assert.equal(second.events[0].data.merged, true);
+  assert.equal(second.events[0]._meta?.["io.holon.inbox"]?.lifecycle?.terminal, true);
+  assert.equal(second.hasMore, false);
+});
+
+test("poll: an older run with more attempts never masks a newer run", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+  ).toString("base64url");
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([
+      // Newer run of workflow 77, first attempt, failed.
+      workflowRun({ id: 9002, run_attempt: 1, conclusion: "failure", created_at: "2026-12-02T10:30:00Z", updated_at: "2026-12-02T10:35:00Z" }),
+      // Older run of the same workflow with a higher attempt and success.
+      workflowRun({ id: 9001, run_attempt: 3, conclusion: "success", created_at: "2026-12-02T10:00:00Z" }),
+    ]),
+    repoRunsRoute([]),
+  ]);
+  const outcome = await pollChecksSettled(api, { repo: REPO, number: 55 }, cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.phase, "first_failure");
+  assert.deepEqual(outcome.events[0].data.counts, { total: 1, passed: 0, failed: 1, pending: 0 });
+});
+
+test("poll: a same-sha retry starts a new generation and notifies again", async () => {
+  const pendingLint = { id: 9002, workflow_id: 78, name: "lint", status: "in_progress", conclusion: null };
+  const first = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "failure" }), workflowRun(pendingLint)]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    null,
+    {},
+  );
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "first_failure");
+  assert.equal(decodeCursorJson(first.cursor).startedAt, "2026-12-02T10:00:00Z");
+
+  // Workflow 77 re-ran on the same sha (attempt 2) and failed again: the
+  // retry must notify again and restart the settle timer.
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([
+        workflowRun({ run_attempt: 2, conclusion: "failure", updated_at: "2026-12-02T11:58:00Z" }),
+        workflowRun(pendingLint),
+      ]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].data.phase, "first_failure");
+  assert.equal(decodeCursorJson(second.cursor).startedAt, "2026-12-02T11:58:00Z");
+});
+
+test("poll: settled with remaining failures describes terminal completion, not success", async () => {
+  const first = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([
+        workflowRun({ conclusion: "failure" }),
+        workflowRun({ id: 9002, workflow_id: 78, name: "lint", status: "in_progress", conclusion: null }),
+      ]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    null,
+    {},
+  );
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "first_failure");
+
+  // Workflow 78 finishes; 77 stays failed. The set is complete but not
+  // green, and the settled summary must not claim success.
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([
+        workflowRun({ conclusion: "failure" }),
+        workflowRun({ id: 9002, workflow_id: 78, name: "lint", conclusion: "success" }),
+      ]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  const settled = second.events[0];
+  assert.equal(settled.data.phase, "settled");
+  assert.equal(settled.data.complete, true);
+  assert.ok(!String(settled.data.summary).includes("all expected workflows succeeded"));
+  assert.ok(String(settled.data.summary).includes("all expected workflows terminal"));
+  assert.ok(String(settled.data.reason).includes("not all successful"));
+  const counts = settled.data.counts as Record<string, number>;
+  assert.equal(counts.failed, 1);
+});
