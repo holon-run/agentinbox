@@ -161,7 +161,7 @@ export const EVENT_PLANES: EventPlane[] = [
           repo: { type: "string" },
           number: { type: "integer" },
           headSha: { type: "string" },
-          phase: { type: "string", enum: ["first_failure", "settled", "incomplete", "terminal"] },
+          phase: { type: "string", enum: ["baseline", "first_failure", "settled", "incomplete", "terminal"] },
           reason: { type: "string" },
           summary: { type: "string" },
           complete: { type: "boolean" },

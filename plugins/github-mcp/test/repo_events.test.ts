@@ -1,5 +1,5 @@
 import { createFakeApi, decodeCursorJson, jsonResponse, repoEvent, test, assert } from "./helpers";
-import { pollRepoEvents } from "../src/repo_events";
+import { normalizeRepoEventItem, pollRepoEvents } from "../src/repo_events";
 
 const REPO = "example/playground";
 
@@ -296,9 +296,167 @@ test("maxEvents truncates with hasMore and keeps the cursor advanced only to the
   assert.equal(outcome.events.length, 2);
   assert.equal(outcome.hasMore, true);
   assert.equal(outcome.events[0].eventId.endsWith(":event:801"), true);
-  // Checkpoint still advanced to the full fetch boundary: a truncated follow
-  // up would re-read 803 from the feed and deliver it.
-  assert.equal(decodeCursorJson(outcome.cursor).lastEventId, "803");
+  // Checkpoint stops at the last delivered id: the undelivered remainder
+  // must never be skipped.
+  assert.equal(decodeCursorJson(outcome.cursor).lastEventId, "802");
+
+  // Follow-up poll delivers the truncated remainder.
+  const next = await pollRepoEvents(
+    createFakeApi([
+      { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+      pullsRoute([]),
+    ]),
+    { repo: REPO },
+    outcome.cursor,
+    { maxEvents: 2 },
+  );
+  assert.equal(next.events.length, 1);
+  assert.equal(next.events[0].eventId.endsWith(":event:803"), true);
+  assert.equal(next.hasMore, false);
+  assert.equal(decodeCursorJson(next.cursor).lastEventId, "803");
+});
+
+function compPull(number: number, updatedAt: string): Record<string, unknown> {
+  return {
+    number,
+    state: "open",
+    title: `pr ${number}`,
+    user: { login: "alice" },
+    html_url: `https://github.test/example/playground/pull/${number}`,
+    created_at: "2026-12-02T10:00:00Z",
+    updated_at: updatedAt,
+    head: { ref: "b", sha: `${number}00000000000000` },
+    labels: [],
+  };
+}
+
+test("#221: a budget-exhausted compensation scan keeps the watermark and resumes next poll", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "820", pullsWatermark: "2026-12-02T11:00:00Z" }),
+  ).toString("base64url");
+  const pulls = [
+    compPull(83, "2026-12-02T11:50:00Z"),
+    compPull(82, "2026-12-02T11:40:00Z"),
+    compPull(81, "2026-12-02T11:30:00Z"),
+  ];
+  // One feed event consumes the single-event budget; the compensation scan
+  // is skipped and the watermark must not advance over unprocessed PRs.
+  const first = await pollRepoEvents(
+    createFakeApi([
+      { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("821")]) },
+      pullsRoute(pulls),
+    ]),
+    { repo: REPO },
+    cursor,
+    { maxEvents: 1 },
+  );
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].eventId.endsWith(":event:821"), true);
+  assert.equal(first.hasMore, true);
+  assert.equal(decodeCursorJson(first.cursor).pullsWatermark, "2026-12-02T11:00:00Z");
+
+  // Next poll: the feed is quiet, the whole budget goes to compensation.
+  const second = await pollRepoEvents(
+    createFakeApi([
+      { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("821")]) },
+      pullsRoute(pulls),
+    ]),
+    { repo: REPO },
+    first.cursor,
+    { maxEvents: 1 },
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].eventId, "github:example/playground:pr_opened:83");
+  assert.equal(second.hasMore, true);
+  assert.equal(decodeCursorJson(second.cursor).pullsWatermark, "2026-12-02T11:00:00Z");
+});
+
+test("#221: compensation is skipped when the projection excludes PullRequestEvent", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "840", pullsWatermark: "2026-12-02T11:00:00Z" }),
+  ).toString("base64url");
+  let pullsFetched = false;
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("841")]) },
+    {
+      match: (url) => {
+        if (url.includes(`/repos/${REPO}/pulls`)) {
+          pullsFetched = true;
+        }
+        return false;
+      },
+      respond: () => jsonResponse([]),
+    },
+  ]);
+  const outcome = await pollRepoEvents(api, { repo: REPO, eventTypes: ["IssuesEvent"] }, cursor, {});
+  assert.equal(pullsFetched, false);
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.hasMore, false);
+});
+
+test("#221: compensation respects maxAgeMs and does not deliver stale openings", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "850", pullsWatermark: "2026-12-02T11:00:00Z" }),
+  ).toString("base64url");
+  const stale = { ...compPull(86, "2026-12-02T11:50:00Z"), created_at: "2026-12-01T09:00:00Z" };
+  const outcome = await pollRepoEvents(
+    createFakeApi([
+      { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([]) },
+      pullsRoute([stale]),
+    ]),
+    { repo: REPO },
+    cursor,
+    { maxAgeMs: 60 * 60 * 1000 },
+  );
+  assert.deepEqual(outcome.events, []);
+  assert.equal(decodeCursorJson(outcome.cursor).pullsWatermark, "2026-12-02T11:50:00Z");
+});
+
+test("#221: a real opened event is suppressed when the opening was already compensated", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "860", pullsWatermark: "2026-12-02T10:00:00Z", seenPrOpened: [87] }),
+  ).toString("base64url");
+  const api = createFakeApi([
+    {
+      match: (url) => url.includes(`/repos/${REPO}/events`),
+      respond: () => jsonResponse([
+        repoEvent("861", {
+          type: "PullRequestEvent",
+          payload: {
+            action: "opened",
+            pull_request: { number: 87, title: "already known", html_url: "https://github.test/example/playground/pull/87" },
+          },
+        }),
+        repoEvent("862"),
+      ]),
+    },
+    pullsRoute([]),
+  ]);
+  const outcome = await pollRepoEvents(api, { repo: REPO }, cursor, {});
+  assert.deepEqual(outcome.events.map((event) => event.data.number), [42]);
+});
+
+test("IssueCommentEvent on a PR conversation classifies as PR activity", () => {
+  const item = normalizeRepoEventItem(REPO, repoEvent("870", {
+    type: "IssueCommentEvent",
+    payload: {
+      action: "created",
+      issue: {
+        number: 87,
+        title: "pr title",
+        html_url: "https://github.test/example/playground/pull/87",
+        pull_request: { url: "https://api.github.test/repos/example/playground/pulls/87" },
+      },
+      comment: { id: 5, body: "conversation" },
+    },
+  }), {});
+  assert.ok(item);
+  assert.equal(item!.data.isPullRequest, true);
+  assert.equal(item!.data.number, 87);
+  const meta = item!._meta?.["io.holon.inbox"];
+  assert.equal(meta!.subject, "repo:example/playground:pr:87");
+  assert.equal(meta!.groupKey, "repo:example/playground:pr:87:comments");
+  assert.equal(meta!.wakeClass, "windowed");
 });
 
 test("maxAgeMs filters stale events", async () => {

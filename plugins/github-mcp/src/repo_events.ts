@@ -22,6 +22,7 @@ export const DEFAULT_REPO_EVENTS_PER_PAGE = 100;
 const DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS = 30;
 const MAX_PAGES_PER_POLL = 3;
 const MAX_SEEN_PR_OPENED = 200;
+const MAX_PULLS_PAGES_PER_POLL = 3;
 const MAX_PULLS_PER_POLL = 50;
 
 export interface RepoEventsArguments {
@@ -101,24 +102,16 @@ export async function pollRepoEvents(
     api, owner, repo, state.lastEventId, args.perPage,
   );
 
-  // Track PR numbers whose real opened event was observed so the #221
-  // compensation does not synthesize a duplicate.
-  for (const raw of collected) {
-    const event = asRecord(raw);
-    if (asString(event.type) === "PullRequestEvent" && asString(asRecord(event.payload).action) === "opened") {
-      const number = asNumber(asRecord(asRecord(event.payload).pull_request).number);
-      if (number) {
-        seenPrOpened.add(number);
-      }
-    }
-  }
-
   // Oldest first so downstream wake gates observe cause before effect.
   collected.sort((left, right) =>
     compareGithubEventIds(asString(asRecord(left).id) ?? "0", asString(asRecord(right).id) ?? "0"),
   );
 
+  // Candidates are events that passed every projection filter and are
+  // therefore deliverable. Events dropped by `eventTypes` or `maxAgeMs` are
+  // intentionally filtered; the checkpoint may advance past them.
   const candidates: PluginEvent[] = [];
+  const candidateIds: string[] = [];
   for (const raw of collected) {
     let event = raw;
     if (needsHydration(event)) {
@@ -133,9 +126,17 @@ export async function pollRepoEvents(
     if (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now())) {
       continue;
     }
+    const number = asNumber(item.data.number);
+    if (number !== undefined && isPrOpenedItem(item) && seenPrOpened.has(number)) {
+      // This opening was already delivered - usually via the #221 pulls
+      // compensation in an earlier cursor. Suppress the duplicate so both
+      // paths share one semantic identity per PR opening.
+      continue;
+    }
     candidates.push(item);
-    if (item.data.number !== undefined && item.data.eventType === "PullRequestEvent" && item.data.action === "opened") {
-      seenPrOpened.add(item.data.number as number);
+    candidateIds.push(asString(asRecord(event).id) ?? "");
+    if (number !== undefined && isPrOpenedItem(item)) {
+      seenPrOpened.add(number as number);
     }
   }
 
@@ -146,16 +147,30 @@ export async function pollRepoEvents(
     hasMore = true;
   }
 
-  // Advance the checkpoint to the highest fetched id, including events the
-  // caller filtered out, so eventTypes filtering stays a pure projection.
-  if (fetchedHighest && (!state.lastEventId || compareGithubEventIds(fetchedHighest, state.lastEventId) > 0)) {
-    state.lastEventId = fetchedHighest;
+  // Checkpoint advance: past intentionally filtered events only when the
+  // full candidate list was returned. Under truncation the checkpoint stops
+  // at the last delivered id so the next poll resumes the undelivered
+  // remainder instead of skipping it.
+  const checkpointId = hasMore ? candidateIds[maxEvents - 1] : fetchedHighest;
+  if (checkpointId && (!state.lastEventId || compareGithubEventIds(checkpointId, state.lastEventId) > 0)) {
+    state.lastEventId = checkpointId;
   }
 
-  const compensated = args.compensatePrOpened === false
-    ? []
-    : await compensateMissingPrOpened(api, owner, repo, state, seenPrOpened, options);
-  events = events.concat(compensated);
+  // #221 compensation applies the same projection and shares one delivery
+  // budget with the feed events; it never checkpoints undelivered PRs.
+  if (args.compensatePrOpened !== false) {
+    const remaining = maxEvents - events.length;
+    const compensation = remaining > 0
+      ? await compensateMissingPrOpened(api, owner, repo, state, seenPrOpened, {
+          eventTypes: args.eventTypes,
+          maxAgeMs: options.maxAgeMs,
+          budget: remaining,
+          now: api.now(),
+        })
+      : { events: [], hasMore: true };
+    events = events.concat(compensation.events);
+    hasMore = hasMore || compensation.hasMore;
+  }
 
   state.seenPrOpened = boundSeenPrOpened(seenPrOpened);
   return { events, cursor: encodeState(state), hasMore, nextPollMs };
@@ -329,6 +344,25 @@ function resolveEventNumber(raw: Record<string, unknown>): number | undefined {
   return asNumber(issue.number) ?? asNumber(pullRequest.number) ?? asNumber(payload.number) ?? fromUrl;
 }
 
+/** True when the normalized item represents a `PullRequestEvent.opened`. */
+function isPrOpenedItem(item: PluginEvent): boolean {
+  return item.data.eventType === "PullRequestEvent" && item.data.action === "opened";
+}
+
+/**
+ * Issue-shaped payloads (IssueCommentEvent) fire for pull request
+ * conversation comments too: GitHub marks those issues with a nested
+ * pull_request object and a /pull/ html_url. Classify them as PR activity
+ * so PR comment group keys and PR-scoped subscriptions match.
+ */
+function isIssueOnPullRequest(issue: Record<string, unknown>): boolean {
+  if (Object.keys(asRecord(issue.pull_request)).length > 0) {
+    return true;
+  }
+  const issueUrl = asString(issue.html_url);
+  return Boolean(issueUrl && issueUrl.includes("/pull/"));
+}
+
 function extractEventUrl(raw: Record<string, unknown>): string | undefined {
   const payload = asRecord(raw.payload);
   return (
@@ -374,7 +408,7 @@ export function normalizeRepoEventItem(
   const action = asString(payload.action) ?? "observed";
   const url = extractEventUrl(raw);
   const number = resolveEventNumber(raw);
-  const isPullRequest = eventType.startsWith("PullRequest");
+  const isPullRequest = eventType.startsWith("PullRequest") || isIssueOnPullRequest(issue);
   const title = asString(issue.title) ?? asString(pullRequest.title) ?? null;
   const body = asString(comment.body) ?? asString(review.body) ?? asString(issue.body) ?? asString(pullRequest.body) ?? null;
   const labels = extractLabels(issue.labels);
@@ -476,7 +510,9 @@ function buildEventSummary(
  * #221 compensation: scan recently updated PRs and synthesize a stable
  * `PullRequestEvent.opened` for any PR whose opened event never appeared in
  * the public events feed. Stops at the updated_at watermark so a healthy
- * subscription never scans history.
+ * subscription never scans history. The scan applies the same eventTypes /
+ * maxAgeMs projection as the feed, shares its delivery budget, and advances
+ * the watermark only after the complete eligible window was processed.
  */
 async function compensateMissingPrOpened(
   api: GithubApi,
@@ -484,43 +520,81 @@ async function compensateMissingPrOpened(
   repo: string,
   state: RepoEventsCursorState,
   seenPrOpened: Set<number>,
-  options: { maxEvents?: number },
-): Promise<PluginEvent[]> {
+  options: { eventTypes?: string[]; maxAgeMs?: number; budget: number; now: Date },
+): Promise<{ events: PluginEvent[]; hasMore: boolean }> {
   const watermark = state.pullsWatermark;
   if (!watermark) {
-    return [];
+    return { events: [], hasMore: false };
   }
-  let pulls: Array<Record<string, unknown>>;
-  try {
-    pulls = await api.listPulls(owner, repo, { state: "all", sort: "updated", direction: "desc", perPage: MAX_PULLS_PER_POLL });
-  } catch (error) {
-    if (error instanceof GithubApiError && (error.status === 403 || error.status === 404)) {
-      return [];
-    }
-    throw error;
+  // Compensation only synthesizes PullRequestEvent.opened; a projection that
+  // excludes that type has nothing to deliver, so the scan is skipped.
+  if (!(options.eventTypes ?? DEFAULT_REPO_EVENT_TYPES).includes("PullRequestEvent")) {
+    return { events: [], hasMore: false };
   }
   const events: PluginEvent[] = [];
+  let remaining = Math.max(0, options.budget);
+  let truncated = false;
+  let windowExhausted = false;
   let newestUpdated: string | undefined;
-  for (const raw of pulls) {
-    const pull = asRecord(raw);
-    const number = asNumber(pull.number);
-    const updatedAt = asString(pull.updated_at);
-    if (updatedAt && (!newestUpdated || updatedAt > newestUpdated)) {
-      newestUpdated = updatedAt;
+  scan: for (let page = 1; page <= MAX_PULLS_PAGES_PER_POLL; page += 1) {
+    let pulls: Array<Record<string, unknown>>;
+    try {
+      pulls = await api.listPulls(owner, repo, {
+        state: "all",
+        sort: "updated",
+        direction: "desc",
+        perPage: MAX_PULLS_PER_POLL,
+        page,
+      });
+    } catch (error) {
+      if (error instanceof GithubApiError && (error.status === 403 || error.status === 404)) {
+        return { events, hasMore: false };
+      }
+      throw error;
     }
-    if (!number || !updatedAt || updatedAt <= watermark || seenPrOpened.has(number)) {
-      continue;
+    for (const raw of pulls) {
+      const pull = asRecord(raw);
+      const number = asNumber(pull.number);
+      const updatedAt = asString(pull.updated_at);
+      if (updatedAt && (!newestUpdated || updatedAt > newestUpdated)) {
+        newestUpdated = updatedAt;
+      }
+      // Sorted by updated desc: the first pull at or before the watermark
+      // closes the eligible window for this scan.
+      if (updatedAt && updatedAt <= watermark) {
+        windowExhausted = true;
+        break scan;
+      }
+      if (!number || !updatedAt || seenPrOpened.has(number)) {
+        continue;
+      }
+      const createdAt = asString(pull.created_at);
+      if (createdAt && options.maxAgeMs !== undefined && isOlderThan(createdAt, options.maxAgeMs, options.now)) {
+        // A stale opening is intentionally filtered, like a feed event past
+        // maxAgeMs: skip without delivery.
+        continue;
+      }
+      if (remaining <= 0) {
+        truncated = true;
+        break scan;
+      }
+      seenPrOpened.add(number);
+      events.push(syntheticPrOpenedEvent(`${owner}/${repo}`, pull));
+      remaining -= 1;
     }
-    seenPrOpened.add(number);
-    events.push(syntheticPrOpenedEvent(`${owner}/${repo}`, pull));
-    if (events.length >= Math.max(1, clampMaxEvents(options.maxEvents))) {
+    if (pulls.length < MAX_PULLS_PER_POLL) {
+      windowExhausted = true;
       break;
     }
   }
-  if (newestUpdated && newestUpdated > watermark) {
+  // The watermark advances only after the complete eligible window was
+  // processed. An interrupted scan (budget exhausted or the pagination
+  // bound reached) keeps it in place so the next poll resumes the walk.
+  const scanComplete = windowExhausted && !truncated;
+  if (scanComplete && newestUpdated && newestUpdated > watermark) {
     state.pullsWatermark = newestUpdated;
   }
-  return events;
+  return { events, hasMore: !scanComplete };
 }
 
 function syntheticPrOpenedEvent(repoRef: string, pull: Record<string, unknown>): PluginEvent {

@@ -385,3 +385,134 @@ test("poll: duplicate workflow ids in expectedWorkflowIds are rejected", async (
     /duplicates/,
   );
 });
+
+test("poll: a truncated response drops the terminal event without persisting its marker", async () => {
+  const mergedPull = pullRequest({ state: "closed", merged: true, merged_at: "2026-12-02T11:55:00Z", closed_at: "2026-12-02T11:55:00Z" });
+  const api = createFakeApi([
+    pullRoute(mergedPull),
+    runsRoute([workflowRun()]),
+    repoRunsRoute([workflowRun()]),
+  ]);
+  const first = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, { maxEvents: 1 });
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "settled");
+  assert.equal(first.hasMore, true);
+  // The dropped terminal event must re-derive on the next poll instead of
+  // being permanently suppressed by a persisted marker.
+  assert.equal(decodeCursorJson(first.cursor).terminalFingerprint, undefined);
+
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(mergedPull),
+      runsRoute([workflowRun()]),
+      repoRunsRoute([workflowRun()]),
+    ]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].data.phase, "terminal");
+  assert.equal(second.events[0].data.merged, true);
+  assert.equal(second.events[0]._meta?.["io.holon.inbox"]?.lifecycle?.terminal, true);
+  assert.equal(second.hasMore, false);
+});
+
+test("poll: an older run with more attempts never masks a newer run", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+  ).toString("base64url");
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    runsRoute([
+      // Newer run of workflow 77, first attempt, failed.
+      workflowRun({ id: 9002, run_attempt: 1, conclusion: "failure", created_at: "2026-12-02T10:30:00Z", updated_at: "2026-12-02T10:35:00Z" }),
+      // Older run of the same workflow with a higher attempt and success.
+      workflowRun({ id: 9001, run_attempt: 3, conclusion: "success", created_at: "2026-12-02T10:00:00Z" }),
+    ]),
+    repoRunsRoute([]),
+  ]);
+  const outcome = await pollChecksSettled(api, { repo: REPO, number: 55 }, cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.phase, "first_failure");
+  assert.deepEqual(outcome.events[0].data.counts, { total: 1, passed: 0, failed: 1, pending: 0 });
+});
+
+test("poll: a same-sha retry starts a new generation and notifies again", async () => {
+  const pendingLint = { id: 9002, workflow_id: 78, name: "lint", status: "in_progress", conclusion: null };
+  const first = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([workflowRun({ conclusion: "failure" }), workflowRun(pendingLint)]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    null,
+    {},
+  );
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "first_failure");
+  assert.equal(decodeCursorJson(first.cursor).startedAt, "2026-12-02T10:00:00Z");
+
+  // Workflow 77 re-ran on the same sha (attempt 2) and failed again: the
+  // retry must notify again and restart the settle timer.
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([
+        workflowRun({ run_attempt: 2, conclusion: "failure", updated_at: "2026-12-02T11:58:00Z" }),
+        workflowRun(pendingLint),
+      ]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].data.phase, "first_failure");
+  assert.equal(decodeCursorJson(second.cursor).startedAt, "2026-12-02T11:58:00Z");
+});
+
+test("poll: settled with remaining failures describes terminal completion, not success", async () => {
+  const first = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([
+        workflowRun({ conclusion: "failure" }),
+        workflowRun({ id: 9002, workflow_id: 78, name: "lint", status: "in_progress", conclusion: null }),
+      ]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    null,
+    {},
+  );
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].data.phase, "first_failure");
+
+  // Workflow 78 finishes; 77 stays failed. The set is complete but not
+  // green, and the settled summary must not claim success.
+  const second = await pollChecksSettled(
+    createFakeApi([
+      pullRoute(pullRequest()),
+      runsRoute([
+        workflowRun({ conclusion: "failure" }),
+        workflowRun({ id: 9002, workflow_id: 78, name: "lint", conclusion: "success" }),
+      ]),
+      repoRunsRoute([]),
+    ]),
+    { repo: REPO, number: 55, expectedWorkflowIds: [77, 78] },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  const settled = second.events[0];
+  assert.equal(settled.data.phase, "settled");
+  assert.equal(settled.data.complete, true);
+  assert.ok(!String(settled.data.summary).includes("all expected workflows succeeded"));
+  assert.ok(String(settled.data.summary).includes("all expected workflows terminal"));
+  assert.ok(String(settled.data.reason).includes("not all successful"));
+  const counts = settled.data.counts as Record<string, number>;
+  assert.equal(counts.failed, 1);
+});

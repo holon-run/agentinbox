@@ -122,7 +122,13 @@ export async function pollPrActivity(
   const eventTypes = args.eventTypes ?? DEFAULT_REPO_EVENT_TYPES.filter((type) => type.startsWith("PullRequest") || type === "IssueCommentEvent");
   const { collected, highestId } = await collectFreshFeedEvents(api, owner, repo, state.lastEventId, 100);
 
+  const maxEvents = clampPrMaxEvents(options.maxEvents);
+
+  // Candidates are feed events for this PR that passed every projection
+  // filter. Each carries this plane's event name so consumers can identify
+  // the subscribed event, not the repo-wide one.
   const candidates: PluginEvent[] = [];
+  const candidateIds: string[] = [];
   for (const raw of collected) {
     const item = normalizeRepoEventItem(args.repo, raw, { eventTypes });
     if (!item) {
@@ -137,29 +143,50 @@ export async function pollPrActivity(
     if (item.data.eventType === "PullRequestEvent" && (item.data.action === "closed" || item.data.action === "merged")) {
       item._meta = { ...(item._meta ?? {}), "io.holon.inbox": withTerminalLifecycle(item._meta?.["io.holon.inbox"], prMerged ? "merged" : "closed") };
     }
+    item.name = PR_ACTIVITY_EVENT_NAME;
     candidates.push(item);
-  }
-
-  let hasMore = false;
-  let events = candidates;
-  if (candidates.length > (options.maxEvents ?? 50)) {
-    events = candidates.slice(0, options.maxEvents ?? 50);
-    hasMore = true;
-  }
-
-  if (highestId && (!state.lastEventId || compareGithubEventIds(highestId, state.lastEventId) > 0)) {
-    state.lastEventId = highestId;
+    candidateIds.push(asString(asRecord(raw).id) ?? "");
   }
 
   // Safety net: the public feed sometimes drops the closed event entirely
-  // (#221). Emit one synthetic terminal event per close transition.
+  // (#221). One synthetic terminal candidate per close transition joins the
+  // same delivery budget as the feed events.
   const fingerprint = terminalFingerprint(pull);
-  if (prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint) {
+  const terminalCandidate = prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint
+    ? syntheticTerminalEvent(args.repo, args.number, pull)
+    : null;
+
+  const combined = terminalCandidate ? [...candidates, terminalCandidate] : candidates;
+  let hasMore = false;
+  let events = combined;
+  if (combined.length > maxEvents) {
+    events = combined.slice(0, maxEvents);
+    hasMore = true;
+  }
+
+  // Checkpoint: advance past intentionally filtered feed events only when
+  // nothing was truncated; under truncation stop at the last delivered id so
+  // the next poll resumes the undelivered remainder.
+  const checkpointId = hasMore ? candidateIds[maxEvents - 1] : highestId;
+  if (checkpointId && (!state.lastEventId || compareGithubEventIds(checkpointId, state.lastEventId) > 0)) {
+    state.lastEventId = checkpointId;
+  }
+
+  // Persist the terminal marker only when the terminal event was actually
+  // returned: a dropped event must re-derive on the next poll instead of
+  // being permanently suppressed.
+  if (terminalCandidate && fingerprint && events.includes(terminalCandidate)) {
     state.terminalFingerprint = fingerprint;
-    events = events.concat(syntheticTerminalEvent(args.repo, args.number, pull));
   }
 
   return { events, cursor: encodeState(state), hasMore, nextPollMs };
+}
+
+function clampPrMaxEvents(maxEvents: number | undefined): number {
+  if (typeof maxEvents !== "number" || !Number.isFinite(maxEvents) || maxEvents <= 0) {
+    return 50;
+  }
+  return Math.floor(maxEvents);
 }
 
 function terminalFingerprint(pull: Record<string, unknown>): string | undefined {

@@ -62,6 +62,10 @@ test("events/list returns the three GitHub event descriptors with poll delivery"
   assert.deepEqual(prActivity.inputSchema.required, ["repo", "number"]);
   const checks = result.events.find((descriptor) => descriptor.name === "github.pr.checks_settled")!;
   assert.deepEqual(checks.inputSchema.required, ["repo", "number"]);
+  // The payload schema must accept every phase the poller actually emits,
+  // including the record-only baseline snapshot.
+  const schema = checks.payloadSchema as { properties?: { phase?: { enum?: string[] } } };
+  assert.deepEqual(schema.properties?.phase?.enum, ["baseline", "first_failure", "settled", "incomplete", "terminal"]);
 });
 
 test("events/poll with an unknown event name fails with -32023", async () => {

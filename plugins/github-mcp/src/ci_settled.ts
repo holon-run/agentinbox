@@ -48,7 +48,16 @@ interface ChecksSettledCursorState {
   incompleteFingerprint?: string;
   notifiedFailures?: string[];
   terminalFingerprint?: string;
+  selected?: Record<string, SelectedRunIdentity>;
   observedWorkflowsByEvent?: Record<string, number[]>;
+}
+
+/** Selected run identity per workflow evidence key, for generation tracking. */
+interface SelectedRunIdentity {
+  runId: number;
+  attempt: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface RunEvidence {
@@ -129,22 +138,36 @@ export async function pollChecksSettled(
     ? { ...cursorState }
     : { v: 1, kind: "pr.checks" };
 
-  // A new head sha starts a new convergence generation: reset phase markers
-  // so the new push can notify again.
-  if (headSha && state.headSha !== headSha) {
-    state.headSha = headSha;
-    state.firstFingerprint = undefined;
-    state.finalFingerprint = undefined;
-    state.incompleteFingerprint = undefined;
-    state.notifiedFailures = undefined;
-    state.startedAt = undefined;
-  }
-
   const isBaselinePoll = !cursorState;
   const rawRuns = headSha
     ? await api.listWorkflowRunsByHeadSha(owner, repo, headSha, { perPage: 100 })
     : [];
   const runs = mergeRunEvidence(rawRuns);
+
+  // A new convergence generation starts when the head sha changes or a
+  // selected run advanced (a newer run of one workflow, or a higher attempt
+  // on the same run - a same-sha retry). Phase markers reset so the new
+  // attempt can notify again, and the settle timer restarts from the new
+  // evidence instead of inheriting the previous attempt's timeout. Ported
+  // from the daemon's generation tracking (`src/sources/github_ci.ts`).
+  const advancedEvidence = advancedRunEvidence(state.selected, runs);
+  if ((headSha && state.headSha !== headSha) || advancedEvidence.length > 0) {
+    if (headSha) {
+      state.headSha = headSha;
+    }
+    state.firstFingerprint = undefined;
+    state.finalFingerprint = undefined;
+    state.incompleteFingerprint = undefined;
+    state.notifiedFailures = state.notifiedFailures?.filter((key) =>
+      runs.some((run) => failureEvidenceKey(run) === key));
+    state.startedAt = advancedEvidence.length > 0
+      ? advancedEvidence
+        .map((run) => (run.attempt > 1 ? run.updatedAt : run.createdAt))
+        .filter(Boolean)
+        .sort()[0]
+      : undefined;
+  }
+  state.selected = selectedRunIdentity(runs);
 
   if (!state.startedAt) {
     state.startedAt = runs
@@ -162,7 +185,8 @@ export async function pollChecksSettled(
 
   const expected = resolveExpectedWorkflowIds(args.expectedWorkflowIds, runs, state.observedWorkflowsByEvent);
   const now = api.now();
-  const events: PluginEvent[] = [];
+
+  const fingerprint = `${prState}:${prMerged}:${asString(pull.closed_at) ?? ""}:${asString(pull.merged_at) ?? ""}`;
 
   const outcome = evaluateSettlement({
     runs,
@@ -172,28 +196,47 @@ export async function pollChecksSettled(
     timeoutMs,
   });
 
-  if (outcome) {
+  // Assemble candidates first; notification markers persist only for the
+  // events actually returned, so a truncated response re-derives the dropped
+  // event on the next poll instead of suppressing it forever.
+  const settlementCandidate = outcome
+    ? settlementEvent(args.repo, args.number, headSha ?? "", runs, expected, outcome, now)
+    : null;
+  // First poll on a mid-flight generation: deliver one record-only snapshot
+  // of the current CI state. The ledger learns the state without waking
+  // anyone; the settled outcome still notifies when it arrives.
+  const baselineCandidate = !outcome && isBaselinePoll && runs.length > 0
+    ? baselineEvent(args.repo, args.number, headSha ?? "", runs, expected, now)
+    : null;
+  const terminalCandidate = prState === "closed" && state.terminalFingerprint !== fingerprint
+    ? terminalEvent(args.repo, args.number, pull, summarizeEvidence(runs, expected, outcome ? outcome.phase : undefined), now)
+    : null;
+
+  const candidates: PluginEvent[] = [];
+  if (settlementCandidate) {
+    candidates.push(settlementCandidate);
+  }
+  if (baselineCandidate) {
+    candidates.push(baselineCandidate);
+  }
+  if (terminalCandidate) {
+    candidates.push(terminalCandidate);
+  }
+
+  // Converged outcomes are few; truncation should never trigger in practice,
+  // but honor the bound anyway.
+  const maxEvents = options.maxEvents !== undefined ? Math.max(1, Math.floor(options.maxEvents)) : candidates.length;
+  const events = candidates.slice(0, maxEvents);
+  const hasMore = candidates.length > events.length;
+
+  if (settlementCandidate && outcome && events.includes(settlementCandidate)) {
     applyOutcomeState(state, outcome, runs);
-    events.push(settlementEvent(args.repo, args.number, headSha ?? "", runs, expected, outcome, now));
-  } else if (isBaselinePoll && runs.length > 0) {
-    // First poll on a mid-flight generation: deliver one record-only
-    // snapshot of the current CI state. The ledger learns the state without
-    // waking anyone; the settled outcome still notifies when it arrives.
-    events.push(baselineEvent(args.repo, args.number, headSha ?? "", runs, expected, now));
   }
-
-  const fingerprint = `${prState}:${prMerged}:${asString(pull.closed_at) ?? ""}:${asString(pull.merged_at) ?? ""}`;
-  if (prState === "closed" && state.terminalFingerprint !== fingerprint) {
+  if (terminalCandidate && events.includes(terminalCandidate)) {
     state.terminalFingerprint = fingerprint;
-    events.push(terminalEvent(args.repo, args.number, pull, summarizeEvidence(runs, expected, outcome ? outcome.phase : undefined), now));
   }
 
-  if (options.maxEvents !== undefined && events.length > Math.max(1, options.maxEvents)) {
-    // Converged outcomes are few; truncation should never trigger in
-    // practice, but honor the bound anyway.
-    return { events: events.slice(0, Math.max(1, options.maxEvents)), cursor: encodeState(state), hasMore: true, nextPollMs };
-  }
-  return { events, cursor: encodeState(state), hasMore: false, nextPollMs };
+  return { events, cursor: encodeState(state), hasMore, nextPollMs };
 }
 
 interface SettlementOutcome {
@@ -243,16 +286,26 @@ export function evaluateSettlement(input: {
     };
   }
   if (complete && state.finalFingerprint !== fingerprint) {
+    // A known expected set completes when every expected run is terminal;
+    // that alone does not assert success. Claim success only when every run
+    // actually succeeded; otherwise describe terminal completion and let the
+    // failure counts speak.
+    const allSucceeded = runs.every((run) => run.conclusion === "success");
+    const terminalLabel = `final: all expected workflows terminal${failures.length > 0 ? `, ${failures.length} failed` : ""}`;
     return {
       phase: "settled",
       reason: expected === undefined
         ? `all observed runs terminal and successful on ${shortSha(runs[0].headSha)}`
-        : `all expected runs terminal on ${shortSha(runs[0].headSha)}`,
+        : allSucceeded
+          ? `all expected runs succeeded on ${shortSha(runs[0].headSha)}`
+          : `all expected runs terminal, not all successful on ${shortSha(runs[0].headSha)}`,
       summary: summarizeRuns(
         runs,
         expected === undefined
           ? "final: all observed workflows succeeded (observed set only)"
-          : "final: all expected workflows succeeded",
+          : allSucceeded
+            ? "final: all expected workflows succeeded"
+            : terminalLabel,
         outcomeTarget(runs),
       ),
       fingerprint,
@@ -476,6 +529,39 @@ function isTerminalRun(run: RunEvidence): boolean {
   return run.status === "completed" || Boolean(run.conclusion);
 }
 
+/** Selected run identity per evidence key, carried in the cursor. */
+function selectedRunIdentity(runs: RunEvidence[]): Record<string, SelectedRunIdentity> {
+  const selected: Record<string, SelectedRunIdentity> = {};
+  for (const run of runs) {
+    const key = run.workflowId == null ? `run:${run.runId}` : `workflow:${run.workflowId}`;
+    selected[key] = { runId: run.runId, attempt: run.attempt, createdAt: run.createdAt, updatedAt: run.updatedAt };
+  }
+  return selected;
+}
+
+/**
+ * Runs whose selected identity advanced since the previous poll: a newer
+ * run of one workflow, or a higher attempt of the same run. An empty
+ * previous map (first poll) counts every run as new evidence.
+ */
+function advancedRunEvidence(
+  previous: Record<string, SelectedRunIdentity> | undefined,
+  runs: RunEvidence[],
+): RunEvidence[] {
+  if (!previous) {
+    return [...runs];
+  }
+  const advanced: RunEvidence[] = [];
+  for (const run of runs) {
+    const key = run.workflowId == null ? `run:${run.runId}` : `workflow:${run.workflowId}`;
+    const prior = previous[key];
+    if (!prior || prior.runId !== run.runId || run.attempt > prior.attempt) {
+      advanced.push(run);
+    }
+  }
+  return advanced;
+}
+
 function failureEvidenceKey(run: RunEvidence): string {
   return `${run.runId}:${run.attempt}`;
 }
@@ -518,14 +604,31 @@ function mergeRunEvidence(rawRuns: Array<Record<string, unknown>>): RunEvidence[
     const key = evidence.workflowId == null ? `run:${evidence.runId}` : `workflow:${evidence.workflowId}`;
     const previous = byEvidenceKey.get(key);
     if (previous) {
-      const newerRun = timestamp(evidence.createdAt) > timestamp(previous.createdAt)
-        || (timestamp(evidence.createdAt) === timestamp(previous.createdAt) && evidence.runId > previous.runId);
-      if (!newerRun && evidence.attempt <= previous.attempt) {
-        continue;
+      if (evidence.runId === previous.runId) {
+        // Retries of one run: keep the highest attempt and the freshest
+        // update of it.
+        if (evidence.attempt < previous.attempt) {
+          continue;
+        }
+        if (evidence.attempt === previous.attempt && isTerminalRun(previous)
+          && (previous.conclusion || !evidence.conclusion)) {
+          continue;
+        }
+        if (evidence.attempt === previous.attempt && !isTerminalRun(evidence)
+          && timestamp(evidence.updatedAt) < timestamp(previous.updatedAt)) {
+          continue;
+        }
+      } else {
+        // Different runs of one workflow: recency decides. Attempt numbers
+        // never compare across run ids - an older run with more attempts
+        // must not mask a newer run's result.
+        const newerRun = timestamp(evidence.createdAt) > timestamp(previous.createdAt)
+          || (timestamp(evidence.createdAt) === timestamp(previous.createdAt) && evidence.runId > previous.runId);
+        if (!newerRun) {
+          continue;
+        }
       }
-      if (newerRun || evidence.attempt > previous.attempt) {
-        byEvidenceKey.set(key, evidence);
-      }
+      byEvidenceKey.set(key, evidence);
       continue;
     }
     byEvidenceKey.set(key, evidence);

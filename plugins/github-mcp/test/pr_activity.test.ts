@@ -114,6 +114,110 @@ test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot 
   assert.deepEqual(again.events, []);
 });
 
+test("maxEvents truncation resumes after the last delivered feed event", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "900", baselineDone: true }),
+  ).toString("base64url");
+  const prFeedEvent = (id: string) => repoEvent(id, {
+    type: "PullRequestEvent",
+    payload: {
+      action: "synchronize",
+      pull_request: { number: 55, title: "add plugin", html_url: "https://github.test/example/playground/pull/55" },
+    },
+  });
+  const feed = [prFeedEvent("903"), prFeedEvent("902"), prFeedEvent("901")];
+  const first = await pollPrActivity(
+    createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]),
+    { repo: REPO, number: 55 },
+    cursor,
+    { maxEvents: 2 },
+  );
+  assert.equal(first.events.length, 2);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.events[0].name, "github.pr.activity");
+  assert.equal(first.events[1].name, "github.pr.activity");
+  // Checkpoint stops at the last delivered id, so 903 is not skipped.
+  assert.equal(decodeCursorJson(first.cursor).lastEventId, "902");
+
+  const second = await pollPrActivity(
+    createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    { maxEvents: 2 },
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].eventId.endsWith(":event:903"), true);
+  assert.equal(second.hasMore, false);
+  assert.equal(decodeCursorJson(second.cursor).lastEventId, "903");
+});
+
+test("a truncated response drops the terminal safety net without persisting its marker", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "950", baselineDone: true }),
+  ).toString("base64url");
+  const closedPull = pullRequest({ state: "closed", merged: false, closed_at: "2026-12-02T11:50:00Z" });
+  const feedClosed = repoEvent("951", {
+    type: "PullRequestEvent",
+    payload: {
+      action: "closed",
+      pull_request: { number: 55, title: "add plugin", merged: false, html_url: "https://github.test/example/playground/pull/55" },
+    },
+  });
+  const first = await pollPrActivity(
+    createFakeApi([pullRoute(closedPull), eventsRoute([feedClosed])]),
+    { repo: REPO, number: 55 },
+    cursor,
+    { maxEvents: 1 },
+  );
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].eventId.endsWith(":event:951"), true);
+  assert.equal(first.hasMore, true);
+  // The dropped terminal event must re-derive on the next poll instead of
+  // being permanently suppressed.
+  assert.equal(decodeCursorJson(first.cursor).terminalFingerprint, undefined);
+
+  const second = await pollPrActivity(
+    createFakeApi([pullRoute(closedPull), eventsRoute([])]),
+    { repo: REPO, number: 55 },
+    first.cursor,
+    {},
+  );
+  assert.equal(second.events.length, 1);
+  assert.equal(second.events[0].data.reason, "terminal_safety_net");
+  assert.equal(second.events[0]._meta?.["io.holon.inbox"]?.lifecycle?.terminal, true);
+  assert.equal(second.hasMore, false);
+});
+
+test("PR conversation comments (IssueCommentEvent on the PR) are delivered", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "970", baselineDone: true }),
+  ).toString("base64url");
+  const api = createFakeApi([
+    pullRoute(pullRequest()),
+    eventsRoute([
+      repoEvent("971", {
+        type: "IssueCommentEvent",
+        payload: {
+          action: "created",
+          issue: {
+            number: 55,
+            title: "add plugin",
+            html_url: "https://github.test/example/playground/pull/55",
+            pull_request: { url: "https://api.github.test/repos/example/playground/pulls/55" },
+          },
+          comment: { id: 9, body: "conversation on the PR" },
+        },
+      }),
+    ]),
+  ]);
+  const outcome = await pollPrActivity(api, { repo: REPO, number: 55 }, cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].name, "github.pr.activity");
+  assert.equal(outcome.events[0].data.isPullRequest, true);
+  assert.equal(outcome.events[0].data.number, 55);
+  assert.equal(outcome.events[0]._meta?.["io.holon.inbox"]?.groupKey, "repo:example/playground:pr:55:comments");
+});
+
 test("missing number or malformed repo fails", async () => {
   const api = createFakeApi([]);
   await assert.rejects(() => pollPrActivity(api, { repo: REPO }, null, {}), /number/);

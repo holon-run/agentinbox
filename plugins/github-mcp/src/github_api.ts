@@ -63,7 +63,7 @@ export class GithubApi {
   async listPulls(
     owner: string,
     repo: string,
-    options: { state?: "all" | "open" | "closed"; sort?: "updated"; direction?: "desc"; perPage?: number } = {},
+    options: { state?: "all" | "open" | "closed"; sort?: "updated"; direction?: "desc"; perPage?: number; page?: number } = {},
   ): Promise<Array<Record<string, unknown>>> {
     const query = new URLSearchParams({
       state: options.state ?? "all",
@@ -71,6 +71,9 @@ export class GithubApi {
       direction: options.direction ?? "desc",
       per_page: String(options.perPage ?? 50),
     });
+    if (options.page && options.page > 1) {
+      query.set("page", String(options.page));
+    }
     return this.getJson(`/repos/${owner}/${repo}/pulls?${query}`) as Promise<Array<Record<string, unknown>>>;
   }
 
