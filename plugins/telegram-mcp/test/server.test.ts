@@ -131,14 +131,29 @@ test("caps the processed prefix, rejects malformed cursors, and needs no request
   assert.equal(requests[1].offset, 7);
 });
 
-test("does not apply an expired offset to a new Telegram ID sequence", async () => {
+test("reports a gap when polling with an expired cursor and accepts a new Telegram ID sequence", async () => {
   const first = (await setup(async () => envelope([message(300, 42, "private", "old")]))
     .call("events/poll", { name: EVENT_NAME })).result as any;
+  const poll = { name: EVENT_NAME, cursor: first.cursor };
+  const afterRetention = setup(async (_url, init) => {
+    assert.equal(JSON.parse(String(init?.body)).offset, undefined);
+    return envelope([]);
+  }, env, NOW + 86400_000);
+  const noBudget = (await setup(async () => assert.fail("unexpected request"), env, NOW + 86400_000)
+    .call("events/poll", { ...poll, maxEvents: 0 })).result as any;
+  assert.equal(noBudget.cursor, first.cursor);
+  assert.equal(noBudget.truncated, false);
+  const empty = (await afterRetention.call("events/poll", poll)).result as any;
+  assert.deepEqual(empty.events, []);
+  assert.equal(empty.cursor, first.cursor);
+  assert.equal(empty.truncated, true);
   const resumed = (await setup(async (_url, init) => {
     assert.equal(JSON.parse(String(init?.body)).offset, undefined);
     return envelope([message(1, 42, "private", "new")]);
-  }, env, NOW + 7 * 86400_000).call("events/poll", { name: EVENT_NAME, cursor: first.cursor })).result as any;
+  }, env, NOW + 7 * 86400_000).call("events/poll", poll)).result as any;
   assert.equal(resumed.events[0].eventId, "telegram:123456:1");
+  assert.equal(resumed.truncated, true);
+  assert.notEqual(resumed.cursor, first.cursor);
 });
 
 test("maps the same bot and exact reply target over real stdio and HTTP", async (t) => {

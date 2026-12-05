@@ -28,8 +28,10 @@ endpoint and never follows redirects.
   groups. Private chats are immediate; other events are windowed. The poll
   interval defaults to ten seconds; a full page asks for an immediate poll.
 - Telegram keeps pending updates for no more than 24 hours. An offset older
-  than that is not sent upstream; Telegram can choose a new update-ID sequence
-  after a week without updates. The plugin cannot backfill expired items.
+  than that is not sent upstream; a poll that drops the offset reports
+  `truncated: true` to signal a possible replay gap, even if the queue is empty.
+  Telegram can choose a new update-ID sequence after a week without updates.
+  The plugin cannot backfill expired items.
 
 ## Replying
 

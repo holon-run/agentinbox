@@ -149,11 +149,12 @@ export async function pollEvents(api: TelegramBotApi, params: RecordValue, now =
   const events: ReturnType<typeof normalize>[] = [];
   let cursor = (params.cursor as string | null | undefined) ?? null;
   let hasMore = false;
+  const truncated = limit > 0 && previous !== undefined && now - previous.observedAt >= RETENTION_MS;
   if (limit > 0) {
     // Never call a second page from inside this RPC: that would ACK uncommitted output.
     // Telegram can start a new random ID sequence after a week without updates.
     // After retention has passed, polling without an offset cannot replay the old batch.
-    const offset = previous && now - previous.observedAt < RETENTION_MS ? previous.id + 1 : undefined;
+    const offset = previous && !truncated ? previous.id + 1 : undefined;
     const batch = await api.getUpdates(offset, limit, config.allowedUpdates);
     let lastId: number | undefined;
     let consumed = 0;
@@ -177,5 +178,5 @@ export async function pollEvents(api: TelegramBotApi, params: RecordValue, now =
     if (lastId !== undefined) cursor = Buffer.from(JSON.stringify([1, scope, lastId, now])).toString("base64url");
     hasMore = consumed === limit;
   }
-  return { resultType: "complete", events, cursor, truncated: false, hasMore, nextPollMs: hasMore ? 0 : config.nextPollMs };
+  return { resultType: "complete", events, cursor, truncated, hasMore, nextPollMs: hasMore ? 0 : config.nextPollMs };
 }
