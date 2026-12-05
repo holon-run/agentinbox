@@ -24,7 +24,9 @@ Both descriptors support `events/poll` (`delivery: ["poll"]`). The first poll st
 - `feishu.mentions`: `openId?` defaults to the current bot's `open_id`. Optional `chatId` limits the match. These events have `wakeClass: "immediate"`.
 - `feishu.chat.messages`: `chatId` is required. `eventTypes?` defaults to `["im.message.receive_v1"]`, the only supported type. Direct messages wake immediately; group messages use the `windowed` class. Optional `pollIntervalSecs` on either descriptor suggests when to poll again.
 
-A null cursor starts at the current live buffer tail, not historical chat content. Persist the returned cursor to page by `maxEvents` and continue within the same process. The latest 512 received events are kept in memory; they are not durable and Feishu does not provide upstream replay for this plugin. Reconnects, restarts and buffer overflow can lose events. Poll results expose the connection status and warning codes under `_meta["io.holon.feishu"]`, including on empty pages. The Holon #4857 poll worker does not surface this page metadata as inbox items.
+A null cursor starts at the current live buffer tail, not historical chat content. Persist the returned cursor to continue within the same process. `hasMore` means another page is available under `maxEvents`. Optional `maxAgeMs` skips older messages and advances the cursor past them; the event's `timestamp` uses the message creation time, or the receipt time if unavailable.
+
+The latest 512 received events are kept in memory; they are not durable and Feishu does not provide upstream replay for this plugin. `truncated` reports a possible replay gap after disconnect, restart, or buffer overflow, even on an empty page. Connection status and warning codes are also available under `_meta["io.holon.feishu"]`; the Holon #4857 poll worker records the gap flag but does not surface the detailed page metadata as inbox items.
 
 Feishu can distribute an event to only one of several connections using the same app. Use **one upstream event collector per app**, not separate stdio event processes for each chat or recipient. Per-user routing must happen downstream of that collector; a second subscription that starts a separate stdio process is not a fan-out mechanism. Do not run this as a second production collector alongside an existing long-connection collector for the same app.
 
@@ -39,7 +41,7 @@ Feishu can distribute an event to only one of several connections using the same
 | `list_message_attachments` | `messageId`. Lists native message resources and links to Feishu/Lark documents. It never follows a link in message content. |
 | `save_attachment` | `messageId`, a listed `attachmentId`, and exactly one of `outputPath` or `outputDir`. Native images/files are downloaded unchanged; doc/docx and wiki links to a supported document export to Markdown; sheets and bitable default to XLSX and also support CSV with `subId`. |
 
-Use the event payload's `messageId` as `replyToMessageId` to reply to the original message with the same app. A failed reply is not retried as a fresh message. Local input and output paths can be relative to `FEISHU_ATTACHMENT_DIR` or absolute within it; output parents must exist. Downloads publish atomically (100 MiB limit) and do not replace an existing file unless `overwrite: true` is set.
+Use the event's `data.messageId` as `replyToMessageId` to reply to the original message with the same app. A failed reply is not retried as a fresh message. Local input and output paths can be relative to `FEISHU_ATTACHMENT_DIR` or absolute within it; output parents must exist. Downloads publish atomically (100 MiB limit) and do not replace an existing file unless `overwrite: true` is set.
 
 ## Verification
 

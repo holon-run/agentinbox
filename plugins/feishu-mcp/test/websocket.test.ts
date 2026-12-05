@@ -155,14 +155,16 @@ test("official SDK receives Feishu WS events, replies to the received ID, and si
     firstPeer.send(messageFrame("first"));
     const received = await until(baseline.cursor, "first message", (result) => result.events.length > 0);
     assert.deepEqual(
-      received.events.map(({ eventId, payload }) => [eventId, payload.eventType, payload.chatId, payload.messageId]),
-      [["feishu:event:evt_first", MESSAGE_EVENT, chatId, "om_first"]],
+      received.events.map(({ eventId, name, data }) => [eventId, name, data.eventType, data.chatId, data.messageId]),
+      [["feishu:event:evt_first", "feishu.chat.messages", MESSAGE_EVENT, chatId, "om_first"]],
     );
-    assert.equal(received.events[0].payload.message.content, '{"text":"hello from loopback"}');
+    assert.ok(Number.isFinite(Date.parse(received.events[0].timestamp)));
+    assert.equal(received.events[0].data.message.content, '{"text":"hello from loopback"}');
+    assert.equal(received.truncated, false);
 
     const text = "Reply to the received event";
     const reply = await rpc<{ isError?: boolean; structuredContent?: unknown }>("tools/call", {
-      name: "send_text", arguments: { replyToMessageId: received.events[0].payload.messageId, text },
+      name: "send_text", arguments: { replyToMessageId: received.events[0].data.messageId, text },
     });
     assert.equal(reply.isError, undefined);
     assert.deepEqual(reply.structuredContent, { messageId: "om_reply", chatId });
@@ -176,6 +178,7 @@ test("official SDK receives Feishu WS events, replies to the received ID, and si
     assert.deepEqual(meta(offline), {
       liveStatus: "reconnecting", warnings: ["live_reconnecting", "possible_disconnect_gap"],
     });
+    assert.equal(offline.truncated, true);
     assert.ok(reconnectResponse);
     const reconnected = accept();
     discover(reconnectResponse);
@@ -183,7 +186,7 @@ test("official SDK receives Feishu WS events, replies to the received ID, and si
     await until(received.cursor, "SDK reconnected", (result) => meta(result).liveStatus === "connected");
     secondPeer.send(messageFrame("second"));
     const resumed = await until(received.cursor, "message on the new socket", (result) => result.events.length > 0);
-    assert.deepEqual(resumed.events.map(({ payload }) => payload.messageId), ["om_second"]);
+    assert.deepEqual(resumed.events.map(({ data }) => data.messageId), ["om_second"]);
     assert.deepEqual(meta(resumed), { liveStatus: "connected", warnings: ["possible_disconnect_gap"] });
     assert.deepEqual(requests.filter(({ url }) => url === "/callback/ws/endpoint").map(({ body }) => body),
       [{ AppID: appId, AppSecret: appSecret }, { AppID: appId, AppSecret: appSecret }]);

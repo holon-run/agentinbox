@@ -46,10 +46,10 @@ interface LiveMessage {
   sender?: RecordValue;
   mentionIds: string[];
   text: string;
-  occurredAt?: string;
+  timestampMs: number;
 }
 
-function normalize(event: unknown): LiveMessage | undefined {
+function normalize(event: unknown, receivedAt: number): LiveMessage | undefined {
   const raw = record(event);
   const body = record(raw?.event) ?? raw;
   const message = record(body?.message);
@@ -68,13 +68,13 @@ function normalize(event: unknown): LiveMessage | undefined {
   } catch {
     // Not all upstream content is text.
   }
-  const stamp = Number(message.create_time);
-  const timestamp = typeof message.create_time === "string" && Number.isFinite(stamp) ? new Date(stamp) : undefined;
+  const timestampMs = typeof message.create_time === "string" && /^\d+$/.test(message.create_time)
+    ? new Date(Number(message.create_time)).getTime() : NaN;
   return {
     eventId: eventKey ? `feishu:event:${eventKey}` : `feishu:message:${messageId}`,
     chatId, messageId, message, sender: record(body?.sender), mentionIds,
     text: (text ?? `Feishu ${nonEmpty(message.message_type) ?? "chat"} message`).replace(/\s+/g, " ").trim().slice(0, 300),
-    occurredAt: timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp.toISOString() : undefined,
+    timestampMs: Number.isFinite(timestampMs) ? timestampMs : receivedAt,
   };
 }
 
@@ -112,13 +112,18 @@ export class FeishuEvents {
   private started = false;
   private closed = false;
 
-  constructor(private readonly feed: LiveFeed, private readonly api: Pick<Outbound, "botOpenId">, private readonly capacity = 512) {}
+  constructor(
+    private readonly feed: LiveFeed,
+    private readonly api: Pick<Outbound, "botOpenId">,
+    private readonly capacity = 512,
+    private readonly now = Date.now,
+  ) {}
 
   private start() {
     if (this.started || this.closed) return;
     this.feed.start((raw) => {
       if (this.closed) return;
-      const event = normalize(raw);
+      const event = normalize(raw, this.now());
       if (!event || this.ids.has(event.eventId)) return;
       this.buffer.push({ sequence: ++this.sequence, event });
       this.ids.add(event.eventId);
@@ -147,6 +152,11 @@ export class FeishuEvents {
       throw new InvalidParams(`eventTypes must be ["${MESSAGE_EVENT}"].`);
     }
     const limit = intArg(params.maxEvents, "maxEvents", 100, 1000);
+    const maxAgeMs = params.maxAgeMs;
+    if (maxAgeMs !== undefined && (typeof maxAgeMs !== "number" || !Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0)) {
+      throw new InvalidParams("maxAgeMs must be a non-negative integer.");
+    }
+    const cutoff = maxAgeMs === undefined ? -Infinity : this.now() - maxAgeMs;
     const delay = 1000 * intArg(args.pollIntervalSecs, "pollIntervalSecs", 10, 60);
     const previous = parseCursor(params.cursor);
     const scope = createHash("sha256").update(JSON.stringify([name, chatId, openId])).digest("base64url");
@@ -163,9 +173,11 @@ export class FeishuEvents {
     if (this.status !== "connected") warnings.push(`live_${this.status}`);
     const reset = !!previous && previous.epoch !== this.epoch;
     if (reset) warnings.push("cursor_reset_process_restart");
-    if (!reset && (previous?.gap ?? baselineGap) !== this.gap) warnings.push("possible_disconnect_gap");
+    const disconnected = !reset && (previous?.gap ?? baselineGap) !== this.gap;
+    if (disconnected) warnings.push("possible_disconnect_gap");
     const last = reset ? floor : previous?.sequence ?? baselineSequence;
-    if (last < floor) warnings.push("buffer_overflow");
+    const overflow = last < floor;
+    if (overflow) warnings.push("buffer_overflow");
     const events = [];
     let sequence = Math.max(last, floor);
     let hasMore = false;
@@ -173,15 +185,16 @@ export class FeishuEvents {
       if (entry.sequence <= sequence) continue;
       const event = entry.event;
       const mentioned = bot !== undefined && event.mentionIds.includes(bot);
-      if ((!chatId || event.chatId === chatId) && (name !== MENTIONS || mentioned)) {
+      if (event.timestampMs >= cutoff && (!chatId || event.chatId === chatId) && (name !== MENTIONS || mentioned)) {
         if (events.length === limit) {
           hasMore = true;
           break;
         }
         events.push({
           eventId: event.eventId,
-          ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
-          payload: { eventType: MESSAGE_EVENT, chatId: event.chatId, messageId: event.messageId, message: event.message, sender: event.sender },
+          name,
+          timestamp: new Date(event.timestampMs).toISOString(),
+          data: { eventType: MESSAGE_EVENT, chatId: event.chatId, messageId: event.messageId, message: event.message, sender: event.sender },
           _meta: { [HOLON_INBOX]: {
             subject: `Feishu message in ${event.chatId}`, groupKey: `chat:${event.chatId}`, summary: event.text,
             wakeClass: mentioned || event.message.chat_type === "p2p" ? "immediate" : "windowed",
@@ -192,7 +205,7 @@ export class FeishuEvents {
     }
     const cursor = Buffer.from(JSON.stringify({ epoch: this.epoch, scope, sequence, gap: this.gap })).toString("base64url");
     return {
-      resultType: "complete", events, cursor, hasMore, truncated: hasMore, nextPollMs: hasMore ? 0 : delay,
+      resultType: "complete", events, cursor, hasMore, truncated: reset || disconnected || overflow, nextPollMs: hasMore ? 0 : delay,
       _meta: { [FEISHU_META]: { liveStatus: this.status, warnings } },
     };
   }

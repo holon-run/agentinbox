@@ -62,18 +62,58 @@ test("one live buffer supports independent chat and bot-mention subscriptions, p
   const one = await events.poll("feishu.chat.messages", { ...chat, cursor: first.cursor });
   const two = await events.poll("feishu.chat.messages", { ...chat, cursor: one.cursor });
   const three = await events.poll("feishu.chat.messages", { ...chat, cursor: two.cursor });
-  assert.deepEqual(one.events.map((e) => e.payload.messageId), ["om_before"]);
+  assert.deepEqual(one.events.map((e) => e.data.messageId), ["om_before"]);
+  assert.deepEqual(Object.keys(one.events[0]).sort(), ["_meta", "data", "eventId", "name", "timestamp"]);
+  assert.equal(one.events[0].name, "feishu.chat.messages");
+  assert.equal(one.events[0].timestamp, new Date(1796454000000).toISOString());
   assert.equal(one.events[0]._meta["io.holon.inbox"].wakeClass, "windowed");
   assert.equal(one.hasMore, true);
+  assert.equal(one.truncated, false);
   assert.equal(two.events[0].eventId, "feishu:event:evt_hello");
   assert.deepEqual(await events.poll("feishu.chat.messages", { ...chat, cursor: one.cursor }), two);
   assert.equal(three.events[0]._meta["io.holon.inbox"].wakeClass, "immediate");
   assert.equal(three.hasMore, false);
   const matched = await events.poll("feishu.mentions", { cursor: mention.cursor });
   assert.deepEqual(matched.events.map((e) => e.eventId), [two.events[0].eventId]);
+  assert.equal(matched.events[0].name, "feishu.mentions");
   assert.equal(matched.events[0]._meta["io.holon.inbox"].wakeClass, "immediate");
   assert.equal(botRequests, 2);
   assert.equal(feed.starts, 1);
+});
+
+test("maxAgeMs filters old events, advances the cursor, and uses the receipt time as a fallback", async () => {
+  const feed = new FixtureFeed();
+  const time = 1796454000000;
+  let now = time;
+  const events = new FeishuEvents(feed, { botOpenId: async () => "ou_bot" }, 512, () => now);
+  const args = { arguments: { chatId: "oc_main" }, maxAgeMs: 100, maxEvents: 1 };
+  const poll = (params = {}) => events.poll("feishu.chat.messages", { ...args, ...params });
+  const first = await poll();
+  const emit = (id: string, create_time?: string) => {
+    const raw = message(id);
+    feed.receive({ ...raw, message: { ...raw.message, create_time } });
+  };
+  emit("expired", String(time - 11));
+  emit("boundary", String(time - 10));
+  emit("expired_after_boundary", String(time - 11));
+  emit("missing_time");
+  now += 90;
+  const page = await poll({ cursor: first.cursor });
+  assert.deepEqual(page.events.map((event) => event.data.messageId), ["om_boundary"]);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.truncated, false);
+  const next = await poll({ cursor: page.cursor, maxAgeMs: undefined });
+  assert.deepEqual(next.events.map((event) => [event.data.messageId, event.timestamp]), [
+    ["om_missing_time", new Date(time).toISOString()],
+  ]);
+  assert.equal(next.hasMore, false);
+  const expired = await poll({ cursor: first.cursor, maxAgeMs: 0 });
+  assert.deepEqual(expired.events, []);
+  assert.equal(expired.truncated, false);
+  assert.deepEqual((await poll({ cursor: expired.cursor, maxAgeMs: undefined })).events, []);
+  for (const maxAgeMs of [-1, 0.1, "100", null, Infinity]) {
+    await assert.rejects(poll({ maxAgeMs }), /maxAgeMs/);
+  }
 });
 
 test("poll reports reconnects, expired in-process data, and restart gaps", async () => {
@@ -86,15 +126,24 @@ test("poll reports reconnects, expired in-process data, and restart gaps", async
   feed.transition("reconnecting");
   const disconnected = await poll(events, first.cursor);
   assert.deepEqual(disconnected._meta["io.holon.feishu"].warnings, ["live_reconnecting", "possible_disconnect_gap"]);
+  assert.equal(disconnected.truncated, true);
+  assert.equal(disconnected.hasMore, false);
+  assert.equal((await poll(events, disconnected.cursor)).truncated, false);
   feed.transition("connected");
   feed.receive(message("removed"));
   feed.receive(message("retained"));
   const resumed = await poll(events, first.cursor);
   assert.deepEqual(resumed._meta["io.holon.feishu"].warnings, ["possible_disconnect_gap", "buffer_overflow"]);
-  assert.deepEqual(resumed.events.map((event) => event.payload.messageId), ["om_retained"]);
+  assert.deepEqual(resumed.events.map((event) => event.data.messageId), ["om_retained"]);
+  assert.equal(resumed.truncated, true);
+  const overflow = await poll(events, disconnected.cursor);
+  assert.deepEqual(overflow._meta["io.holon.feishu"].warnings, ["buffer_overflow"]);
+  assert.equal(overflow.truncated, true);
   const restarted = await poll(new FeishuEvents(new FixtureFeed(), api), resumed.cursor);
   assert.deepEqual(restarted._meta["io.holon.feishu"].warnings, ["cursor_reset_process_restart"]);
   assert.deepEqual(restarted.events, []);
+  assert.equal(restarted.truncated, true);
+  assert.equal(restarted.hasMore, false);
 });
 
 test("official SDK obtains an app token, resolves bot identity, and routes create/reply without exposing error bodies", async (t) => {
