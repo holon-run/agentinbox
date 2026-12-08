@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import test from "node:test";
-import { TelegramBotApi } from "../src/bot_api";
+import { TelegramBotApi, record, type RecordValue } from "../src/bot_api";
 import { EVENT_NAME } from "../src/events";
 import { createServer } from "../src/server";
 
@@ -214,4 +215,90 @@ test("never echoes upstream response bodies, network exceptions, or unexpected t
   const result = await server.call("tools/call", { name: "send_message", arguments: { chatId: 1, text: "ok", botToken: TOKEN } });
   assert.equal((result.result as any).isError, true);
   assert.ok(!JSON.stringify(result).includes(TOKEN));
+});
+test("serializes overlapping polls instead of failing the replacement collector", async () => {
+  let call = 0;
+  let release: (() => void) | undefined;
+  const draining = new Promise<void>((resolve) => { release = resolve; });
+  const transport: typeof fetch = async () => {
+    call++;
+    if (call === 1) await draining;
+    return envelope([]);
+  };
+  const server = createServer(() => new TelegramBotApi(env, transport), () => NOW);
+  // The host dropped poll 1 without reading its response and immediately started poll 2.
+  const first = server(rpc("events/poll", { name: EVENT_NAME }));
+  const second = server(rpc("events/poll", { name: EVENT_NAME }));
+  for (let waited = 0; call === 0 && waited < 1_000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(call, 1, "the abandoned poll must hold the upstream request");
+  release?.();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a?.error, undefined);
+  assert.equal(b?.error, undefined, "a replacement collector must not be failed with -32000");
+  assert.equal((a?.result as any).resultType, "complete");
+  assert.equal((b?.result as any).resultType, "complete");
+  assert.equal(call, 2, "both polls reached the bot, in arrival order");
+});
+test("a poll abandoned by its client never wedges later polls over real stdio", async (t) => {
+  // Production repro: the host drops a poll RPC whose getUpdates is still pending upstream, then
+  // its replacement collector polls again. The interlock used to answer the newcomer with -32000
+  // until the abandoned poll drained, which the host records as a degraded binding.
+  let requests = 0;
+  let answered = 0;
+  const hung = createHttpServer((req, res) => {
+    requests++;
+    if (requests > 1) {
+      answered++;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, result: [] }));
+    }
+    // Request 1 never answers: the abandoned poll hangs until its 10s transport timeout.
+  });
+  hung.listen(0, "127.0.0.1");
+  await once(hung, "listening");
+  t.after(() => { hung.closeAllConnections(); hung.close(); });
+  const address = hung.address();
+  assert.ok(address && typeof address !== "string");
+  const cliEnv = { ...process.env, TS_NODE_PROJECT: "tsconfig.json", TELEGRAM_BOT_TOKEN: TOKEN,
+    TELEGRAM_API_BASE: `http://127.0.0.1:${address.port}` };
+  const child = spawn(process.execPath, ["--require", "ts-node/register", "src/server.ts"], { env: cliEnv });
+  t.after(() => child.kill());
+  let stderrText = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => { stderrText += chunk; });
+  type Line = { id: unknown; result?: RecordValue; error?: { code?: number } };
+  const lines: Line[] = [];
+  createInterface({ input: child.stdout }).on("line", (line: string) => {
+    if (line.trim()) lines.push(record(JSON.parse(line)) as Line);
+  });
+  const read = async (id: number, timeoutMs = 20_000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const index = lines.findIndex((line) => line.id === id);
+      if (index >= 0) return lines.splice(index, 1)[0];
+      assert.ok(Date.now() < deadline, `timed out waiting for the response to poll ${id}`);
+      assert.equal(child.exitCode, null, "server exited before answering the poll");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const send = (body: unknown) => child.stdin.write(`${JSON.stringify(body)}\n`);
+  send({ jsonrpc: "2.0", id: 1, method: "events/poll", params: { name: EVENT_NAME } });
+  for (let waited = 0; requests === 0 && waited < 10_000; waited += 50) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(requests, 1, "the abandoned poll must still be awaiting the bot");
+  // The replacement collector polls while the abandoned poll 1 is still draining upstream.
+  send({ jsonrpc: "2.0", id: 2, method: "events/poll", params: { name: EVENT_NAME } });
+  const second = await read(2);
+  assert.equal(second.error, undefined, "a replacement collector must not be failed with -32000");
+  assert.equal((second.result as any)?.resultType, "complete");
+  assert.equal(requests, 2, "the replacement poll reached the bot after the abandoned one drained");
+  assert.equal(answered, 1);
+  send({ jsonrpc: "2.0", id: 3, method: "events/poll", params: { name: EVENT_NAME } });
+  const third = await read(3);
+  assert.equal(third.error, undefined);
+  assert.equal((third.result as any)?.resultType, "complete", "the drained slot keeps serving polls");
+  assert.ok(!JSON.stringify(lines).includes(TOKEN));
+  assert.equal(stderrText, "");
 });

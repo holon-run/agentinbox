@@ -61,8 +61,24 @@ interface RpcResponse {
   error?: { code: number; message: string; data?: RecordValue };
 }
 
-export function createServer(apiFactory = () => new TelegramBotApi(), now = Date.now) {
-  let pollInFlight = false;
+export interface PollCoordinator {
+  /** Runs one upstream poll at a time. A poll abandoned by its client drains alone and must never fail a later poll. */
+  enqueue<T>(task: () => Promise<T>): Promise<T>;
+}
+
+export function createPollCoordinator(): PollCoordinator {
+  let tail: Promise<void> = Promise.resolve();
+  return {
+    enqueue<T>(task: () => Promise<T>): Promise<T> {
+      const run = tail.then(task);
+      tail = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+}
+
+export function createServer(apiFactory = () => new TelegramBotApi(), now = Date.now,
+  coordinator: PollCoordinator = createPollCoordinator()) {
   return async (value: unknown): Promise<RpcResponse | null> => {
     const request = record(value);
     const id = request?.id;
@@ -91,13 +107,10 @@ export function createServer(apiFactory = () => new TelegramBotApi(), now = Date
         case "events/poll":
           if (typeof params?.name !== "string") throw new InvalidParams("events/poll requires params.name.");
           if (params.name !== EVENT_NAME) return fail(-32023, "Unknown Telegram event.", { kind: "event" });
-          if (pollInFlight) return fail(-32000, "A Telegram poll is already in progress. Use one collector per bot.");
-          pollInFlight = true;
-          try {
-            return ok(await pollEvents(apiFactory(), params, now()));
-          } finally {
-            pollInFlight = false;
-          }
+          // One shared collector per bot is the contract, but a host that replaced its collector
+          // leaves the old poll draining upstream. Serialize instead of failing the newcomer with
+          // -32000: the host records that error as a degraded binding and stops delivering events.
+          return ok(await coordinator.enqueue(() => pollEvents(apiFactory(), params, now())));
         case "tools/list":
           return ok({ tools: [SEND_TOOL] });
         case "tools/call":
@@ -136,7 +149,7 @@ export async function runStdio(input: NodeJS.ReadableStream, output: NodeJS.Writ
       write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON." } });
       return;
     }
-    const task = handle(value).then(write).finally(() => pending.delete(task));
+    const task = handle(value).then(write).catch(() => undefined).finally(() => pending.delete(task));
     pending.add(task);
   });
   await new Promise<void>((resolve) => listener.once("close", resolve));
