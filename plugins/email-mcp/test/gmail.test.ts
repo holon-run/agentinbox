@@ -119,13 +119,17 @@ test("Gmail does not pin the snapshot when an item disappears; other errors rema
   const gmail = new Gmail(bearer, "INBOX", fake((path) => {
     if (path === "profile") return { historyId: "42" };
     if (path === "messages") return { messages: [{ id: "gone" }] };
+    if (path === "history") return { historyId: "43" };
     assert.equal(path, "messages/gone");
     return new Response(null, { status });
   }));
   await assert.rejects(gmail.poll(undefined, 1, 1), /403/);
   status = 404;
   const result = await gmail.poll(undefined, 1, 1);
-  assert.deepEqual(result, { messages: [], state: { label: "INBOX", start: "42" }, hasMore: false });
+  assert.deepEqual(result, { messages: [], state: { label: "INBOX", start: "42" }, hasMore: true });
+  assert.deepEqual(await gmail.poll(result.state, 1, 1), {
+    messages: [], state: { label: "INBOX", start: "43" }, hasMore: false,
+  });
 });
 
 test("Gmail inspects MIME metadata, reads requested body, and bounds local or detached attachment data", async () => {
