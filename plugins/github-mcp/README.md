@@ -42,6 +42,16 @@ Polling is resumable: each `events/poll` returns a stable `cursor`, and each
 event carries a stable `eventId` so the host can deduplicate and persist
 watermarks. Poll results include `nextPollMs` as the cadence hint.
 
+The repository and PR feeds scan up to three pages per poll. Their v2 cursors
+track a bounded set of processed IDs instead of treating numeric GitHub event
+IDs as chronological. A new subscription snapshots the visible window without
+replaying it (`github.pr.activity` still emits its initial PR snapshot).
+Upgrading a v1 cursor rescans the visible window up to the normal poll budgets.
+This can recover skipped events still visible in that window, and can replay
+already delivered events with their original `eventId`. Verify that the host
+persists deduplication for those IDs before upgrading existing subscriptions.
+Events outside the visible window cannot be recovered by this rescan.
+
 ## Inbox hints
 
 Each event attaches an advisory block under `_meta["io.holon.inbox"]`:

@@ -29,7 +29,8 @@ test("first poll emits a baseline snapshot and captures the feed head", async ()
   assert.equal(meta!.lifecycle, undefined);
   const state = decodeCursorJson(outcome.cursor);
   assert.equal(state.kind, "pr.activity");
-  assert.equal(state.lastEventId, "100");
+  assert.equal(state.v, 2);
+  assert.deepEqual(state.seenEventIds, ["100"]);
   assert.equal(state.baselineDone, true);
 });
 
@@ -73,7 +74,7 @@ test("subsequent polls scope feed events to the target PR", async () => {
   assert.equal(outcome.events.length, 1);
   assert.equal(outcome.events[0].data.number, 55);
   assert.equal(outcome.events[0].data.action, "synchronize");
-  assert.equal(decodeCursorJson(outcome.cursor).lastEventId, "202");
+  assert.deepEqual(new Set(decodeCursorJson(outcome.cursor).seenEventIds as string[]), new Set(["200", "201", "202"]));
 });
 
 test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot safety net", async () => {
@@ -136,8 +137,7 @@ test("maxEvents truncation resumes after the last delivered feed event", async (
   assert.equal(first.hasMore, true);
   assert.equal(first.events[0].name, "github.pr.activity");
   assert.equal(first.events[1].name, "github.pr.activity");
-  // Checkpoint stops at the last delivered id, so 903 is not skipped.
-  assert.equal(decodeCursorJson(first.cursor).lastEventId, "902");
+  assert.deepEqual(new Set(decodeCursorJson(first.cursor).seenEventIds as string[]), new Set(["900", "901", "902"]));
 
   const second = await pollPrActivity(
     createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]),
@@ -148,7 +148,7 @@ test("maxEvents truncation resumes after the last delivered feed event", async (
   assert.equal(second.events.length, 1);
   assert.equal(second.events[0].eventId.endsWith(":event:903"), true);
   assert.equal(second.hasMore, false);
-  assert.equal(decodeCursorJson(second.cursor).lastEventId, "903");
+  assert.ok((decodeCursorJson(second.cursor).seenEventIds as string[]).includes("903"));
 });
 
 test("a truncated response drops the terminal safety net without persisting its marker", async () => {

@@ -21,7 +21,8 @@ test("first poll with no cursor establishes the baseline without replaying histo
   assert.equal(outcome.nextPollMs, 30000);
   const state = decodeCursorJson(outcome.cursor);
   assert.equal(state.kind, "repo.events");
-  assert.equal(state.lastEventId, "101");
+  assert.equal(state.v, 2);
+  assert.deepEqual(state.seenEventIds, ["100", "101"]);
   assert.ok(typeof state.pullsWatermark === "string");
 });
 
@@ -56,7 +57,7 @@ test("subsequent polls emit new events oldest-first with inbox hints", async () 
   assert.equal(meta.wakeClass, "windowed");
   assert.deepEqual(second.events[1].data.mentions, ["bob"]);
   const state = decodeCursorJson(second.cursor);
-  assert.equal(state.lastEventId, "103");
+  assert.deepEqual(new Set(state.seenEventIds as string[]), new Set(["101", "102", "103"]));
 });
 
 test("review comment events map to the review_comments family and carry commentId", async () => {
@@ -159,7 +160,7 @@ test("eventTypes filtering drops non-allowlisted events but still advances the c
   ]);
   const outcome = await pollRepoEvents(api, { repo: REPO, eventTypes: ["IssuesEvent"] }, cursor, {});
   assert.equal(outcome.events.length, 1);
-  assert.equal(decodeCursorJson(outcome.cursor).lastEventId, "402");
+  assert.deepEqual(new Set(decodeCursorJson(outcome.cursor).seenEventIds as string[]), new Set(["400", "401", "402"]));
 });
 
 test("#221: PRs updated past the watermark without a feed opened event get a stable synthetic opened", async () => {
@@ -283,7 +284,7 @@ test("compensation can be disabled per subscription", async () => {
   assert.deepEqual(outcome.events, []);
 });
 
-test("maxEvents truncates with hasMore and keeps the cursor advanced only to the last returned id", async () => {
+test("maxEvents truncates with hasMore and leaves undelivered IDs uncheckpointed", async () => {
   const cursor = Buffer.from(
     JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "800", pullsWatermark: "2026-12-02T11:00:00Z" }),
   ).toString("base64url");
@@ -296,9 +297,7 @@ test("maxEvents truncates with hasMore and keeps the cursor advanced only to the
   assert.equal(outcome.events.length, 2);
   assert.equal(outcome.hasMore, true);
   assert.equal(outcome.events[0].eventId.endsWith(":event:801"), true);
-  // Checkpoint stops at the last delivered id: the undelivered remainder
-  // must never be skipped.
-  assert.equal(decodeCursorJson(outcome.cursor).lastEventId, "802");
+  assert.deepEqual(new Set(decodeCursorJson(outcome.cursor).seenEventIds as string[]), new Set(["800", "801", "802"]));
 
   // Follow-up poll delivers the truncated remainder.
   const next = await pollRepoEvents(
@@ -313,7 +312,7 @@ test("maxEvents truncates with hasMore and keeps the cursor advanced only to the
   assert.equal(next.events.length, 1);
   assert.equal(next.events[0].eventId.endsWith(":event:803"), true);
   assert.equal(next.hasMore, false);
-  assert.equal(decodeCursorJson(next.cursor).lastEventId, "803");
+  assert.ok((decodeCursorJson(next.cursor).seenEventIds as string[]).includes("803"));
 });
 
 function compPull(number: number, updatedAt: string): Record<string, unknown> {

@@ -14,13 +14,12 @@
 
 import { HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
-import { asBoolean, asNumber, asRecord, asString, asStringArray, compareGithubEventIds, parseRepoRef, truncateText } from "./shared";
+import { checkpointFeedWindow, decodeSeenFeedIds, MAX_REPO_FEED_PAGES, readRepoFeedWindow, unseenFeedEntries } from "./repo_feed";
+import { asBoolean, asNumber, asRecord, asString, asStringArray, parseRepoRef, truncateText } from "./shared";
 
 export const REPO_EVENTS_EVENT_NAME = "github.repo.events";
 
-export const DEFAULT_REPO_EVENTS_PER_PAGE = 100;
 const DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS = 30;
-const MAX_PAGES_PER_POLL = 3;
 const MAX_SEEN_PR_OPENED = 200;
 const MAX_PULLS_PAGES_PER_POLL = 3;
 const MAX_PULLS_PER_POLL = 50;
@@ -35,9 +34,9 @@ export interface RepoEventsArguments {
 }
 
 interface RepoEventsCursorState {
-  v: 1;
+  v: 2;
   kind: "repo.events";
-  lastEventId?: string;
+  seenEventIds: string[];
   pullsWatermark?: string;
   seenPrOpened?: number[];
 }
@@ -75,44 +74,25 @@ export async function pollRepoEvents(
   const cursorState = decodeCursorState(rawCursor);
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS) * 1000);
   const maxEvents = clampMaxEvents(options.maxEvents);
+  const window = await readRepoFeedWindow(api, owner, repo, args.perPage);
 
   if (!cursorState) {
-    const feed = await api.listRepoEvents(owner, repo, { perPage: args.perPage });
-    const pullsWatermark = newestPullsWatermark(feed, api.now());
     const state: RepoEventsCursorState = {
-      v: 1,
+      v: 2,
       kind: "repo.events",
-      lastEventId: highestEventId(feed),
-      pullsWatermark,
+      seenEventIds: window.map(({ id }) => id),
+      pullsWatermark: newestPullsWatermark(window.map(({ raw }) => raw), api.now()),
       seenPrOpened: [],
     };
     return { events: [], cursor: encodeState(state), hasMore: false, nextPollMs };
   }
 
-  const state: RepoEventsCursorState = {
-    v: 1,
-    kind: "repo.events",
-    lastEventId: cursorState.lastEventId,
-    pullsWatermark: cursorState.pullsWatermark,
-    seenPrOpened: [...(cursorState.seenPrOpened ?? [])],
-  };
+  const state = cursorState;
   const seenPrOpened = new Set(state.seenPrOpened ?? []);
-
-  const { collected, highestId: fetchedHighest } = await collectFreshFeedEvents(
-    api, owner, repo, state.lastEventId, args.perPage,
-  );
-
-  // Oldest first so downstream wake gates observe cause before effect.
-  collected.sort((left, right) =>
-    compareGithubEventIds(asString(asRecord(left).id) ?? "0", asString(asRecord(right).id) ?? "0"),
-  );
-
-  // Candidates are events that passed every projection filter and are
-  // therefore deliverable. Events dropped by `eventTypes` or `maxAgeMs` are
-  // intentionally filtered; the checkpoint may advance past them.
-  const candidates: PluginEvent[] = [];
-  const candidateIds: string[] = [];
-  for (const raw of collected) {
+  const seen = new Set(state.seenEventIds);
+  let hasMore = false;
+  let events: PluginEvent[] = [];
+  for (const { id, raw } of unseenFeedEntries(window, seen)) {
     let event = raw;
     if (needsHydration(event)) {
       event = await hydrateRepoEvent(api, owner, repo, args.perPage, event);
@@ -120,41 +100,31 @@ export async function pollRepoEvents(
     const item = normalizeRepoEventItem(args.repo, event, {
       eventTypes: args.eventTypes,
     });
-    if (!item) {
-      continue;
-    }
-    if (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now())) {
+    if (!item || (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now()))) {
+      seen.add(id);
       continue;
     }
     const number = asNumber(item.data.number);
-    if (number !== undefined && isPrOpenedItem(item) && seenPrOpened.has(number)) {
+    const prOpenedNumber = isPrOpenedItem(item) ? number : undefined;
+    if (prOpenedNumber !== undefined && seenPrOpened.has(prOpenedNumber)) {
       // This opening was already delivered - usually via the #221 pulls
       // compensation in an earlier cursor. Suppress the duplicate so both
       // paths share one semantic identity per PR opening.
+      seen.add(id);
       continue;
     }
-    candidates.push(item);
-    candidateIds.push(asString(asRecord(event).id) ?? "");
-    if (number !== undefined && isPrOpenedItem(item)) {
-      seenPrOpened.add(number as number);
+    if (events.length >= maxEvents) {
+      hasMore = true;
+      continue;
+    }
+    events.push(item);
+    seen.add(id);
+    if (prOpenedNumber !== undefined) {
+      seenPrOpened.add(prOpenedNumber);
     }
   }
 
-  let hasMore = false;
-  let events = candidates;
-  if (candidates.length > maxEvents) {
-    events = candidates.slice(0, maxEvents);
-    hasMore = true;
-  }
-
-  // Checkpoint advance: past intentionally filtered events only when the
-  // full candidate list was returned. Under truncation the checkpoint stops
-  // at the last delivered id so the next poll resumes the undelivered
-  // remainder instead of skipping it.
-  const checkpointId = hasMore ? candidateIds[maxEvents - 1] : fetchedHighest;
-  if (checkpointId && (!state.lastEventId || compareGithubEventIds(checkpointId, state.lastEventId) > 0)) {
-    state.lastEventId = checkpointId;
-  }
+  state.seenEventIds = checkpointFeedWindow(window, seen);
 
   // #221 compensation applies the same projection and shares one delivery
   // budget with the feed events; it never checkpoints undelivered PRs.
@@ -177,43 +147,6 @@ export async function pollRepoEvents(
 }
 
 
-/**
- * Shared feed pull: fetch up to three pages and return only events newer than
- * the checkpoint id, oldest-first. Used by both the repo-wide and PR-scoped
- * event planes so #282 full-page semantics stay identical.
- */
-export async function collectFreshFeedEvents(
-  api: GithubApi,
-  owner: string,
-  repo: string,
-  lastEventId: string | undefined,
-  perPage: number | undefined,
-): Promise<{ collected: Array<Record<string, unknown>>; highestId: string | undefined }> {
-  const collected: Array<Record<string, unknown>> = [];
-  let highestId: string | undefined;
-  for (let page = 1; page <= MAX_PAGES_PER_POLL; page += 1) {
-    const feed = await api.listRepoEvents(owner, repo, { perPage, page });
-    const fresh = feed.filter((event) => {
-      const id = asString(asRecord(event).id);
-      if (!id) {
-        return false;
-      }
-      if (!highestId || compareGithubEventIds(id, highestId) > 0) {
-        highestId = id;
-      }
-      return !lastEventId || compareGithubEventIds(id, lastEventId) > 0;
-    });
-    collected.push(...fresh);
-    if (fresh.length === 0 || feed.length < (perPage ?? DEFAULT_REPO_EVENTS_PER_PAGE)) {
-      break;
-    }
-  }
-  collected.sort((left, right) =>
-    compareGithubEventIds(asString(asRecord(left).id) ?? "0", asString(asRecord(right).id) ?? "0"),
-  );
-  return { collected, highestId };
-}
-
 function clampMaxEvents(maxEvents: number | undefined): number {
   if (typeof maxEvents !== "number" || !Number.isFinite(maxEvents) || maxEvents <= 0) {
     return 50;
@@ -235,7 +168,13 @@ function decodeCursorState(rawCursor: string | null | undefined): RepoEventsCurs
   if (record.kind !== "repo.events") {
     throw invalidParams("cursor does not belong to github.repo.events", { field: "cursor", reason: "wrong_kind" });
   }
-  return record as unknown as RepoEventsCursorState;
+  return {
+    v: 2,
+    kind: "repo.events",
+    seenEventIds: decodeSeenFeedIds(record),
+    pullsWatermark: asString(record.pullsWatermark),
+    seenPrOpened: Array.isArray(record.seenPrOpened) ? record.seenPrOpened : undefined,
+  };
 }
 
 function encodeState(state: RepoEventsCursorState): string {
@@ -259,22 +198,6 @@ export function parseRepoEventsArguments(raw: Record<string, unknown>): RepoEven
       ? { pollIntervalSecs: asNumber(raw.pollIntervalSecs) as number }
       : {}),
   };
-}
-
-/** Highest (newest) GitHub feed event id within a fetched page. */
-export function highestFeedEventId(feed: Array<Record<string, unknown>>): string | undefined {
-  let highest: string | undefined;
-  for (const raw of feed) {
-    const id = asString(asRecord(raw).id);
-    if (id && (!highest || compareGithubEventIds(id, highest) > 0)) {
-      highest = id;
-    }
-  }
-  return highest;
-}
-
-function highestEventId(feed: Array<Record<string, unknown>>): string | undefined {
-  return highestFeedEventId(feed);
 }
 
 function newestPullsWatermark(feed: Array<Record<string, unknown>>, now: Date): string {
@@ -317,7 +240,7 @@ async function hydrateRepoEvent(
   if (!eventId) {
     return raw;
   }
-  for (let page = 1; page <= MAX_PAGES_PER_POLL; page += 1) {
+  for (let page = 1; page <= MAX_REPO_FEED_PAGES; page += 1) {
     let feed: Array<Record<string, unknown>>;
     try {
       feed = await api.listRepoEvents(owner, repo, { perPage, page });

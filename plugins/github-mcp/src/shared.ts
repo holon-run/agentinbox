@@ -54,16 +54,3 @@ export function parseRepoRef(repo: string): { owner: string; name: string } {
   }
   return { owner: parts[0], name: parts[1] };
 }
-
-/**
- * GitHub repo-event feed ids are decimal strings that increase over time.
- * Compare numerically so a string compare cannot misorder 999 vs 1000.
- */
-export function compareGithubEventIds(left: string, right: string): number {
-  const leftNumber = Number(left);
-  const rightNumber = Number(right);
-  if (Number.isSafeInteger(leftNumber) && Number.isSafeInteger(rightNumber)) {
-    return leftNumber - rightNumber;
-  }
-  return left < right ? -1 : left > right ? 1 : 0;
-}
