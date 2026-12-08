@@ -29,7 +29,8 @@ test("first poll emits a baseline snapshot and captures the feed head", async ()
   assert.equal(meta!.lifecycle, undefined);
   const state = decodeCursorJson(outcome.cursor);
   assert.equal(state.kind, "pr.activity");
-  assert.equal(state.lastEventId, "100");
+  assert.equal(state.v, 2);
+  assert.deepEqual(state.seenEventIds, ["100"]);
   assert.equal(state.baselineDone, true);
 });
 
@@ -73,7 +74,37 @@ test("subsequent polls scope feed events to the target PR", async () => {
   assert.equal(outcome.events.length, 1);
   assert.equal(outcome.events[0].data.number, 55);
   assert.equal(outcome.events[0].data.action, "synchronize");
-  assert.equal(decodeCursorJson(outcome.cursor).lastEventId, "202");
+  assert.deepEqual(new Set(decodeCursorJson(outcome.cursor).seenEventIds as string[]), new Set(["200", "201", "202"]));
+});
+
+test("v1 replay delivers a historical close and reopen without retiring an open PR", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "900", baselineDone: true }),
+  ).toString("base64url");
+  const closedAt = "2026-12-02T11:10:00Z";
+  const feed = [
+    repoEvent("200", {
+      type: "PullRequestEvent",
+      created_at: "2026-12-02T11:20:00Z",
+      payload: { action: "reopened", pull_request: pullRequest() },
+    }),
+    repoEvent("300", {
+      type: "PullRequestEvent",
+      created_at: closedAt,
+      payload: { action: "closed", pull_request: pullRequest({ state: "closed", closed_at: closedAt }) },
+    }),
+  ];
+  const api = createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]);
+  const args = { repo: REPO, number: 55 };
+  const first = await pollPrActivity(api, args, cursor, { maxEvents: 1 });
+  assert.deepEqual(first.events.map(({ data }) => data.action), ["closed"]);
+  assert.equal(first.events[0]._meta?.["io.holon.inbox"]?.lifecycle, undefined);
+  assert.equal(first.hasMore, true);
+
+  const second = await pollPrActivity(api, args, first.cursor, { maxEvents: 1 });
+  assert.deepEqual(second.events.map(({ data }) => data.action), ["reopened"]);
+  assert.equal(second.events[0]._meta?.["io.holon.inbox"]?.lifecycle, undefined);
+  assert.equal(second.hasMore, false);
 });
 
 test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot safety net", async () => {
@@ -136,8 +167,7 @@ test("maxEvents truncation resumes after the last delivered feed event", async (
   assert.equal(first.hasMore, true);
   assert.equal(first.events[0].name, "github.pr.activity");
   assert.equal(first.events[1].name, "github.pr.activity");
-  // Checkpoint stops at the last delivered id, so 903 is not skipped.
-  assert.equal(decodeCursorJson(first.cursor).lastEventId, "902");
+  assert.deepEqual(new Set(decodeCursorJson(first.cursor).seenEventIds as string[]), new Set(["900", "901", "902"]));
 
   const second = await pollPrActivity(
     createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]),
@@ -148,7 +178,7 @@ test("maxEvents truncation resumes after the last delivered feed event", async (
   assert.equal(second.events.length, 1);
   assert.equal(second.events[0].eventId.endsWith(":event:903"), true);
   assert.equal(second.hasMore, false);
-  assert.equal(decodeCursorJson(second.cursor).lastEventId, "903");
+  assert.ok((decodeCursorJson(second.cursor).seenEventIds as string[]).includes("903"));
 });
 
 test("a truncated response drops the terminal safety net without persisting its marker", async () => {

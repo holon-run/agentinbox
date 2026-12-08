@@ -7,16 +7,17 @@
  *   compensates the missing `PullRequestEvent.opened` problem for PRs that
  *   predate the subscription (#221);
  * - subsequent polls re-use the repo feed full-page pull with a PR filter;
- * - PR closed/merged events carry `lifecycle.terminal` so the host can
- *   auto-retire the binding (RFC "Ephemeral Subscription Auto-Retirement"),
+ * - PR closed/merged events carry `lifecycle.terminal` when the PR is
+ *   currently closed, so the host can auto-retire the binding,
  *   with a one-shot synthetic terminal event as a safety net when the feed
  *   itself drops the closed event.
  */
 
 import { invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
-import { collectFreshFeedEvents, DEFAULT_REPO_EVENT_TYPES, highestFeedEventId, normalizeRepoEventItem } from "./repo_events";
-import { asBoolean, asNumber, asRecord, asString, compareGithubEventIds, parseRepoRef, truncateText } from "./shared";
+import { DEFAULT_REPO_EVENT_TYPES, normalizeRepoEventItem } from "./repo_events";
+import { checkpointFeedWindow, decodeSeenFeedIds, readRepoFeedWindow, unseenFeedEntries } from "./repo_feed";
+import { asBoolean, asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
 
 export const PR_ACTIVITY_EVENT_NAME = "github.pr.activity";
 
@@ -30,9 +31,9 @@ export interface PrActivityArguments {
 }
 
 interface PrActivityCursorState {
-  v: 1;
+  v: 2;
   kind: "pr.activity";
-  lastEventId?: string;
+  seenEventIds: string[];
   baselineDone?: boolean;
   terminalFingerprint?: string;
 }
@@ -90,17 +91,17 @@ export async function pollPrActivity(
   });
   const prState = asString(pull.state) ?? "unknown";
   const prMerged = asBoolean(pull.merged) ?? false;
+  const window = await readRepoFeedWindow(api, owner, repo);
 
   if (!cursorState) {
     // Baseline poll: capture the feed head without replaying history, then
     // deliver one observed snapshot so a late subscriber immediately learns
     // the PR's current state (#221 compensation for pre-existing PRs).
-    const feed = await api.listRepoEvents(owner, repo, { perPage: 100 });
     const baseline: PrActivityCursorState = {
-      v: 1,
+      v: 2,
       kind: "pr.activity",
       baselineDone: true,
-      lastEventId: highestFeedEventId(feed),
+      seenEventIds: window.map(({ id }) => id),
       terminalFingerprint: terminalFingerprint(pull),
     };
     return {
@@ -111,74 +112,45 @@ export async function pollPrActivity(
     };
   }
 
-  const state: PrActivityCursorState = {
-    v: 1,
-    kind: "pr.activity",
-    lastEventId: cursorState.lastEventId,
-    baselineDone: cursorState.baselineDone,
-    terminalFingerprint: cursorState.terminalFingerprint,
-  };
-
+  const state = cursorState;
   const eventTypes = args.eventTypes ?? DEFAULT_REPO_EVENT_TYPES.filter((type) => type.startsWith("PullRequest") || type === "IssueCommentEvent");
-  const { collected, highestId } = await collectFreshFeedEvents(api, owner, repo, state.lastEventId, 100);
-
+  const seen = new Set(state.seenEventIds);
   const maxEvents = clampPrMaxEvents(options.maxEvents);
-
-  // Candidates are feed events for this PR that passed every projection
-  // filter. Each carries this plane's event name so consumers can identify
-  // the subscribed event, not the repo-wide one.
-  const candidates: PluginEvent[] = [];
-  const candidateIds: string[] = [];
-  for (const raw of collected) {
+  const events: PluginEvent[] = [];
+  let hasMore = false;
+  for (const { id, raw } of unseenFeedEntries(window, seen)) {
     const item = normalizeRepoEventItem(args.repo, raw, { eventTypes });
-    if (!item) {
+    if (!item || item.data.number !== args.number || item.data.isPullRequest !== true
+        || (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now()))) {
+      seen.add(id);
       continue;
     }
-    if (item.data.number !== args.number || item.data.isPullRequest !== true) {
+    if (events.length >= maxEvents) {
+      hasMore = true;
       continue;
     }
-    if (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now())) {
-      continue;
-    }
-    if (item.data.eventType === "PullRequestEvent" && (item.data.action === "closed" || item.data.action === "merged")) {
+    // Replayed or late close events must not retire a now-open PR's binding.
+    if (prState === "closed" && item.data.eventType === "PullRequestEvent"
+        && (item.data.action === "closed" || item.data.action === "merged")) {
       item._meta = { ...(item._meta ?? {}), "io.holon.inbox": withTerminalLifecycle(item._meta?.["io.holon.inbox"], prMerged ? "merged" : "closed") };
     }
     item.name = PR_ACTIVITY_EVENT_NAME;
-    candidates.push(item);
-    candidateIds.push(asString(asRecord(raw).id) ?? "");
+    events.push(item);
+    seen.add(id);
   }
 
-  // Safety net: the public feed sometimes drops the closed event entirely
-  // (#221). One synthetic terminal candidate per close transition joins the
-  // same delivery budget as the feed events.
+  // The safety net shares the feed budget. Persist its marker only on delivery.
   const fingerprint = terminalFingerprint(pull);
-  const terminalCandidate = prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint
-    ? syntheticTerminalEvent(args.repo, args.number, pull)
-    : null;
-
-  const combined = terminalCandidate ? [...candidates, terminalCandidate] : candidates;
-  let hasMore = false;
-  let events = combined;
-  if (combined.length > maxEvents) {
-    events = combined.slice(0, maxEvents);
-    hasMore = true;
+  if (prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint) {
+    if (events.length < maxEvents) {
+      events.push(syntheticTerminalEvent(args.repo, args.number, pull));
+      state.terminalFingerprint = fingerprint;
+    } else {
+      hasMore = true;
+    }
   }
 
-  // Checkpoint: advance past intentionally filtered feed events only when
-  // nothing was truncated; under truncation stop at the last delivered id so
-  // the next poll resumes the undelivered remainder.
-  const checkpointId = hasMore ? candidateIds[maxEvents - 1] : highestId;
-  if (checkpointId && (!state.lastEventId || compareGithubEventIds(checkpointId, state.lastEventId) > 0)) {
-    state.lastEventId = checkpointId;
-  }
-
-  // Persist the terminal marker only when the terminal event was actually
-  // returned: a dropped event must re-derive on the next poll instead of
-  // being permanently suppressed.
-  if (terminalCandidate && fingerprint && events.includes(terminalCandidate)) {
-    state.terminalFingerprint = fingerprint;
-  }
-
+  state.seenEventIds = checkpointFeedWindow(window, seen);
   return { events, cursor: encodeState(state), hasMore, nextPollMs };
 }
 
@@ -297,7 +269,13 @@ function decodeCursorState(rawCursor: string | null | undefined): PrActivityCurs
   if (record.kind !== "pr.activity") {
     throw invalidParams("cursor does not belong to github.pr.activity", { field: "cursor", reason: "wrong_kind" });
   }
-  return record as unknown as PrActivityCursorState;
+  return {
+    v: 2,
+    kind: "pr.activity",
+    seenEventIds: decodeSeenFeedIds(record),
+    baselineDone: asBoolean(record.baselineDone),
+    terminalFingerprint: asString(record.terminalFingerprint),
+  };
 }
 
 function encodeState(state: PrActivityCursorState): string {
