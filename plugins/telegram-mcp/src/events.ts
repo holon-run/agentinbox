@@ -147,7 +147,10 @@ export async function pollEvents(api: TelegramBotApi, params: RecordValue, now =
   const limit = Math.min(nonNegative(params.maxEvents, "maxEvents") ?? 100, 100);
   const maxAgeMs = nonNegative(params.maxAgeMs, "maxAgeMs");
   const events: ReturnType<typeof normalize>[] = [];
-  let cursor = (params.cursor as string | null | undefined) ?? null;
+  // A poll with nothing new keeps the caller's cursor. PollEventsResult defers `cursor` as a
+  // required string, so an absent checkpoint must serialize as "" rather than null: null fails
+  // the client's deserialization and is reported as an untyped protocol error.
+  let cursor = (params.cursor as string | null | undefined) ?? "";
   let hasMore = false;
   const truncated = limit > 0 && previous !== undefined && now - previous.observedAt >= RETENTION_MS;
   if (limit > 0) {

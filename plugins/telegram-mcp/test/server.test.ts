@@ -85,6 +85,16 @@ test("replays an uncommitted page across restart and acknowledges only a resumed
   assert.equal(drained.cursor, resumed.cursor);
 });
 
+test("an empty poll returns an empty-string cursor the client can deserialize", async () => {
+  const api: typeof fetch = async () => envelope([]);
+  const result = (await setup(api).call("events/poll", { name: EVENT_NAME, maxEvents: 2 })).result as any;
+  // uxc's PollEventsResult declares `cursor: String` (required), so a null checkpoint fails
+  // deserialization and surfaces as an untyped protocol error that degrades the binding.
+  assert.equal(typeof result.cursor, "string");
+  assert.equal(result.cursor, "");
+  assert.deepEqual(result.events, []);
+});
+
 test("filters entries locally but advances through filtered pages and rejects scope changes", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const api: typeof fetch = async (_url, init) => {
