@@ -77,6 +77,36 @@ test("subsequent polls scope feed events to the target PR", async () => {
   assert.deepEqual(new Set(decodeCursorJson(outcome.cursor).seenEventIds as string[]), new Set(["200", "201", "202"]));
 });
 
+test("v1 replay delivers a historical close and reopen without retiring an open PR", async () => {
+  const cursor = Buffer.from(
+    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "900", baselineDone: true }),
+  ).toString("base64url");
+  const closedAt = "2026-12-02T11:10:00Z";
+  const feed = [
+    repoEvent("200", {
+      type: "PullRequestEvent",
+      created_at: "2026-12-02T11:20:00Z",
+      payload: { action: "reopened", pull_request: pullRequest() },
+    }),
+    repoEvent("300", {
+      type: "PullRequestEvent",
+      created_at: closedAt,
+      payload: { action: "closed", pull_request: pullRequest({ state: "closed", closed_at: closedAt }) },
+    }),
+  ];
+  const api = createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]);
+  const args = { repo: REPO, number: 55 };
+  const first = await pollPrActivity(api, args, cursor, { maxEvents: 1 });
+  assert.deepEqual(first.events.map(({ data }) => data.action), ["closed"]);
+  assert.equal(first.events[0]._meta?.["io.holon.inbox"]?.lifecycle, undefined);
+  assert.equal(first.hasMore, true);
+
+  const second = await pollPrActivity(api, args, first.cursor, { maxEvents: 1 });
+  assert.deepEqual(second.events.map(({ data }) => data.action), ["reopened"]);
+  assert.equal(second.events[0]._meta?.["io.holon.inbox"]?.lifecycle, undefined);
+  assert.equal(second.hasMore, false);
+});
+
 test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot safety net", async () => {
   const cursor = Buffer.from(
     JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "300", baselineDone: true }),

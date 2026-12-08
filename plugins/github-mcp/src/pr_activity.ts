@@ -7,8 +7,8 @@
  *   compensates the missing `PullRequestEvent.opened` problem for PRs that
  *   predate the subscription (#221);
  * - subsequent polls re-use the repo feed full-page pull with a PR filter;
- * - PR closed/merged events carry `lifecycle.terminal` so the host can
- *   auto-retire the binding (RFC "Ephemeral Subscription Auto-Retirement"),
+ * - PR closed/merged events carry `lifecycle.terminal` when the PR is
+ *   currently closed, so the host can auto-retire the binding,
  *   with a one-shot synthetic terminal event as a safety net when the feed
  *   itself drops the closed event.
  */
@@ -129,7 +129,9 @@ export async function pollPrActivity(
       hasMore = true;
       continue;
     }
-    if (item.data.eventType === "PullRequestEvent" && (item.data.action === "closed" || item.data.action === "merged")) {
+    // Replayed or late close events must not retire a now-open PR's binding.
+    if (prState === "closed" && item.data.eventType === "PullRequestEvent"
+        && (item.data.action === "closed" || item.data.action === "merged")) {
       item._meta = { ...(item._meta ?? {}), "io.holon.inbox": withTerminalLifecycle(item._meta?.["io.holon.inbox"], prMerged ? "merged" : "closed") };
     }
     item.name = PR_ACTIVITY_EVENT_NAME;
