@@ -1,0 +1,92 @@
+export type Json = Record<string, unknown>;
+
+export interface Attachment {
+  attachmentSelector: string;
+  filename: string;
+  contentType: string;
+  size: number;
+}
+
+export interface Message {
+  messageId: string;
+  threadId?: string;
+  from?: string;
+  to?: string[];
+  cc?: string[];
+  subject?: string;
+  date?: string;
+  snippet?: string;
+  attachments?: Attachment[];
+}
+
+export interface Page {
+  messages: Message[];
+  state: Json;
+  hasMore?: boolean;
+}
+
+export interface Provider {
+  poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number): Promise<Page>;
+  inspect(messageId: string): Promise<Message>;
+  body(messageId: string, format: "text" | "html"): Promise<string>;
+  download(messageId: string, attachment: Attachment, maxBytes: number): Promise<Buffer>;
+}
+
+// Only construct these errors with trusted strings, never upstream response text.
+export class PluginError extends Error {
+  constructor(message: string, readonly status?: number) { super(message); }
+}
+export class InvalidParams extends PluginError {}
+
+export function record(value: unknown): Json {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new PluginError("Expected an object.");
+  }
+  return value as Json;
+}
+
+export function secureUrl(input: string): URL {
+  try {
+    const url = new URL(input);
+    if (url.protocol === "https:" && !url.username && !url.password && !url.hash) return url;
+  } catch {
+    // URL exceptions may contain credentials.
+  }
+  throw new PluginError("Email endpoint must use HTTPS without embedded credentials or fragments.");
+}
+
+export async function requestBytes(url: URL, init: RequestInit, maxBytes: number, fetcher = fetch): Promise<Buffer> {
+  try {
+    secureUrl(url.href);
+    const res = await fetcher(url, { ...init, redirect: "error", signal: AbortSignal.timeout(25_000) });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new PluginError(`Email provider returned HTTP ${res.status}.`, res.status);
+    }
+    if (Number(res.headers.get("content-length")) > maxBytes) {
+      await res.body?.cancel();
+      throw new PluginError("Email provider response exceeds the byte limit.");
+    }
+    if (!res.body) return Buffer.alloc(0);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of res.body) {
+      total += chunk.byteLength;
+      if (total > maxBytes) throw new PluginError("Email provider response exceeds the byte limit.");
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks, total);
+  } catch (error) {
+    if (error instanceof PluginError) throw error;
+    throw new PluginError("Email provider request failed.");
+  }
+}
+
+export async function requestJson(url: URL, init: RequestInit, fetcher = fetch): Promise<Json> {
+  const bytes = await requestBytes(url, init, 40 * 1024 * 1024, fetcher);
+  try {
+    return record(JSON.parse(bytes.toString("utf8")));
+  } catch {
+    throw new PluginError("Email provider returned an invalid JSON object.");
+  }
+}

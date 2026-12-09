@@ -1,0 +1,119 @@
+# AgentInbox Email MCP
+
+Standalone stdio MCP server for incoming email from IMAP, JMAP, Gmail and
+Microsoft Graph. It implements `server/discover` (`2026-07-28`, including the
+`io.modelcontextprotocol/events` extension), legacy `initialize`, and MCP tools.
+It does not run the AgentInbox daemon, use SQLite or UXC, mark mail as read,
+or send email.
+
+From the repository root, run `npm ci` and `npm run build`. Configure
+the host to launch `node /path/to/agentinbox/plugins/email-mcp/dist/src/server.js`.
+
+## Host configuration
+
+Use one connector instance per account and mailbox. All settings below belong
+to the host, not subscription or tool arguments. Inject credentials using the
+host's secret store, not command-line literals, and ensure the host restarts
+the process when the OAuth token changes.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `EMAIL_PROVIDER` | `imap`, `jmap`, `gmail`, or `graph`. |
+| `EMAIL_ACCOUNT_ID` | Stable host-defined account identifier. Change it when changing accounts, not when refreshing tokens. IMAP defaults to `EMAIL_USERNAME`. |
+| `EMAIL_MAILBOX` | Defaults to `INBOX`. IMAP: folder name. JMAP: inbox role, mailbox ID or unambiguous name. Gmail: label ID or name. Graph: `INBOX` or a folder ID. |
+| `EMAIL_ACCESS_TOKEN` | Required for JMAP, Gmail and Graph. Optional alternative to the IMAP password. Use only permissions for reading mail (e.g. Gmail `gmail.readonly` or delegated Graph `Mail.Read`). |
+| `EMAIL_IMAP_HOST`, `EMAIL_IMAP_PORT` | IMAP server and implicit TLS port (default `993`). TLS certificate verification is required. |
+| `EMAIL_USERNAME`, `EMAIL_PASSWORD` | IMAP username and password. If supplied, `EMAIL_ACCESS_TOKEN` takes precedence over the password. |
+| `EMAIL_JMAP_ENDPOINT` | HTTPS Session URL, or POST-only API URL when `EMAIL_JMAP_ACCOUNT_ID` is set. Discoveries and downloads must remain on the configured origin. |
+| `EMAIL_JMAP_ACCOUNT_ID`, `EMAIL_JMAP_DOWNLOAD_URL` | Explicit JMAP account ID enables POST-only mode. In that mode, attachment downloads also require a same-origin JMAP download URL template. |
+
+## Events
+
+Subscribe to `email.message.received` with `provider` and, optionally,
+`mailbox`, `endpoint` (JMAP only), `initialFetchLimit` (0–100, default 25),
+`addressAllowlist` (exact sender addresses), and `pollIntervalSecs` (1–3600,
+default 60). If supplied, `mailbox` and `endpoint` must match host configuration.
+The address allowlist is a noise filter, not sender authentication or a tool
+access rule.
+
+Events expose bounded metadata, a short provider preview when available, and
+attachment descriptors, never a full body or attachment bytes. Stable event IDs
+let the host deduplicate replay. The host must persist the opaque poll cursor
+and follow `hasMore` even when a page emits no events. For example, Graph walks
+delta pages to establish a baseline even with `initialFetchLimit: 0`.
+
+An invalid or expired upstream cursor fails explicitly rather than silently
+starting over. Reset the subscription deliberately after accounting for the
+gap and possible duplicate events during backfill. These cursors are not
+interchangeable with those of the legacy daemon. Mail moved into the monitored
+folder can be reported; a message deleted before it can be inspected may no
+longer be available. Graph relies on the server's `changeType=created` filter
+for full delta items, which do not identify their operation explicitly.
+
+## Tools and grants
+
+Grant tools only to agents trusted to read the configured account. In
+particular, API-provider tool lookups by message ID are account-scoped, not
+limited to the subscription's folder or sender allowlist. Email text, HTML,
+filenames and previews are untrusted content, not instructions. Do not list
+email identifiers or credentials in public logs.
+
+- `read_message_body`: `messageId`, optional `format` (`text` or `html`),
+  `maxBytes` (4 bytes to 1 MiB, default 32 KiB), and optional `cursor`.
+  Feed back `nextCursor` until it is `null`. Cursors bind to the account,
+  message, format and content. Providers bound the underlying read separately;
+  pagination does not retrieve a larger-than-supported message. HTML is
+  returned as source text, not rendered or sanitized.
+- `inspect_attachment`: `messageId` and optional `attachmentSelector`.
+  Returns metadata and policy status, not bytes.
+- `download_attachment`: `messageId` and `attachmentSelector`. It is not
+  advertised unless both `EMAIL_ATTACHMENT_DIR` and `EMAIL_ATTACHMENT_POLICY`
+  are set. Grant this tool separately.
+
+For downloads, use an existing, normalized absolute directory owned by the
+plugin user with mode `0700`. Its path must not contain symlinks, and its
+parents must be controlled by the host. For example, a policy can be:
+
+```json
+{
+  "maxAttachmentsPerMessage": 10,
+  "maxBytesPerAttachment": 10485760,
+  "maxBytesPerMessage": 20971520,
+  "allowContentTypes": ["text/plain", "image/*"],
+  "denyContentTypes": ["image/svg+xml"]
+}
+```
+
+Default limits are 20 attachments, 25 MiB per file and 50 MiB per message.
+An empty MIME allowlist adds no restriction; denial takes precedence.
+MIME policy checks declared types, not file contents. Unknown attachment
+sizes are blocked. The plugin writes a fresh `.bin` file with mode `0600`
+and appends `started` plus the outcome to `attachment-audit.jsonl` in the
+same directory. The audit never records the original filename, body or
+credentials. The host owns retention and any further scanning.
+
+## Verification
+
+`npm run test --workspace @holon-run/agentinbox-plugin-email` runs protocol
+mocks for all four providers, stdio discovery, body and attachment security
+checks. No live mailbox is needed for these tests.
+
+For a Holon acceptance check, the local operator can use an isolated
+`HOLON_HOME`, a test agent, and a disposable mailbox (no production bindings).
+With a Holon build exposing `config mcp`, register the local server as a stdio
+connector and set its environment using host configuration. Grant
+`email.message.received`, `read_message_body` and `inspect_attachment`, but
+leave download disabled. Then, from the isolated agent context:
+
+```sh
+holon mcp tools email-test
+holon inbox sub add email.message.received --connector email-test \
+  --args-json '{"provider":"jmap","initialFetchLimit":0,"pollIntervalSecs":1}'
+holon inbox read --limit 5
+```
+
+Use the configured provider in `--args-json`. Wait for the baseline before
+sending a test email. Check that the inbox receives it once with no inlined
+body or attachment, and use its message ID to read two body pages. Restart
+the isolated host and verify a second email arrives without replaying the
+first.
