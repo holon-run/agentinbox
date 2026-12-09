@@ -85,20 +85,36 @@ test("replays an uncommitted page across restart and acknowledges only a resumed
   assert.equal(drained.cursor, resumed.cursor);
 });
 
-test("an empty poll returns an empty-string cursor the client can deserialize", async () => {
+test("an absent checkpoint is omitted and an empty-string cursor round trips", async () => {
   const api: typeof fetch = async () => envelope([]);
   const result = (await setup(api).call("events/poll", { name: EVENT_NAME, maxEvents: 2 })).result as any;
-  // uxc's PollEventsResult declares `cursor: String` (required), so a null checkpoint fails
-  // deserialization and surfaces as an untyped protocol error that degrades the binding.
-  assert.equal(typeof result.cursor, "string");
-  assert.equal(result.cursor, "");
+  // uxc's PollEventsResult treats an absent or null cursor as None, so a fresh poll must not
+  // invent "": echoing "" would replace a host's stored checkpoint with none on the next page.
+  assert.equal(Object.hasOwn(result, "cursor"), false, "a fresh poll must omit the cursor");
   assert.deepEqual(result.events, []);
-  // Round trip: the emitted "" must be accepted back as "no checkpoint" instead of -32602.
-  const roundTrip = (await setup(api).call("events/poll", { name: EVENT_NAME, cursor: result.cursor })).result as any;
+  // Round trip: the host replays "" as "no checkpoint" and must get "" back, not -32602.
+  const roundTrip = (await setup(api).call("events/poll", { name: EVENT_NAME, cursor: "" })).result as any;
   assert.equal(roundTrip.cursor, "");
   assert.deepEqual(roundTrip.events, []);
-  const echoed = await setup(api).call("events/poll", { name: EVENT_NAME, cursor: "" });
-  assert.equal(echoed.error, undefined, 'an empty-string cursor must not raise -32602');
+});
+
+test("an empty page after a non-empty page keeps the real checkpoint", async () => {
+  const api: typeof fetch = async () => envelope([]);
+  const pages = [
+    [{ update_id: 5, message: message(5, 1, "private", "hello").message }],
+    [],
+  ];
+  let index = 0;
+  const sequenced: typeof fetch = async () => envelope(pages[index++] ?? []);
+  const poll = { name: EVENT_NAME, maxEvents: 2 };
+  const first = (await setup(sequenced).call("events/poll", poll)).result as any;
+  assert.equal(first.events.length, 1);
+  assert.equal(typeof first.cursor, "string");
+  // The host only persists checkpoints from non-empty pages, so the empty follower must not
+  // hand back "" and tempt a caller into clearing its offset.
+  const follower = (await setup(sequenced).call("events/poll", { ...poll, cursor: first.cursor })).result as any;
+  assert.equal(follower.events.length, 0);
+  assert.equal(follower.cursor, first.cursor);
 });
 
 test("filters entries locally but advances through filtered pages and rejects scope changes", async () => {

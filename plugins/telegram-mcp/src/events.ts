@@ -74,8 +74,8 @@ function options(args: RecordValue) {
 }
 
 function checkpoint(raw: unknown, scope: string) {
-  // An empty string is the "no checkpoint" cursor this server emits from an empty poll
-  // (a required `String` cannot be null), so accepting it back keeps the round trip symmetric.
+  // An empty string is the "no checkpoint" cursor a legacy client echoes back, so accepting
+  // it keeps that round trip symmetric; newer polls simply omit the cursor.
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (typeof raw !== "string" || raw.length > 256 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
     throw new InvalidParams("Invalid Telegram cursor.");
@@ -149,10 +149,11 @@ export async function pollEvents(api: TelegramBotApi, params: RecordValue, now =
   const limit = Math.min(nonNegative(params.maxEvents, "maxEvents") ?? 100, 100);
   const maxAgeMs = nonNegative(params.maxAgeMs, "maxAgeMs");
   const events: ReturnType<typeof normalize>[] = [];
-  // A poll with nothing new keeps the caller's cursor. PollEventsResult defers `cursor` as a
-  // required string, so an absent checkpoint must serialize as "" rather than null: null fails
-  // the client's deserialization and is reported as an untyped protocol error.
-  let cursor = (params.cursor as string | null | undefined) ?? "";
+  // A poll with nothing new keeps the caller's cursor by returning the very same value. An
+  // absent checkpoint must stay absent: a resumed host sends "" for "no checkpoint", and
+  // echoing "" back would replace its stored cursor with none on the next empty page. uxc's
+  // PollEventsResult accepts null/absent (None) and preserves "" as an opaque value.
+  let cursor: string | undefined = typeof params.cursor === "string" ? params.cursor : undefined;
   let hasMore = false;
   const truncated = limit > 0 && previous !== undefined && now - previous.observedAt >= RETENTION_MS;
   if (limit > 0) {
@@ -183,5 +184,12 @@ export async function pollEvents(api: TelegramBotApi, params: RecordValue, now =
     if (lastId !== undefined) cursor = Buffer.from(JSON.stringify([1, scope, lastId, now])).toString("base64url");
     hasMore = consumed === limit;
   }
-  return { resultType: "complete", events, cursor, truncated, hasMore, nextPollMs: hasMore ? 0 : config.nextPollMs };
+  return {
+    resultType: "complete",
+    events,
+    ...(cursor === undefined ? {} : { cursor }),
+    truncated,
+    hasMore,
+    nextPollMs: hasMore ? 0 : config.nextPollMs,
+  };
 }
