@@ -93,6 +93,12 @@ test("an empty poll returns an empty-string cursor the client can deserialize", 
   assert.equal(typeof result.cursor, "string");
   assert.equal(result.cursor, "");
   assert.deepEqual(result.events, []);
+  // Round trip: the emitted "" must be accepted back as "no checkpoint" instead of -32602.
+  const roundTrip = (await setup(api).call("events/poll", { name: EVENT_NAME, cursor: result.cursor })).result as any;
+  assert.equal(roundTrip.cursor, "");
+  assert.deepEqual(roundTrip.events, []);
+  const echoed = await setup(api).call("events/poll", { name: EVENT_NAME, cursor: "" });
+  assert.equal(echoed.error, undefined, 'an empty-string cursor must not raise -32602');
 });
 
 test("filters entries locally but advances through filtered pages and rejects scope changes", async () => {
@@ -311,4 +317,32 @@ test("a poll abandoned by its client never wedges later polls over real stdio", 
   assert.equal((third.result as any)?.resultType, "complete", "the drained slot keeps serving polls");
   assert.ok(!JSON.stringify(lines).includes(TOKEN));
   assert.equal(stderrText, "");
+});
+
+test("a client that closes its read side mid-session ends the server with code 0", async (t) => {
+  // A client closing stdout surfaces an asynchronous EPIPE 'error' on the writable, which the
+  // `.catch` on the handled response cannot observe; the server used to die with code 1.
+  const child = spawn(process.execPath, ["--require", "ts-node/register", "src/server.ts"], {
+    env: { ...process.env, TS_NODE_PROJECT: "tsconfig.json", TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_BASE: "http://127.0.0.1:9" },
+  });
+  t.after(() => child.kill());
+  let stderrText = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => { stderrText += chunk; });
+  const first = once(child.stdout, "data");
+  child.stdin.write(`${JSON.stringify(rpc("server/discover"))}\n`);
+  await first;
+  // Drop the read end after the first response and ask for a second one, so the next write
+  // lands on a pipe whose reader is gone. Ending stdin afterwards is the client closing the
+  // session; without the 'error' handler the pending write rejected with EPIPE and exited 1.
+  child.stdout.destroy();
+  child.stdin.write(`${JSON.stringify(rpc("tools/list", {}))}\n`);
+  child.stdin.end();
+  const exited = await Promise.race([
+    once(child, "exit") as Promise<[number | null, string | null]>,
+    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("server did not exit")), 20_000)),
+  ]);
+  assert.equal(exited[0], 0, "a closed client read side must not make the server exit non-zero");
+  assert.ok(!stderrText.includes("EPIPE"), "the EPIPE must be handled, not reported");
+  assert.ok(!stderrText.includes(TOKEN));
 });

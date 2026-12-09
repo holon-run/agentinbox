@@ -74,7 +74,9 @@ function options(args: RecordValue) {
 }
 
 function checkpoint(raw: unknown, scope: string) {
-  if (raw === undefined || raw === null) return undefined;
+  // An empty string is the "no checkpoint" cursor this server emits from an empty poll
+  // (a required `String` cannot be null), so accepting it back keeps the round trip symmetric.
+  if (raw === undefined || raw === null || raw === "") return undefined;
   if (typeof raw !== "string" || raw.length > 256 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
     throw new InvalidParams("Invalid Telegram cursor.");
   }

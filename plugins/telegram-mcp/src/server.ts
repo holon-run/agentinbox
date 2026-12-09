@@ -136,12 +136,22 @@ export function createServer(apiFactory = () => new TelegramBotApi(), now = Date
 export async function runStdio(input: NodeJS.ReadableStream, output: NodeJS.WritableStream) {
   const handle = createServer();
   const pending = new Set<Promise<void>>();
+  // A closed client surfaces an asynchronous EPIPE 'error' on the writable, which no promise
+  // `.catch` can observe. Swallow it here so a dying client ends this process with code 0.
+  let closed = false;
+  const onOutputError = () => { closed = true; };
+  output.on?.("error", onOutputError);
   function write(response: unknown) {
-    if (response !== null) output.write(`${JSON.stringify(response)}\n`);
+    if (response === null || closed) return;
+    try {
+      output.write(`${JSON.stringify(response)}\n`);
+    } catch {
+      closed = true;
+    }
   }
   const listener = createInterface({ input, crlfDelay: Infinity });
   listener.on("line", (line) => {
-    if (!line.trim()) return;
+    if (closed || !line.trim()) return;
     let value: unknown;
     try {
       value = JSON.parse(line);
@@ -154,6 +164,7 @@ export async function runStdio(input: NodeJS.ReadableStream, output: NodeJS.Writ
   });
   await new Promise<void>((resolve) => listener.once("close", resolve));
   await Promise.all(pending);
+  output.off?.("error", onOutputError);
 }
 
 if (require.main === module) {
