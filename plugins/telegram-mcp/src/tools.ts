@@ -71,7 +71,7 @@ export const TOOLS: ToolDescriptor[] = [
   },
   {
     name: "get_chat",
-    description: "Read a chat's type, title, username, description, forum flag, and member count.",
+    description: "Read a chat's type, title, username, description, forum flag, and member count when available.",
     inputSchema: {
       type: "object",
       required: ["chatId"],
@@ -242,6 +242,7 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
       if (args.fileName !== undefined && (typeof args.fileName !== "string" || !isSafeFileName(args.fileName))) {
         throw new InvalidParams("Invalid fileName.");
       }
+      await files.checkDownloadDirectory();
       const remote = await api.getFile(args.fileId);
       const bytes = await api.downloadFile(String(remote.filePath));
       const path = await files.save(args.fileName, String(remote.filePath), bytes);

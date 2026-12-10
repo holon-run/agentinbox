@@ -22,7 +22,7 @@ export class BotApiError extends Error {
 
 type BotMethod =
   | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
-  | "getChat" | "setMessageReaction" | "sendDocument" | "getFile";
+  | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "getFile";
 
 /** Standalone Bot API adapter, derived from src/sources/telegram.ts. Never expose upstream error text. */
 export class TelegramBotApi {
@@ -144,8 +144,9 @@ export class TelegramBotApi {
 
   async getChat(chatId: string | number): Promise<RecordValue> {
     const result = record(await this.#request("getChat", { chat_id: chatId }));
-    if (!result || !Number.isSafeInteger(result.id)) throw new BotApiError("Telegram getChat returned an invalid chat.");
-    const summary: RecordValue = { chatId: result.id };
+    const id = result?.id;
+    if (!result || typeof id !== "number" || !Number.isSafeInteger(id)) throw new BotApiError("Telegram getChat returned an invalid chat.");
+    const summary: RecordValue = { chatId: id };
     const copy = (from: string, to: string) => {
       if (result[from] !== undefined) summary[to] = result[from];
     };
@@ -155,8 +156,15 @@ export class TelegramBotApi {
     copy("first_name", "firstName");
     copy("last_name", "lastName");
     copy("description", "description");
-    if (Number.isSafeInteger(result.member_count)) summary.memberCount = result.member_count;
     if (typeof result.is_forum === "boolean") summary.isForum = result.is_forum;
+    try {
+      // Use the resolved ID so the count refers to the same chat even if a username changes.
+      const count = await this.#request("getChatMemberCount", { chat_id: id });
+      if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) summary.memberCount = count;
+    } catch (error) {
+      // The count is optional; a Bot API failure must not discard the chat details.
+      if (!(error instanceof BotApiError)) throw error;
+    }
     return summary;
   }
 

@@ -457,8 +457,9 @@ test("maps message action tools onto Bot API calls and rejects unknown arguments
       case "deleteMessage": return envelope(true);
       case "getChat": return envelope({
         id: -5, type: "supergroup", title: "Demo", username: "demo", description: "desc",
-        member_count: 12, is_forum: true,
+        is_forum: true,
       });
+      case "getChatMemberCount": return envelope(12);
       case "setMessageReaction": return envelope(true);
       default: return assert.fail(method);
     }
@@ -476,24 +477,47 @@ test("maps message action tools onto Bot API calls and rejects unknown arguments
     memberCount: 12, isForum: true,
   });
   assert.deepEqual(requests[2], { method: "getChat", body: { chat_id: "-5" } });
+  assert.deepEqual(requests[3], { method: "getChatMemberCount", body: { chat_id: -5 } });
   const reacted = await call("tools/call", {
     name: "set_message_reaction", arguments: { chatId: "-5", messageId: 77, emoji: "👍", isBig: true },
   });
   assert.deepEqual((reacted.result as any).structuredContent, { chatId: "-5", messageId: 77, reactions: ["👍"] });
-  assert.deepEqual(requests[3], {
+  assert.deepEqual(requests[4], {
     method: "setMessageReaction",
     body: { chat_id: "-5", message_id: 77, reaction: [{ type: "emoji", emoji: "👍" }], is_big: true },
   });
   const cleared = await call("tools/call", { name: "set_message_reaction", arguments: { chatId: "-5", messageId: 77 } });
   assert.deepEqual((cleared.result as any).structuredContent, { chatId: "-5", messageId: 77, reactions: [] });
-  assert.deepEqual(requests[4], { method: "setMessageReaction", body: { chat_id: "-5", message_id: 77, reaction: [] } });
+  assert.deepEqual(requests[5], { method: "setMessageReaction", body: { chat_id: "-5", message_id: 77, reaction: [] } });
   const unsupported = await call("tools/call", {
     name: "edit_message", arguments: { chatId: "-5", messageId: 77, text: "x", botToken: TOKEN },
   });
   assert.equal((unsupported.result as any).isError, true);
   assert.ok(!JSON.stringify(unsupported).includes(TOKEN));
   assert.equal((await call("tools/call", { name: "send_now", arguments: {} })).error?.code, -32602);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 6);
+});
+
+test("get_chat preserves chat details when the member count is unavailable", async () => {
+  const cases: Array<[string, () => Response]> = [
+    ["rejected", () => Response.json({ ok: false }, { status: 403 })],
+    ["negative", () => envelope(-1)],
+    ["non-integer", () => envelope(1.5)],
+    ["non-numeric", () => envelope("12")],
+  ];
+  for (const [label, countResponse] of cases) {
+    const methods: string[] = [];
+    const call = setupWithFiles(async (url) => {
+      const method = String(url).split("/").pop()!;
+      methods.push(method);
+      if (method === "getChat") return envelope({ id: -5, title: "Demo", type: "supergroup" });
+      assert.equal(method, "getChatMemberCount");
+      return countResponse();
+    }, env);
+    const { result } = await call("tools/call", { name: "get_chat", arguments: { chatId: "-5" } });
+    assert.deepEqual((result as any).structuredContent, { chatId: -5, title: "Demo", type: "supergroup" }, label);
+    assert.deepEqual(methods, ["getChat", "getChatMemberCount"], label);
+  }
 });
 
 test("uploads a document from the attachment directory and refuses other paths", async (t) => {
@@ -529,6 +553,39 @@ test("uploads a document from the attachment directory and refuses other paths",
     assert.equal((rejected.result as any).isError, true, filePath);
   }
   assert.equal(forms.length, 1);
+});
+
+test("download_file rejects invalid attachment directories without making a network request", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "telegram-download-preflight-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "regular-file");
+  await writeFile(file, "not a directory");
+  for (const directory of [undefined, "relative-path", join(root, "missing"), file]) {
+    let requests = 0;
+    const call = setupWithFiles(async (url) => {
+      requests++;
+      return String(url).endsWith("/getFile")
+        ? envelope({ file_path: "documents/file_1.txt" })
+        : new Response("hello");
+    }, { ...env, TELEGRAM_ATTACHMENT_DIR: directory });
+    const { result } = await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
+    assert.equal((result as any).isError, true, directory);
+    assert.match((result as any).content[0].text, /TELEGRAM_ATTACHMENT_DIR/);
+    assert.equal(requests, 0, directory);
+  }
+});
+
+test("download_file checks the attachment directory again before saving", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "telegram-download-recheck-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const call = setupWithFiles(async (url) => {
+    if (String(url).endsWith("/getFile")) return envelope({ file_path: "documents/file_1.txt" });
+    await rm(root, { recursive: true });
+    return new Response("hello");
+  }, { ...env, TELEGRAM_ATTACHMENT_DIR: root });
+  const { result } = await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
+  assert.equal((result as any).isError, true);
+  assert.match((result as any).content[0].text, /TELEGRAM_ATTACHMENT_DIR must be an existing directory/);
 });
 
 test("downloads files into the attachment directory and rejects unsafe names, paths, and sizes", async (t) => {

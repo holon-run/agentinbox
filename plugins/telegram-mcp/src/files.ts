@@ -49,15 +49,23 @@ export class AttachmentStore {
     }
   }
 
-  async save(requestedName: string | undefined, suggestedPath: string, bytes: Uint8Array): Promise<string> {
+  async checkDownloadDirectory(): Promise<void> {
+    await this.#resolveDownloadDirectory();
+  }
+
+  async #resolveDownloadDirectory(): Promise<string> {
     if (this.#root === undefined) throw new InvalidParams("Local files require an absolute TELEGRAM_ATTACHMENT_DIR.");
-    let base: string;
     try {
-      base = await realpath(this.#root);
+      const base = await realpath(this.#root);
       if (!(await stat(base)).isDirectory()) throw new Error();
+      return base;
     } catch {
       throw new InvalidParams("TELEGRAM_ATTACHMENT_DIR must be an existing directory.");
     }
+  }
+
+  async save(requestedName: string | undefined, suggestedPath: string, bytes: Uint8Array): Promise<string> {
+    const base = await this.#resolveDownloadDirectory();
     let name: string;
     if (requestedName === undefined) {
       name = isSafeFileName(basename(suggestedPath)) ? basename(suggestedPath) : "telegram-file";
