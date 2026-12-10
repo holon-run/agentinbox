@@ -10,7 +10,7 @@ Inject `TELEGRAM_BOT_TOKEN` from the host's secret store, not from tool
 arguments. `TELEGRAM_API_BASE` defaults to `https://api.telegram.org`; set it
 only for a trusted Bot API server. The plugin connects directly to that
 endpoint and never follows redirects.
-`TELEGRAM_ATTACHMENT_DIR` is only needed for file transfers; see below.
+File transfers work without configuration; see [File transfers](#file-transfers).
 
 ## Inbound events
 
@@ -57,12 +57,31 @@ sent message ID and chat ID.
 
 ## File transfers
 
-File tools require `TELEGRAM_ATTACHMENT_DIR`, an existing absolute directory
-the plugin may read and write. Uploads must be regular files inside it: nonempty
-and at most 50 MiB. Downloads create a new file directly inside it, never
-overwrite an existing file, and stop at the Bot API's 20 MiB download limit;
-`fileName` must be a single path component. The plugin rejects host paths
-outside this directory and never reports the bot token in an error.
+File tools need no configuration. They share one attachment directory:
+
+- `TELEGRAM_ATTACHMENT_DIR` when set: an absolute path to a directory the plugin
+  may read and write. The plugin does not create it, so a typo fails closed.
+- otherwise a plugin-owned directory under the OS temp directory
+  (`$TMPDIR/agentinbox-telegram-mcp-<uid>`, or `%TEMP%\agentinbox-telegram-mcp`
+  on Windows), which the plugin creates on first use with mode `0700`.
+
+Transfers are transient staging, so the plugin writes nothing into your home
+directory or a project tree unless you ask for it. The OS may delete these files
+at any time: copy anything durable out of the directory, or point
+`TELEGRAM_ATTACHMENT_DIR` at a durable path (for example a mounted volume on a
+sandboxed host).
+
+Where the temp directory is shared between users, the plugin proves the default
+is really its own before transferring: the resolved path must stay inside the temp
+root, belong to the current user, and be mode `0700`. A pre-created symlink or a
+foreign directory is refused instead of followed.
+
+Uploads must be regular files inside the directory: nonempty and at most 50 MiB.
+Downloads create a new file directly inside it, never overwrite an existing file,
+and stop at the Bot API's 20 MiB download limit; `fileName` must be a single path
+component. Tool errors and download results report the resolved directory path.
+The plugin rejects host paths outside this directory and never reports the bot
+token in an error.
 
 `npm run test --workspace @holon-run/agentinbox-plugin-telegram` covers the
 wire contract and a loopback mock Bot API; no actual bot token is needed.

@@ -4,6 +4,9 @@ import { InvalidParams } from "./errors";
 import { isChatId, isPositiveId } from "./events";
 import { isSafeFileName, type AttachmentStore } from "./files";
 
+const ATTACHMENT_DIR_HINT =
+  "default: a plugin-owned directory under the OS temp directory, override with TELEGRAM_ATTACHMENT_DIR";
+
 export type ToolName =
   | "send_message" | "edit_message" | "delete_message" | "get_chat"
   | "set_message_reaction" | "send_document" | "download_file";
@@ -96,7 +99,7 @@ export const TOOLS: ToolDescriptor[] = [
   },
   {
     name: "send_document",
-    description: "Upload a file from TELEGRAM_ATTACHMENT_DIR with the installed bot, optionally as a reply.",
+    description: `Upload a local file from the attachment directory (${ATTACHMENT_DIR_HINT}) with the installed bot, optionally as a reply.`,
     inputSchema: {
       type: "object",
       required: ["chatId", "filePath"],
@@ -114,7 +117,7 @@ export const TOOLS: ToolDescriptor[] = [
   },
   {
     name: "download_file",
-    description: "Download a Telegram file by file_id into TELEGRAM_ATTACHMENT_DIR. The Bot API caps downloads at 20 MiB.",
+    description: `Download a Telegram file by file_id into the attachment directory (${ATTACHMENT_DIR_HINT}). The Bot API caps downloads at 20 MiB.`,
     inputSchema: {
       type: "object",
       required: ["fileId"],

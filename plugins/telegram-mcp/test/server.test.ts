@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { MAX_DOWNLOAD_BYTES, TelegramBotApi, record, type RecordValue } from "../src/bot_api";
 import { EVENT_NAME } from "../src/events";
-import { AttachmentStore } from "../src/files";
+import { AttachmentStore, defaultAttachmentDir } from "../src/files";
 import { createServer } from "../src/server";
 
 const TOKEN = "123456:fake-test-telegram-token";
@@ -555,12 +555,76 @@ test("uploads a document from the attachment directory and refuses other paths",
   assert.equal(forms.length, 1);
 });
 
+test("file tools use and create a default attachment directory when none is configured", async (t) => {
+  const tempRoot = await realpath(await mkdtemp(join(tmpdir(), "telegram-temp-")));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const uploads: FormData[] = [];
+  const api: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/getFile")) return envelope({ file_path: "documents/file_1.txt" });
+    if (init?.body instanceof FormData) {
+      uploads.push(init.body);
+      return envelope({ message_id: 5, chat: { id: 9 }, document: { file_id: "FILE-2" } });
+    }
+    return new Response("hello");
+  };
+  // No HOME involved: the plugin-owned default belongs to the OS temp directory.
+  const call = setupWithFiles(api, { ...env, TMPDIR: tempRoot, HOME: join(tempRoot, "home") });
+  const directory = defaultAttachmentDir({ TMPDIR: tempRoot });
+  const downloaded = (await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } })).result as any;
+  assert.equal(downloaded.isError, undefined);
+  assert.equal(downloaded.structuredContent.path, join(directory, "file_1.txt"));
+  assert.equal((await stat(directory)).mode & 0o777, 0o700);
+  assert.equal(await readFile(downloaded.structuredContent.path, "utf8"), "hello");
+  const uploaded = (await call("tools/call", {
+    name: "send_document", arguments: { chatId: 9, filePath: downloaded.structuredContent.path },
+  })).result as any;
+  assert.equal(uploaded.isError, undefined);
+  assert.equal((uploads[0].get("document") as File).name, "file_1.txt");
+});
+
+test("the default attachment directory refuses a symlink that escapes the temp root", async (t) => {
+  const tempRoot = await realpath(await mkdtemp(join(tmpdir(), "telegram-temp-link-")));
+  const outside = await realpath(await mkdtemp(join(tmpdir(), "telegram-outside-")));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  try {
+    await symlink(outside, defaultAttachmentDir({ TMPDIR: tempRoot }), "dir");
+  } catch (error) {
+    t.skip(`symlinks unavailable: ${String(error)}`);
+    return;
+  }
+  let requests = 0;
+  const call = setupWithFiles(async (url) => {
+    requests++;
+    return String(url).endsWith("/getFile")
+      ? envelope({ file_path: "documents/file_1.txt" })
+      : new Response("hello");
+  }, { ...env, TMPDIR: tempRoot });
+  const { result } = await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
+  assert.equal((result as any).isError, true);
+  assert.match((result as any).content[0].text, /default attachment directory/);
+  assert.equal(requests, 0);
+});
+
+test("uploads accept a path that reaches the attachment directory through a symlink", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "telegram-alias-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const base = join(root, "attachments");
+  await mkdir(base);
+  await writeFile(join(base, "probe.txt"), "hello");
+  await symlink(base, join(root, "link"), "dir");
+  const store = new AttachmentStore({ ...env, TELEGRAM_ATTACHMENT_DIR: base });
+  assert.equal(await store.uploadPath(join(root, "link", "probe.txt")), join(base, "probe.txt"));
+  await writeFile(join(root, "outside.txt"), "outside");
+  await assert.rejects(store.uploadPath(join(root, "outside.txt")));
+});
+
 test("download_file rejects invalid attachment directories without making a network request", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "telegram-download-preflight-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "regular-file");
   await writeFile(file, "not a directory");
-  for (const directory of [undefined, "relative-path", join(root, "missing"), file]) {
+  for (const directory of ["relative-path", join(root, "missing"), file]) {
     let requests = 0;
     const call = setupWithFiles(async (url) => {
       requests++;
