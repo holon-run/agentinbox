@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { BotApiError, record, type RecordValue, type TelegramBotApi } from "./bot_api";
+import { InvalidParams } from "./errors";
 
 export const EVENT_NAME = "telegram.bot.updates";
-
-export class InvalidParams extends Error {}
 
 export const EVENT_DESCRIPTOR = {
   name: EVENT_NAME,

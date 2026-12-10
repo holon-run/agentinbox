@@ -1,57 +1,20 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
 import { BotApiError, record, TelegramBotApi, type RecordValue } from "./bot_api";
-import { EVENT_DESCRIPTOR, EVENT_NAME, InvalidParams, isChatId, isPositiveId, pollEvents } from "./events";
+import { AttachmentError, InvalidParams } from "./errors";
+import { EVENT_DESCRIPTOR, EVENT_NAME, pollEvents } from "./events";
+import { AttachmentStore } from "./files";
+import { callTool, TOOL_BY_NAME, TOOLS, type ToolName } from "./tools";
 
 const VERSION = "2026-07-28";
 const LEGACY_VERSION = "2025-11-25";
 const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
 const serverInfo = { name: "agentinbox-telegram-mcp", version: "0.1.0" };
-const SEND_TOOL = {
-  name: "send_message",
-  description: "Send with the installed Telegram bot. Use chatId, replyToMessageId, and (for forum topics) messageThreadId from the inbound event.",
-  inputSchema: {
-    type: "object",
-    required: ["chatId", "text"],
-    additionalProperties: false,
-    properties: {
-      chatId: { anyOf: [{ type: "string", minLength: 1 }, { type: "integer" }] },
-      text: { type: "string", minLength: 1 },
-      replyToMessageId: { type: "integer", minimum: 1 },
-      messageThreadId: { type: "integer", minimum: 1 },
-      parseMode: { enum: ["MarkdownV2", "HTML"] },
-      disableNotification: { type: "boolean" },
-    },
-  },
-};
-
-function sendBody(args: RecordValue): RecordValue {
-  if (Object.keys(args).some((key) => !Object.hasOwn(SEND_TOOL.inputSchema.properties, key))) {
-    throw new InvalidParams("Unsupported send_message argument.");
-  }
-  const { chatId, text, replyToMessageId, messageThreadId, parseMode, disableNotification } = args;
-  if (!isChatId(chatId)) throw new InvalidParams("send_message requires a valid chatId.");
-  if (typeof text !== "string" || !text.trim()) throw new InvalidParams("send_message requires text.");
-  if (replyToMessageId !== undefined && !isPositiveId(replyToMessageId)) throw new InvalidParams("Invalid replyToMessageId.");
-  if (messageThreadId !== undefined && !isPositiveId(messageThreadId)) throw new InvalidParams("Invalid messageThreadId.");
-  if (parseMode !== undefined && parseMode !== "MarkdownV2" && parseMode !== "HTML") throw new InvalidParams("Invalid parseMode.");
-  if (disableNotification !== undefined && typeof disableNotification !== "boolean") {
-    throw new InvalidParams("Invalid disableNotification.");
-  }
-  return {
-    chat_id: chatId, text,
-    ...(replyToMessageId === undefined ? {} : {
-      reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: false },
-    }),
-    ...(messageThreadId === undefined ? {} : { message_thread_id: messageThreadId }),
-    ...(parseMode === undefined ? {} : { parse_mode: parseMode }),
-    ...(disableNotification === undefined ? {} : { disable_notification: disableNotification }),
-  };
-}
 
 function errorText(error: unknown): string {
   // Only trusted, constant messages and HTTP status codes get propagated.
-  return error instanceof BotApiError || error instanceof InvalidParams ? error.message : "Internal Telegram plugin error.";
+  return error instanceof BotApiError || error instanceof InvalidParams || error instanceof AttachmentError
+    ? error.message : "Internal Telegram plugin error.";
 }
 
 interface RpcResponse {
@@ -85,7 +48,7 @@ export function createPollCoordinator(): PollCoordinator {
 const processPollCoordinator = createPollCoordinator();
 
 export function createServer(apiFactory = () => new TelegramBotApi(), now = Date.now,
-  coordinator: PollCoordinator = processPollCoordinator) {
+  coordinator: PollCoordinator = processPollCoordinator, filesFactory = () => new AttachmentStore()) {
   return async (value: unknown): Promise<RpcResponse | null> => {
     const request = record(value);
     const id = request?.id;
@@ -118,14 +81,15 @@ export function createServer(apiFactory = () => new TelegramBotApi(), now = Date
           return ok(await coordinator.enqueue(api.scope, () => pollEvents(api, params, now())));
         }
         case "tools/list":
-          return ok({ tools: [SEND_TOOL] });
+          return ok({ tools: TOOLS });
         case "tools/call":
-          if (params?.name !== SEND_TOOL.name) throw new InvalidParams("Unknown Telegram tool.");
+          if (typeof params?.name !== "string" || !TOOL_BY_NAME.has(params.name)) {
+            throw new InvalidParams("Unknown Telegram tool.");
+          }
           try {
             const args = record(params.arguments);
-            if (!args) throw new InvalidParams("send_message requires arguments.");
-            const body = sendBody(args);
-            const result = await apiFactory().sendMessage(body);
+            if (!args) throw new InvalidParams("Telegram tool requires arguments.");
+            const result = await callTool(params.name as ToolName, args, apiFactory(), filesFactory());
             return ok({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
           } catch (error) {
             return ok({ isError: true, content: [{ type: "text", text: errorText(error) }] });
