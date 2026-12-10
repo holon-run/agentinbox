@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import test from "node:test";
-import { TelegramBotApi, record, type RecordValue } from "../src/bot_api";
+import { MAX_DOWNLOAD_BYTES, TelegramBotApi, record, type RecordValue } from "../src/bot_api";
 import { EVENT_NAME } from "../src/events";
+import { AttachmentStore } from "../src/files";
 import { createServer } from "../src/server";
 
 const TOKEN = "123456:fake-test-telegram-token";
@@ -42,7 +46,11 @@ test("discovers the SEP events extension, tool, and legacy handshake without cre
     serverInfo: { name: "agentinbox-telegram-mcp", version: "0.1.0" },
   });
   assert.match(JSON.stringify(await server.call("events/list")), /telegram\.bot\.updates.*pending queue/);
-  assert.match(JSON.stringify(await server.call("tools/list")), /send_message/);
+  const tools = ((await server.call("tools/list")).result as any).tools;
+  assert.deepEqual(tools.map((tool: any) => tool.name), [
+    "send_message", "edit_message", "delete_message", "get_chat",
+    "set_message_reaction", "send_document", "download_file",
+  ]);
   assert.equal((await server.call("events/poll", { name: "bad" })).error?.code, -32023);
 });
 
@@ -427,4 +435,149 @@ test("a client that closes its read side mid-session ends the server with code 0
   assert.equal(exited[0], 0, "a closed client read side must not make the server exit non-zero");
   assert.ok(!stderrText.includes("EPIPE"), "the EPIPE must be handled, not reported");
   assert.ok(!stderrText.includes(TOKEN));
+});
+
+function setupWithFiles(transport: typeof fetch, overrides: NodeJS.ProcessEnv) {
+  const server = createServer(() => new TelegramBotApi(overrides, transport), () => NOW, undefined,
+    () => new AttachmentStore(overrides));
+  return async (method: string, params = {}) => {
+    const response = await server(rpc(method, params));
+    assert.ok(response);
+    return response;
+  };
+}
+
+test("maps message action tools onto Bot API calls and rejects unknown arguments", async () => {
+  const requests: Array<{ method: string; body: RecordValue }> = [];
+  const api: typeof fetch = async (url, init) => {
+    const method = String(url).split("/").pop()!;
+    requests.push({ method, body: JSON.parse(String(init?.body)) });
+    switch (method) {
+      case "editMessageText": return envelope({ message_id: 77, chat: { id: -5 } });
+      case "deleteMessage": return envelope(true);
+      case "getChat": return envelope({
+        id: -5, type: "supergroup", title: "Demo", username: "demo", description: "desc",
+        member_count: 12, is_forum: true,
+      });
+      case "setMessageReaction": return envelope(true);
+      default: return assert.fail(method);
+    }
+  };
+  const call = setupWithFiles(api, env);
+  const edit = await call("tools/call", { name: "edit_message", arguments: { chatId: "-5", messageId: 77, text: "fixed" } });
+  assert.deepEqual((edit.result as any).structuredContent, { chatId: -5, messageId: 77 });
+  assert.deepEqual(requests[0], { method: "editMessageText", body: { chat_id: "-5", message_id: 77, text: "fixed" } });
+  const deleted = await call("tools/call", { name: "delete_message", arguments: { chatId: "-5", messageId: 77 } });
+  assert.deepEqual((deleted.result as any).structuredContent, { chatId: "-5", messageId: 77, deleted: true });
+  assert.deepEqual(requests[1], { method: "deleteMessage", body: { chat_id: "-5", message_id: 77 } });
+  const chat = await call("tools/call", { name: "get_chat", arguments: { chatId: "-5" } });
+  assert.deepEqual((chat.result as any).structuredContent, {
+    chatId: -5, type: "supergroup", title: "Demo", username: "demo", description: "desc",
+    memberCount: 12, isForum: true,
+  });
+  assert.deepEqual(requests[2], { method: "getChat", body: { chat_id: "-5" } });
+  const reacted = await call("tools/call", {
+    name: "set_message_reaction", arguments: { chatId: "-5", messageId: 77, emoji: "👍", isBig: true },
+  });
+  assert.deepEqual((reacted.result as any).structuredContent, { chatId: "-5", messageId: 77, reactions: ["👍"] });
+  assert.deepEqual(requests[3], {
+    method: "setMessageReaction",
+    body: { chat_id: "-5", message_id: 77, reaction: [{ type: "emoji", emoji: "👍" }], is_big: true },
+  });
+  const cleared = await call("tools/call", { name: "set_message_reaction", arguments: { chatId: "-5", messageId: 77 } });
+  assert.deepEqual((cleared.result as any).structuredContent, { chatId: "-5", messageId: 77, reactions: [] });
+  assert.deepEqual(requests[4], { method: "setMessageReaction", body: { chat_id: "-5", message_id: 77, reaction: [] } });
+  const unsupported = await call("tools/call", {
+    name: "edit_message", arguments: { chatId: "-5", messageId: 77, text: "x", botToken: TOKEN },
+  });
+  assert.equal((unsupported.result as any).isError, true);
+  assert.ok(!JSON.stringify(unsupported).includes(TOKEN));
+  assert.equal((await call("tools/call", { name: "send_now", arguments: {} })).error?.code, -32602);
+  assert.equal(requests.length, 5);
+});
+
+test("uploads a document from the attachment directory and refuses other paths", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "telegram-upload-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "notes.txt"), "hello upload");
+  const forms: FormData[] = [];
+  const api: typeof fetch = async (url, init) => {
+    assert.equal(url, `http://localhost:3415/bot-api/bot${TOKEN}/sendDocument`);
+    assert.ok(init?.body instanceof FormData);
+    forms.push(init.body);
+    return envelope({ message_id: 88, chat: { id: 9 }, message_thread_id: 3, document: { file_id: "FILE-1" } });
+  };
+  const overrides = { ...env, TELEGRAM_ATTACHMENT_DIR: root };
+  const call = setupWithFiles(api, overrides);
+  const sent = await call("tools/call", {
+    name: "send_document",
+    arguments: { chatId: 9, filePath: "notes.txt", caption: "log", replyToMessageId: 21, messageThreadId: 3 },
+  });
+  assert.deepEqual((sent.result as any).structuredContent, {
+    chatId: 9, messageId: 88, messageThreadId: 3, documentFileId: "FILE-1", fileName: "notes.txt",
+  });
+  const form = forms[0];
+  assert.equal(form.get("chat_id"), "9");
+  assert.equal(form.get("caption"), "log");
+  assert.equal(form.get("message_thread_id"), "3");
+  assert.deepEqual(JSON.parse(String(form.get("reply_parameters"))), { message_id: 21, allow_sending_without_reply: false });
+  const document = form.get("document") as File;
+  assert.equal(document.name, "notes.txt");
+  assert.equal(await document.text(), "hello upload");
+  for (const filePath of ["../escape.txt", join(root, "missing.txt"), join(root, "notes.txt", "..", "..", "escape.txt")]) {
+    const rejected = await call("tools/call", { name: "send_document", arguments: { chatId: 9, filePath } });
+    assert.equal((rejected.result as any).isError, true, filePath);
+  }
+  assert.equal(forms.length, 1);
+});
+
+test("downloads files into the attachment directory and rejects unsafe names, paths, and sizes", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "telegram-download-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const downloads: string[] = [];
+  const api: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/getFile")) return envelope({
+      file_id: "FILE-1", file_unique_id: "UNIQ", file_size: 5, file_path: "documents/file_1.txt",
+    });
+    assert.equal(init?.method, "GET");
+    downloads.push(String(url));
+    return new Response("hello", { status: 200, headers: { "content-type": "text/plain" } });
+  };
+  const overrides = { ...env, TELEGRAM_ATTACHMENT_DIR: root };
+  const call = setupWithFiles(api, overrides);
+  const first = (await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } })).result as any;
+  assert.equal(first.structuredContent.size, 5);
+  assert.equal(first.structuredContent.fileId, "FILE-1");
+  assert.equal(first.structuredContent.fileUniqueId, "UNIQ");
+  assert.equal(await readFile(first.structuredContent.path, "utf8"), "hello");
+  assert.equal(downloads[0], `http://localhost:3415/bot-api/file/bot${TOKEN}/documents/file_1.txt`);
+  const named = (await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1", fileName: "custom.txt" } })).result as any;
+  assert.equal(await readFile(named.structuredContent.path, "utf8"), "hello");
+  const again = (await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1", fileName: "custom.txt" } })).result as any;
+  assert.notEqual(again.structuredContent.path, named.structuredContent.path);
+  assert.equal(await readFile(again.structuredContent.path, "utf8"), "hello");
+  for (const fileName of ["../escape.txt", "sub/custom.txt", ".hidden"]) {
+    const rejected = await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1", fileName } });
+    assert.equal((rejected.result as any).isError, true, fileName);
+  }
+  const unsafePath = setupWithFiles(async (url) => {
+    assert.ok(String(url).endsWith("/getFile"));
+    return envelope({ file_path: "../bot123/secret" });
+  }, overrides);
+  const pathRejected = await unsafePath("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
+  assert.equal((pathRejected.result as any).isError, true);
+  const oversized = setupWithFiles(async (url) => String(url).endsWith("/getFile")
+    ? envelope({ file_path: "documents/large.bin" })
+    : new Response("x", { headers: { "content-length": String(MAX_DOWNLOAD_BYTES + 1) } }), overrides);
+  const tooBig = await oversized("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
+  assert.equal((tooBig.result as any).isError, true);
+  assert.match((tooBig.result as any).content[0].text, /20 MiB/);
+  const failing = setupWithFiles(async (url) => {
+    if (String(url).endsWith("/getFile")) return envelope({ file_path: "documents/file_1.txt" });
+    throw new Error(String(url));
+  }, overrides);
+  const failed = await failing("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
+  assert.equal((failed.result as any).isError, true);
+  assert.ok(!JSON.stringify(failed).includes(TOKEN));
+  assert.equal(downloads.length, 3);
 });

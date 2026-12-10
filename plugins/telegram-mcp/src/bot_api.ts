@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
+import { openAsBlob } from "node:fs";
+import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const REQUEST_TIMEOUT_MS = 10_000;
+const TRANSFER_TIMEOUT_MS = 120_000;
+export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const POLL_CONFLICT_DELAYS_MS = [1_000, 2_000] as const;
 
 export type RecordValue = Record<string, unknown>;
@@ -15,6 +19,10 @@ export class BotApiError extends Error {
     super(message);
   }
 }
+
+type BotMethod =
+  | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
+  | "getChat" | "setMessageReaction" | "sendDocument" | "getFile";
 
 /** Standalone Bot API adapter, derived from src/sources/telegram.ts. Never expose upstream error text. */
 export class TelegramBotApi {
@@ -43,14 +51,14 @@ export class TelegramBotApi {
     this.scope = createHash("sha256").update(JSON.stringify([this.#base, this.botId])).digest("base64url");
   }
 
-  async #request(method: "getUpdates" | "sendMessage", body: RecordValue,
-    signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)): Promise<unknown> {
+  async #post(method: BotMethod, body: string | FormData, contentType: string | undefined,
+    signal: AbortSignal): Promise<unknown> {
     let response: Response;
     try {
       response = await this.transport(`${this.#base}/bot${this.#token}/${method}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
+        ...(contentType === undefined ? {} : { headers: { "content-type": contentType } }),
+        body,
         redirect: "error",
         signal,
       });
@@ -71,6 +79,11 @@ export class TelegramBotApi {
       throw new BotApiError(`Telegram ${method} was rejected.`);
     }
     return result.result;
+  }
+
+  async #request(method: BotMethod, body: RecordValue,
+    signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)): Promise<unknown> {
+    return this.#post(method, JSON.stringify(body), "application/json", signal);
   }
 
   async getUpdates(offset: number | undefined, limit: number, allowedUpdates: string[]): Promise<RecordValue[]> {
@@ -113,4 +126,122 @@ export class TelegramBotApi {
       ...(Number.isSafeInteger(result.message_thread_id) ? { messageThreadId: result.message_thread_id } : {}),
     };
   }
+
+  async editMessageText(body: RecordValue): Promise<RecordValue> {
+    const result = record(await this.#request("editMessageText", body));
+    if (!result || !Number.isSafeInteger(result.message_id)) {
+      throw new BotApiError("Telegram editMessageText returned an invalid message acknowledgement.");
+    }
+    return { chatId: record(result.chat)?.id ?? body.chat_id, messageId: result.message_id };
+  }
+
+  async deleteMessage(chatId: string | number, messageId: number): Promise<RecordValue> {
+    if (await this.#request("deleteMessage", { chat_id: chatId, message_id: messageId }) !== true) {
+      throw new BotApiError("Telegram deleteMessage was rejected.");
+    }
+    return { chatId, messageId, deleted: true };
+  }
+
+  async getChat(chatId: string | number): Promise<RecordValue> {
+    const result = record(await this.#request("getChat", { chat_id: chatId }));
+    if (!result || !Number.isSafeInteger(result.id)) throw new BotApiError("Telegram getChat returned an invalid chat.");
+    const summary: RecordValue = { chatId: result.id };
+    const copy = (from: string, to: string) => {
+      if (result[from] !== undefined) summary[to] = result[from];
+    };
+    copy("type", "type");
+    copy("title", "title");
+    copy("username", "username");
+    copy("first_name", "firstName");
+    copy("last_name", "lastName");
+    copy("description", "description");
+    if (Number.isSafeInteger(result.member_count)) summary.memberCount = result.member_count;
+    if (typeof result.is_forum === "boolean") summary.isForum = result.is_forum;
+    return summary;
+  }
+
+  async setMessageReaction(body: RecordValue): Promise<RecordValue> {
+    if (await this.#request("setMessageReaction", body) !== true) {
+      throw new BotApiError("Telegram setMessageReaction was rejected.");
+    }
+    return { chatId: body.chat_id, messageId: body.message_id };
+  }
+
+  async sendDocument(filePath: string, body: RecordValue): Promise<RecordValue> {
+    const form = new FormData();
+    for (const [key, value] of Object.entries(body)) {
+      if (value === undefined) continue;
+      form.set(key, typeof value === "string" ? value : JSON.stringify(value));
+    }
+    let blob: Blob;
+    try {
+      blob = await openAsBlob(filePath);
+    } catch {
+      throw new BotApiError("Telegram sendDocument could not read the attachment.");
+    }
+    form.set("document", blob, basename(filePath));
+    const result = record(await this.#post("sendDocument", form, undefined, AbortSignal.timeout(TRANSFER_TIMEOUT_MS)));
+    if (!result || !Number.isSafeInteger(result.message_id)) {
+      throw new BotApiError("Telegram sendDocument returned an invalid message acknowledgement.");
+    }
+    const document = record(result.document);
+    return {
+      chatId: record(result.chat)?.id ?? body.chat_id,
+      messageId: result.message_id,
+      ...(Number.isSafeInteger(result.message_thread_id) ? { messageThreadId: result.message_thread_id } : {}),
+      ...(typeof document?.file_id === "string" ? { documentFileId: document.file_id } : {}),
+    };
+  }
+
+  async getFile(fileId: string): Promise<RecordValue> {
+    const result = record(await this.#request("getFile", { file_id: fileId }));
+    const filePath = result?.file_path;
+    if (typeof filePath !== "string" || !safeRemotePath(filePath)) {
+      throw new BotApiError("Telegram getFile returned an invalid file path.");
+    }
+    const details: RecordValue = { fileId, filePath };
+    const uniqueId = result?.file_unique_id;
+    const size = result?.file_size;
+    if (typeof uniqueId === "string") details.fileUniqueId = uniqueId;
+    if (Number.isSafeInteger(size)) details.fileSize = size;
+    return details;
+  }
+
+  async downloadFile(filePath: string): Promise<Uint8Array> {
+    if (!safeRemotePath(filePath)) throw new BotApiError("Telegram file path is invalid.");
+    let response: Response;
+    try {
+      response = await this.transport(`${this.#base}/file/bot${this.#token}/${filePath}`, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
+      });
+    } catch {
+      throw new BotApiError("Telegram file download transport failed.");
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new BotApiError(`Telegram file download failed (HTTP ${response.status}).`, response.status);
+    }
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new BotApiError("Telegram file download exceeded the 20 MiB limit.");
+    }
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await response.arrayBuffer();
+    } catch {
+      throw new BotApiError("Telegram file download failed.");
+    }
+    if (bytes.byteLength > MAX_DOWNLOAD_BYTES) throw new BotApiError("Telegram file download exceeded the 20 MiB limit.");
+    return new Uint8Array(bytes);
+  }
+}
+
+function safeRemotePath(filePath: string): boolean {
+  // Telegram returns a server-relative path. Reject anything that could escape the file
+  // endpoint when interpolated into its URL.
+  return filePath.length > 0 && filePath.length <= 256 && !filePath.startsWith("/") && !filePath.includes("\\") &&
+    filePath.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
 }

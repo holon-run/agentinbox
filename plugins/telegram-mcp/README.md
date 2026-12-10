@@ -1,7 +1,7 @@
 # Telegram Bot MCP plugin
 
 This standalone stdio server exposes `telegram.bot.updates` through
-`io.modelcontextprotocol/events` and `send_message` through MCP Tools. It does
+`io.modelcontextprotocol/events` and Telegram message and file tools. It does
 not require the AgentInbox daemon, SQLite, or UXC credentials.
 
 Build from the repository root with `npm ci && npm run build`. Configure the
@@ -10,6 +10,7 @@ Inject `TELEGRAM_BOT_TOKEN` from the host's secret store, not from tool
 arguments. `TELEGRAM_API_BASE` defaults to `https://api.telegram.org`; set it
 only for a trusted Bot API server. The plugin connects directly to that
 endpoint and never follows redirects.
+`TELEGRAM_ATTACHMENT_DIR` is only needed for file transfers; see below.
 
 ## Inbound events
 
@@ -33,14 +34,35 @@ endpoint and never follows redirects.
   Telegram can choose a new update-ID sequence after a week without updates.
   The plugin cannot backfill expired items.
 
-## Replying
+## Tools
 
-Use the event's `data.chatId` as `chatId` and `data.messageId` as
-`replyToMessageId`. For a forum topic also pass `data.messageThreadId` as
-`messageThreadId`. The reply uses the same installed bot and fails rather than
-falling back to a new message if Telegram cannot find the reply target. Do not
-blindly retry an ambiguous send failure: Telegram may already have accepted
-the original send. Acknowledgements return the sent message ID and chat ID.
+Every tool calls the Bot API with the installed bot. Reply with the event's
+`data.chatId` as `chatId`, `data.messageId` as `replyToMessageId`, and (for a
+forum topic) `data.messageThreadId` as `messageThreadId`.
+
+| Tool | Arguments and behavior |
+| --- | --- |
+| `send_message` | `chatId`, `text`, optional `replyToMessageId`, `messageThreadId`, `parseMode`, and `disableNotification`. |
+| `edit_message` | `chatId`, `messageId`, `text`, optional `parseMode`. Bots can edit only messages they sent. |
+| `delete_message` | `chatId`, `messageId`. Deleting another user's message requires the bot to be a chat administrator with delete rights. |
+| `get_chat` | `chatId` as a numeric ID or `@username`. Returns the chat type, title, username, description, forum flag, and member count when Telegram provides them. |
+| `set_message_reaction` | `chatId`, `messageId`, optional `emoji` and `isBig`. Omitting `emoji` clears the bot's reactions; the Bot API allows non-premium bots one reaction per message. |
+| `send_document` | `chatId`, `filePath`, optional `caption`, `replyToMessageId`, `messageThreadId`, `parseMode`, and `disableNotification`. Uploads a local file as a multipart document. |
+| `download_file` | `fileId`, optional `fileName`. Resolves `getFile` and saves the bytes into the attachment directory. Returns the absolute path, size, and file ID. |
+
+The reply fails rather than falling back to a new message if Telegram cannot
+resolve the reply target. Do not blindly retry an ambiguous send or upload
+failure: Telegram may already have accepted it. Acknowledgements return the
+sent message ID and chat ID.
+
+## File transfers
+
+File tools require `TELEGRAM_ATTACHMENT_DIR`, an existing absolute directory
+the plugin may read and write. Uploads must be regular files inside it: nonempty
+and at most 50 MiB. Downloads create a new file directly inside it, never
+overwrite an existing file, and stop at the Bot API's 20 MiB download limit;
+`fileName` must be a single path component. The plugin rejects host paths
+outside this directory and never reports the bot token in an error.
 
 `npm run test --workspace @holon-run/agentinbox-plugin-telegram` covers the
 wire contract and a loopback mock Bot API; no actual bot token is needed.
