@@ -9,6 +9,8 @@ const VERSION = "2026-07-28";
 const LEGACY_VERSION = "2025-11-25";
 const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
 const serverInfo = { name: "agentinbox-email-mcp", version: "0.1.0" };
+// Modern discovery carries server identity in `_meta`; `initialize` keeps the top-level field.
+const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
 const jsonrpc = "2.0";
 type Response = {
   jsonrpc: "2.0"; id: string | number | null;
@@ -50,7 +52,7 @@ export function createServer(
     try {
       switch (request.method) {
         case "server/discover":
-          return ok({ resultType: "complete", supportedVersions: [VERSION], capabilities, serverInfo });
+          return ok({ resultType: "complete", supportedVersions: [VERSION], capabilities, _meta: serverInfoMeta });
         case "initialize":
           return ok({ protocolVersion: params.protocolVersion === VERSION ? VERSION : LEGACY_VERSION, capabilities, serverInfo });
         case "ping":

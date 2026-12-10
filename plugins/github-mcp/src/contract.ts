@@ -170,7 +170,8 @@ export function discoverResult(): Record<string, unknown> {
     resultType: "complete",
     supportedVersions: [PROTOCOL_VERSION],
     capabilities: serverCapabilities(),
-    serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+    // Modern discovery carries server identity in `_meta`; `initialize` keeps the top-level field.
+    _meta: { "io.modelcontextprotocol/serverInfo": { name: SERVER_NAME, version: SERVER_VERSION } },
   };
 }
 

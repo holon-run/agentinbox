@@ -11,6 +11,8 @@ const LEGACY_VERSION = "2025-11-25";
 const jsonrpc = "2.0";
 const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
 const serverInfo = { name: "agentinbox-feishu-mcp", version: "0.1.0" };
+// Modern discovery carries server identity in `_meta`; `initialize` keeps the top-level field.
+const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
 
 function errorText(error: unknown): string {
   return error instanceof FeishuError || error instanceof InvalidParams ? error.message : "Feishu request failed.";
@@ -38,7 +40,7 @@ export function createServer(
       if (request.params !== undefined && !params) throw new InvalidParams("params must be an object.");
       switch (request.method) {
         case "server/discover":
-          return ok({ resultType: "complete", supportedVersions: [VERSION], capabilities, serverInfo });
+          return ok({ resultType: "complete", supportedVersions: [VERSION], capabilities, _meta: serverInfoMeta });
         case "initialize":
           return ok({ protocolVersion: params?.protocolVersion === VERSION ? VERSION : LEGACY_VERSION, capabilities, serverInfo });
         case "ping":
