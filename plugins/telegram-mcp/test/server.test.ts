@@ -250,29 +250,91 @@ test("never echoes upstream response bodies, network exceptions, or unexpected t
 });
 test("serializes overlapping polls instead of failing the replacement collector", async () => {
   let call = 0;
-  let release: (() => void) | undefined;
+  let markEntered!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { markEntered = resolve; });
   const draining = new Promise<void>((resolve) => { release = resolve; });
   const transport: typeof fetch = async () => {
     call++;
-    if (call === 1) await draining;
+    if (call === 1) {
+      markEntered();
+      await draining;
+    }
     return envelope([]);
   };
-  const server = createServer(() => new TelegramBotApi(env, transport), () => NOW);
-  // The host dropped poll 1 without reading its response and immediately started poll 2.
-  const first = server(rpc("events/poll", { name: EVENT_NAME }));
-  const second = server(rpc("events/poll", { name: EVENT_NAME }));
-  for (let waited = 0; call === 0 && waited < 1_000; waited += 10) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.equal(call, 1, "the abandoned poll must hold the upstream request");
-  release?.();
+  const poll = { name: EVENT_NAME };
+  const first = setup(transport).call("events/poll", poll);
+  await entered;
+  // The host stopped waiting for poll 1 and created a new server to poll the same bot.
+  const second = setup(transport).call("events/poll", poll);
+  let otherCalls = 0;
+  const other = setup(async () => { otherCalls++; return envelope([]); },
+    { ...env, TELEGRAM_BOT_TOKEN: "987654:another-test-bot" }).call("events/poll", poll);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const callsWhileDraining = [call, otherCalls];
+  release();
   const [a, b] = await Promise.all([first, second]);
-  assert.equal(a?.error, undefined);
-  assert.equal(b?.error, undefined, "a replacement collector must not be failed with -32000");
-  assert.equal((a?.result as any).resultType, "complete");
-  assert.equal((b?.result as any).resultType, "complete");
+  assert.deepEqual(callsWhileDraining, [1, 1], "only a poll for a different bot may overlap");
+  assert.equal(a.error, undefined);
+  assert.equal(b.error, undefined, "a replacement collector must not be failed with -32000");
+  assert.equal((await other).error, undefined);
   assert.equal(call, 2, "both polls reached the bot, in arrival order");
 });
+
+test("retries a transient getUpdates conflict with the original checkpoint and deadline", async () => {
+  const request = { name: EVENT_NAME, arguments: { allowedUpdates: ["message"] }, maxEvents: 2 };
+  const first = (await setup(async () => envelope([message(20, 42, "private", "old")]))
+    .call("events/poll", request)).result as RecordValue;
+  const attempts: Array<{ body: unknown; signal: AbortSignal | null | undefined }> = [];
+  const response = await setup(async (_url, init) => {
+    attempts.push({ body: JSON.parse(String(init?.body)), signal: init?.signal });
+    if (attempts.length === 1) return new Response(`upstream detail ${TOKEN}`, { status: 409 });
+    return envelope([message(21, 42, "private", "new")]);
+  }).call("events/poll", { ...request, cursor: first.cursor });
+  assert.equal(response.error, undefined);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0].body, { offset: 21, limit: 2, timeout: 0, allowed_updates: ["message"] });
+  assert.deepEqual(attempts[1].body, attempts[0].body);
+  assert.ok(attempts[0].signal);
+  assert.equal(attempts[1].signal, attempts[0].signal);
+  const result = response.result as { events: Array<{ eventId: string }>; cursor: string };
+  assert.deepEqual(result.events.map((event) => event.eventId), ["telegram:123456:21"]);
+  assert.notEqual(result.cursor, first.cursor);
+});
+
+test("bounds persistent conflicts, redacts the error and releases the bot queue", async () => {
+  let attempts = 0;
+  const poll = { name: EVENT_NAME };
+  const first = setup(async () => {
+    attempts++;
+    return new Response(TOKEN, { status: 409 });
+  }).call("events/poll", poll);
+  let attemptsAtNextPoll = 0;
+  const second = setup(async () => {
+    attemptsAtNextPoll = attempts;
+    return envelope([]);
+  }).call("events/poll", poll);
+  const [failure, success] = await Promise.all([first, second]);
+  assert.equal(attempts, 3);
+  assert.equal(attemptsAtNextPoll, 3, "the replacement must wait through conflict retries");
+  assert.deepEqual(failure.error, { code: -32000, message: "Telegram getUpdates failed (HTTP 409)." });
+  assert.equal(success.error, undefined);
+});
+
+test("does not retry unrelated poll failures or sendMessage conflicts", async () => {
+  const methods: string[] = [];
+  const server = setup(async (url) => {
+    const method = String(url).split("/").at(-1)!;
+    methods.push(method);
+    return new Response(TOKEN, { status: method === "getUpdates" ? 401 : 409 });
+  });
+  const poll = await server.call("events/poll", { name: EVENT_NAME });
+  const send = await server.call("tools/call", { name: "send_message", arguments: { chatId: 42, text: "ok" } });
+  assert.deepEqual(methods, ["getUpdates", "sendMessage"]);
+  assert.deepEqual(poll.error, { code: -32000, message: "Telegram getUpdates failed (HTTP 401)." });
+  assert.deepEqual(send.result, { isError: true, content: [{ type: "text", text: "Telegram sendMessage failed (HTTP 409)." }] });
+});
+
 test("a poll abandoned by its client never wedges later polls over real stdio", async (t) => {
   // Production repro: the host drops a poll RPC whose getUpdates is still pending upstream, then
   // its replacement collector polls again. The interlock used to answer the newcomer with -32000
@@ -281,7 +343,10 @@ test("a poll abandoned by its client never wedges later polls over real stdio", 
   let answered = 0;
   const hung = createHttpServer((req, res) => {
     requests++;
-    if (requests > 1) {
+    if (requests === 2) {
+      // Simulate Telegram still holding the old request after the local client timed out.
+      res.writeHead(409).end();
+    } else if (requests > 2) {
       answered++;
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, result: [] }));
     }
@@ -325,12 +390,13 @@ test("a poll abandoned by its client never wedges later polls over real stdio", 
   const second = await read(2);
   assert.equal(second.error, undefined, "a replacement collector must not be failed with -32000");
   assert.equal((second.result as any)?.resultType, "complete");
-  assert.equal(requests, 2, "the replacement poll reached the bot after the abandoned one drained");
+  assert.equal(requests, 3, "the replacement recovered after its first upstream attempt conflicted");
   assert.equal(answered, 1);
   send({ jsonrpc: "2.0", id: 3, method: "events/poll", params: { name: EVENT_NAME } });
   const third = await read(3);
   assert.equal(third.error, undefined);
   assert.equal((third.result as any)?.resultType, "complete", "the drained slot keeps serving polls");
+  assert.equal(requests, 4);
   assert.ok(!JSON.stringify(lines).includes(TOKEN));
   assert.equal(stderrText, "");
 });

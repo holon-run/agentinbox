@@ -62,23 +62,30 @@ interface RpcResponse {
 }
 
 export interface PollCoordinator {
-  /** Runs one upstream poll at a time. A poll abandoned by its client drains alone and must never fail a later poll. */
-  enqueue<T>(task: () => Promise<T>): Promise<T>;
+  /** Runs one poll per bot scope at a time, even if a caller stops waiting for its result. */
+  enqueue<T>(scope: string, task: () => Promise<T>): Promise<T>;
 }
 
 export function createPollCoordinator(): PollCoordinator {
-  let tail: Promise<void> = Promise.resolve();
+  const tails = new Map<string, Promise<void>>();
   return {
-    enqueue<T>(task: () => Promise<T>): Promise<T> {
-      const run = tail.then(task);
-      tail = run.then(() => undefined, () => undefined);
+    enqueue<T>(scope: string, task: () => Promise<T>): Promise<T> {
+      const run = (tails.get(scope) ?? Promise.resolve()).then(task);
+      const tail = run.then(() => undefined, () => undefined);
+      tails.set(scope, tail);
+      void tail.then(() => {
+        if (tails.get(scope) === tail) tails.delete(scope);
+      });
       return run;
     },
   };
 }
 
+// A replacement server in this process must wait for the old server's poll to drain.
+const processPollCoordinator = createPollCoordinator();
+
 export function createServer(apiFactory = () => new TelegramBotApi(), now = Date.now,
-  coordinator: PollCoordinator = createPollCoordinator()) {
+  coordinator: PollCoordinator = processPollCoordinator) {
   return async (value: unknown): Promise<RpcResponse | null> => {
     const request = record(value);
     const id = request?.id;
@@ -104,13 +111,12 @@ export function createServer(apiFactory = () => new TelegramBotApi(), now = Date
           return ok({});
         case "events/list":
           return ok({ resultType: "complete", events: [EVENT_DESCRIPTOR] });
-        case "events/poll":
+        case "events/poll": {
           if (typeof params?.name !== "string") throw new InvalidParams("events/poll requires params.name.");
           if (params.name !== EVENT_NAME) return fail(-32023, "Unknown Telegram event.", { kind: "event" });
-          // One shared collector per bot is the contract, but a host that replaced its collector
-          // leaves the old poll draining upstream. Serialize instead of failing the newcomer with
-          // -32000: the host records that error as a degraded binding and stops delivering events.
-          return ok(await coordinator.enqueue(() => pollEvents(apiFactory(), params, now())));
+          const api = apiFactory();
+          return ok(await coordinator.enqueue(api.scope, () => pollEvents(api, params, now())));
+        }
         case "tools/list":
           return ok({ tools: [SEND_TOOL] });
         case "tools/call":
