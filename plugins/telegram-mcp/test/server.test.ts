@@ -39,7 +39,8 @@ test("discovers the SEP events extension, tool, and legacy handshake without cre
   const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
   assert.deepEqual((await server.call("server/discover")).result, {
     resultType: "complete", supportedVersions: ["2026-07-28"],
-    capabilities, serverInfo: { name: "agentinbox-telegram-mcp", version: "0.1.0" },
+    capabilities,
+    _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-telegram-mcp", version: "0.1.0" } },
   });
   assert.deepEqual((await server.call("initialize", { protocolVersion: "2025-11-25" })).result, {
     protocolVersion: "2025-11-25", capabilities,

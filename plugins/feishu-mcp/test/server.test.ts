@@ -40,7 +40,7 @@ test("discovers MCP event and tool descriptors without credentials or network", 
   assert.deepEqual(discover, {
     resultType: "complete", supportedVersions: ["2026-07-28"],
     capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } },
-    serverInfo: { name: "agentinbox-feishu-mcp", version: "0.1.0" },
+    _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-feishu-mcp", version: "0.1.0" } },
   });
   assert.match(JSON.stringify(await call("initialize")), /2025-11-25/);
   assert.match(JSON.stringify(await call("events/list")), /feishu\.mentions.*feishu\.chat\.messages/);
