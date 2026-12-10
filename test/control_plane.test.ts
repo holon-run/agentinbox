@@ -436,6 +436,9 @@ test("cli subscription commands reject flag-like positionals instead of requesti
   const env = {
     ...process.env,
     AGENTINBOX_HOME: homeDir,
+    AGENTINBOX_SOCKET: path.join(homeDir, "agentinbox.sock"),
+    AGENTINBOX_DB_PATH: path.join(homeDir, "agentinbox.sqlite"),
+    AGENTINBOX_NO_AUTOSTART: "1",
     ITERM_SESSION_ID: "",
     TERM_SESSION_ID: "",
     TERM_PROGRAM: "",
@@ -455,8 +458,18 @@ test("cli subscription commands reject flag-like positionals instead of requesti
     const extraPositional = runCli(["subscription", "lag", "sub_aaaaaaaabbbb", "extra"], env);
     assert.equal(extraPositional.status, 1);
     assert.match(extraPositional.stderr, /usage: agentinbox subscription lag <subscriptionId>/);
+
+    assert.deepEqual(fs.readdirSync(homeDir), [], "argument validation must not create daemon state");
   } finally {
-    fs.rmSync(homeDir, { recursive: true, force: true });
+    try {
+      // If autostart regresses, stop the isolated daemon before removing its files.
+      if (fs.readdirSync(homeDir).length > 0) {
+        const stopped = runCli(["daemon", "stop"], env);
+        assert.equal(stopped.status, 0, stopped.stderr);
+      }
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   }
 });
 
