@@ -35,22 +35,35 @@ The plugin never reads `~/.uxc/`, Holon stores, or agent state.
 | Event | Scope | Notable behavior |
 | --- | --- | --- |
 | `github.repo.events` | one repository | full 100-item `/events` page with bounded catch-up (#282); `/pulls` compensation for PR-opened events the feed dropped (#221); review/comment activity is windowed, lifecycle transitions immediate |
-| `github.pr.activity` | one pull request | scoped from the repository feed; first poll delivers a baseline snapshot for PRs that predate the subscription (#221); closed/merged events carry `lifecycle.terminal` |
+| `github.pr.activity` | one pull request | repository feed plus PR-specific comment/review reconciliation; first poll delivers a baseline snapshot (#221); closed/merged events carry `lifecycle.terminal` |
 | `github.pr.checks_settled` | one pull request | converged CI outcome (#292): expected workflow set learned from observed run history (or explicit `expectedWorkflowIds` barrier); emits only settled outcomes — first actionable failure, all-terminal completion, hard timeout, or PR merged/closed with `lifecycle.terminal` — and stays silent on intermediate states |
 
 Polling is resumable: each `events/poll` returns a stable `cursor`, and each
 event carries a stable `eventId` so the host can deduplicate and persist
 watermarks. Poll results include `nextPollMs` as the cadence hint.
 
-The repository and PR feeds scan up to three pages per poll. Their v2 cursors
-track a bounded set of processed IDs instead of treating numeric GitHub event
-IDs as chronological. A new subscription snapshots the visible window without
-replaying it (`github.pr.activity` still emits its initial PR snapshot).
-Upgrading a v1 cursor rescans the visible window up to the normal poll budgets.
-This can recover skipped events still visible in that window, and can replay
-already delivered events with their original `eventId`. Verify that the host
-persists deduplication for those IDs before upgrading existing subscriptions.
-Events outside the visible window cannot be recovered by this rescan.
+Both feeds scan up to three repository event pages per poll. Cursors track
+processed IDs rather than assuming numeric GitHub event IDs are chronological.
+A new subscription snapshots the visible window without replaying it.
+Upgrading a v1 cursor can replay still-visible events with their original
+`eventId`; the host should retain its deduplication ledger.
+
+`github.pr.activity` v3 also checkpoints a baseline time, PR-specific REST
+pagination, and delivered comment/review keys. It checks conversation comments,
+submitted reviews and inline review comments on the first follow-up poll,
+roughly every two minutes after a completed scan, when a possible window gap is
+detected, and before retiring a closed PR. Reconciliation honors `eventTypes`
+and `maxAgeMs`, excludes records from the baseline second or earlier, and
+deduplicates later feed copies. Existing v1/v2 cursors start reconciling from
+the upgrade poll; they do not have a historical reconciliation watermark.
+
+A non-overlapping window or attribution that stays unresolved for five minutes
+produces an advisory `activity_gap` event with `data.possibleGap: true`.
+It does not prove that an event was lost: REST can recover creations and
+submissions, but not every edit, deletion, or transient lifecycle occurrence.
+If reconciliation fails, `events/poll` returns JSON-RPC error `-32001`; retry
+with the same cursor (after any supplied `retryAfterMs`). The error does not
+advance the checkpoint.
 
 ## Inbox hints
 

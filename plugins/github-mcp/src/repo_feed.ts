@@ -7,7 +7,7 @@ export const MAX_REPO_FEED_PAGES = 3;
 // Keep the full visible window plus one window's worth of recently absent IDs.
 const MAX_SEEN_FEED_IDS = 2 * MAX_REPO_FEED_PAGES * DEFAULT_REPO_EVENTS_PER_PAGE;
 
-interface FeedEntry {
+export interface FeedEntry {
   id: string;
   raw: Record<string, unknown>;
 }
@@ -18,6 +18,15 @@ export async function readRepoFeedWindow(
   repo: string,
   perPage = DEFAULT_REPO_EVENTS_PER_PAGE,
 ): Promise<FeedEntry[]> {
+  return (await readRepoFeedWindowInfo(api, owner, repo, perPage)).entries;
+}
+
+export async function readRepoFeedWindowInfo(
+  api: GithubApi,
+  owner: string,
+  repo: string,
+  perPage = DEFAULT_REPO_EVENTS_PER_PAGE,
+): Promise<{ entries: FeedEntry[]; saturated: boolean }> {
   const entries = new Map<string, FeedEntry>();
   for (let page = 1; page <= MAX_REPO_FEED_PAGES; page += 1) {
     const feed = await api.listRepoEvents(owner, repo, { perPage, page });
@@ -28,11 +37,9 @@ export async function readRepoFeedWindow(
       }
     }
     // A full page of known IDs does not imply that later pages are also known.
-    if (feed.length < perPage) {
-      break;
-    }
+    if (feed.length < perPage) return { entries: [...entries.values()], saturated: false };
   }
-  return [...entries.values()];
+  return { entries: [...entries.values()], saturated: true };
 }
 
 export function decodeSeenFeedIds(record: Record<string, unknown>): string[] {

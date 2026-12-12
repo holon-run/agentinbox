@@ -35,7 +35,8 @@ function feedApi(pages: Array<Array<Record<string, unknown>>>, pull = pullReques
       respond: () => jsonResponse([]),
     },
     { match: (url) => url.endsWith(`/repos/${REPO}/pulls/55`), respond: () => jsonResponse(pull) },
-  ]);
+    { match: (url) => /\/(?:issues|pulls)\/55\/(?:comments|reviews)\?/.test(url), respond: () => jsonResponse([]) },
+  ], () => new Date("2026-12-02T11:00:00Z"));
 }
 
 test("#300: repo initialization snapshots all pages; later known pages do not stop the scan", async () => {
@@ -103,7 +104,7 @@ test("#300: a v1 PR cursor keeps existing baseline and terminal markers", async 
   const state = decodeCursorJson(next.cursor);
   assert.equal(state.terminalFingerprint, fingerprint);
   assert.equal(state.baselineDone, true);
-  assert.equal(state.v, 2);
+  assert.equal(state.v, 3);
 });
 
 test("a PR opening beyond the budget is not marked delivered", async () => {
