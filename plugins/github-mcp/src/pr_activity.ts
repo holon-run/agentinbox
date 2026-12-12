@@ -13,15 +13,19 @@
  *   itself drops the closed event.
  */
 
-import { invalidParams, PluginEvent } from "./contract";
+import { invalidParams, PluginEvent, PluginRpcError } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { DEFAULT_REPO_EVENT_TYPES, normalizeRepoEventItem } from "./repo_events";
-import { checkpointFeedWindow, decodeSeenFeedIds, readRepoFeedWindow, unseenFeedEntries } from "./repo_feed";
+import { checkpointFeedWindow, decodeSeenFeedIds, readRepoFeedWindowInfo, unseenFeedEntries } from "./repo_feed";
+import { activityKey, decodeReconcileState, newReconcileState, reconcilePrActivity, ReconcileState, rememberActivity } from "./pr_reconcile";
 import { asBoolean, asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
 
 export const PR_ACTIVITY_EVENT_NAME = "github.pr.activity";
 
 const DEFAULT_PR_POLL_INTERVAL_SECS = 30;
+const PENDING_TTL_MS = 5 * 60 * 1000;
+const RECONCILE_INTERVAL_MS = 2 * 60 * 1000;
+const MAX_PENDING = 600;
 
 export interface PrActivityArguments {
   repo: string;
@@ -31,11 +35,15 @@ export interface PrActivityArguments {
 }
 
 interface PrActivityCursorState {
-  v: 2;
+  v: 3;
   kind: "pr.activity";
   seenEventIds: string[];
   baselineDone?: boolean;
   terminalFingerprint?: string;
+  reconcile?: ReconcileState;
+  feedHead?: string[];
+  pending: Record<string, number>;
+  gapReported?: boolean;
 }
 
 export interface PrActivityPollOutcome {
@@ -81,6 +89,7 @@ export async function pollPrActivity(
   const args = parsePrActivityArguments(rawArgs);
   const { owner, name: repo } = parseRepoRef(args.repo);
   const cursorState = decodeCursorState(rawCursor);
+  const now = api.now();
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_PR_POLL_INTERVAL_SECS) * 1000);
 
   const pull = await api.getPull(owner, repo, args.number).catch((error: unknown) => {
@@ -91,18 +100,22 @@ export async function pollPrActivity(
   });
   const prState = asString(pull.state) ?? "unknown";
   const prMerged = asBoolean(pull.merged) ?? false;
-  const window = await readRepoFeedWindow(api, owner, repo);
+  const fingerprint = terminalFingerprint(pull);
+  const { entries: window, saturated } = await readRepoFeedWindowInfo(api, owner, repo);
 
   if (!cursorState) {
     // Baseline poll: capture the feed head without replaying history, then
     // deliver one observed snapshot so a late subscriber immediately learns
     // the PR's current state (#221 compensation for pre-existing PRs).
     const baseline: PrActivityCursorState = {
-      v: 2,
+      v: 3,
       kind: "pr.activity",
       baselineDone: true,
       seenEventIds: window.map(({ id }) => id),
-      terminalFingerprint: terminalFingerprint(pull),
+      feedHead: window.map(({ id }) => id),
+      reconcile: newReconcileState(now),
+      pending: {},
+      terminalFingerprint: fingerprint,
     };
     return {
       events: [baselineEvent(args.repo, args.number, pull)],
@@ -115,41 +128,113 @@ export async function pollPrActivity(
   const state = cursorState;
   const eventTypes = args.eventTypes ?? DEFAULT_REPO_EVENT_TYPES.filter((type) => type.startsWith("PullRequest") || type === "IssueCommentEvent");
   const seen = new Set(state.seenEventIds);
+  const previous = new Set(state.feedHead ?? state.seenEventIds);
+  const overlap = window.some(({ id }) => previous.has(id));
+  const possibleGap = !overlap && (saturated || (state.feedHead !== undefined && previous.size > 0));
+  // Old cursors do not encode a baseline time. Start REST reconciliation now
+  // rather than replaying older comments that may already have been delivered.
+  const reconcile = state.reconcile ?? newReconcileState(now);
+  const keys = new Set(reconcile.keys);
   const maxEvents = clampPrMaxEvents(options.maxEvents);
   const events: PluginEvent[] = [];
   let hasMore = false;
-  for (const { id, raw } of unseenFeedEntries(window, seen)) {
-    const item = normalizeRepoEventItem(args.repo, raw, { eventTypes });
-    if (!item || item.data.number !== args.number || item.data.isPullRequest !== true
-        || (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now()))) {
-      seen.add(id);
-      continue;
-    }
+  const add = (item: PluginEvent) => {
     if (events.length >= maxEvents) {
       hasMore = true;
+      return false;
+    }
+    events.push(item);
+    return true;
+  };
+  const terminal: PluginEvent[] = [];
+  for (const { id, raw } of unseenFeedEntries(window, seen)) {
+    const item = normalizeRepoEventItem(args.repo, raw, { eventTypes });
+    const attribution = item ? attributeToPull(item, raw, args) : "other";
+    if (attribution === "unknown"
+        && (options.maxAgeMs === undefined || !isOlderThan(item!.timestamp, options.maxAgeMs, now))) {
+      if (state.pending[id] === undefined && Object.keys(state.pending).length >= MAX_PENDING) {
+        throw new PluginRpcError(-32001, "GitHub PR activity has too many unattributed feed entries", {
+          reason: "activity_attribution_capacity", possibleGap: true,
+        });
+      }
+      state.pending[id] ??= now.getTime();
       continue;
     }
+    if (!item || attribution !== "target"
+        || (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, now))) {
+      seen.add(id);
+      delete state.pending[id];
+      continue;
+    }
+    // Re-normalize enriched payloads so inbox grouping and summary carry the
+    // same PR attribution as the delivered data.
+    const enriched = item.data.number !== args.number || item.data.isPullRequest !== true
+      ? enrichPrAttribution(args, raw, eventTypes) : item;
+    const key = activityKey(enriched);
+    if (key && (keys.has(key) || (state.reconcile !== undefined && predatesBaseline(enriched, raw, reconcile.since)))) {
+      seen.add(id);
+      delete state.pending[id];
+      continue;
+    }
+    enriched.name = PR_ACTIVITY_EVENT_NAME;
+    if (!add(enriched)) continue;
+    if (key) rememberActivity(keys, key);
     // Replayed or late close events must not retire a now-open PR's binding.
-    if (prState === "closed" && item.data.eventType === "PullRequestEvent"
-        && (item.data.action === "closed" || item.data.action === "merged")) {
+    if (prState === "closed" && enriched.data.eventType === "PullRequestEvent"
+        && (enriched.data.action === "closed" || enriched.data.action === "merged")) {
+      terminal.push(enriched);
+    }
+    seen.add(id);
+    delete state.pending[id];
+  }
+
+  // A v1/v2 cursor has no time watermark. Preserve raw replay behaviour for
+  // that poll, then persist a watermark for future reconciliation.
+  const checkTerminal = prState === "closed" && fingerprint !== state.terminalFingerprint && fingerprint !== reconcile.checkedTerminal;
+  if ((possibleGap && !state.gapReported)
+      || (state.reconcile && (checkTerminal || now.getTime() >= (reconcile.nextScanAt ?? 0)))) {
+    reconcile.nextScanAt = undefined;
+    const more = await reconcilePrActivity(api, owner, repo, args.repo, args.number, reconcile, keys, eventTypes, (item) => {
+      item.name = PR_ACTIVITY_EVENT_NAME;
+      return add(item);
+    }, options.maxAgeMs, now);
+    hasMore ||= more;
+    if (!more) {
+      reconcile.nextScanAt = now.getTime() + RECONCILE_INTERVAL_MS;
+      if (checkTerminal) reconcile.checkedTerminal = fingerprint;
+    }
+  }
+  reconcile.keys = [...keys];
+  state.reconcile = reconcile;
+
+  const expired = Object.entries(state.pending).filter(([, first]) => now.getTime() - first >= PENDING_TTL_MS);
+  if (expired.length && add(gapEvent(args, "pr_attribution_expired", expired[0][0], now, expired.length))) {
+    for (const [id] of expired) {
+      seen.add(id);
+      delete state.pending[id];
+    }
+  }
+  if (!possibleGap) {
+    state.gapReported = false;
+  } else if (!state.gapReported && add(gapEvent(args, "repository_window_no_overlap", window[0]?.id ?? String(now.getTime()), now))) {
+    state.gapReported = true;
+  }
+
+  // Don't retire the binding before recoverable comments or diagnostics have
+  // drained. The safety net will carry terminal metadata on a later poll.
+  if (!hasMore && Object.keys(state.pending).length === 0) {
+    for (const item of terminal) {
       item._meta = { ...(item._meta ?? {}), "io.holon.inbox": withTerminalLifecycle(item._meta?.["io.holon.inbox"], prMerged ? "merged" : "closed") };
     }
-    item.name = PR_ACTIVITY_EVENT_NAME;
-    events.push(item);
-    seen.add(id);
-  }
-
-  // The safety net shares the feed budget. Persist its marker only on delivery.
-  const fingerprint = terminalFingerprint(pull);
-  if (prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint) {
-    if (events.length < maxEvents) {
-      events.push(syntheticTerminalEvent(args.repo, args.number, pull));
+    if (prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint
+        && add(syntheticTerminalEvent(args.repo, args.number, pull))) {
       state.terminalFingerprint = fingerprint;
-    } else {
-      hasMore = true;
     }
   }
 
+  // Keep the old comparison window until a possible gap has been surfaced,
+  // and across pagination so one gap does not generate alerts for every page.
+  if (!hasMore) state.feedHead = window.map(({ id }) => id);
   state.seenEventIds = checkpointFeedWindow(window, seen);
   return { events, cursor: encodeState(state), hasMore, nextPollMs };
 }
@@ -159,6 +244,72 @@ function clampPrMaxEvents(maxEvents: number | undefined): number {
     return 50;
   }
   return Math.floor(maxEvents);
+}
+
+function attributeToPull(item: PluginEvent, raw: Record<string, unknown>, args: PrActivityArguments): "target" | "other" | "unknown" {
+  const type = asString(item.data.eventType) ?? "";
+  const payload = asRecord(raw.payload);
+  const issue = asRecord(payload.issue);
+  const pull = asRecord(payload.pull_request);
+  const comment = asRecord(payload.comment);
+  const review = asRecord(payload.review);
+  const number = asNumber(pull.number) ?? asNumber(issue.number) ?? asNumber(payload.number);
+  if (!type.startsWith("PullRequest") && type !== "IssueCommentEvent") {
+    return item.data.number === args.number && item.data.isPullRequest === true ? "target" : "other";
+  }
+  if (number !== undefined) return number === args.number ? "target" : "other";
+  for (const candidate of [
+    pull.url, pull.html_url, issue.url, issue.html_url, comment.pull_request_url,
+    comment.issue_url, comment.html_url, review.pull_request_url, review.html_url,
+  ]) {
+    const url = asString(candidate);
+    if (!url) continue;
+    const match = url.match(/\/([^/?#]+\/[^/?#]+)\/(?:pulls?|issues)\/(\d+)(?:[/?#]|$)/i);
+    if (match) {
+      return match[1].toLowerCase() === args.repo.toLowerCase() && Number(match[2]) === args.number ? "target" : "other";
+    }
+  }
+  return "unknown";
+}
+
+function enrichPrAttribution(args: PrActivityArguments, raw: Record<string, unknown>, eventTypes: string[]): PluginEvent {
+  const payload = asRecord(raw.payload);
+  const issue = asRecord(payload.issue);
+  return normalizeRepoEventItem(args.repo, {
+    ...raw,
+    payload: {
+      ...payload,
+      pull_request: { ...asRecord(payload.pull_request), number: args.number },
+      ...(raw.type === "IssueCommentEvent" ? {
+        issue: { ...issue, number: args.number, pull_request: { url: `/pulls/${args.number}` } },
+      } : {}),
+    },
+  }, { eventTypes })!;
+}
+
+function predatesBaseline(item: PluginEvent, raw: Record<string, unknown>, since: string): boolean {
+  const payload = asRecord(raw.payload);
+  const timestamp = item.data.eventType === "PullRequestReviewEvent"
+    ? asString(asRecord(payload.review).submitted_at) : asString(asRecord(payload.comment).created_at);
+  return Date.parse(timestamp ?? item.timestamp) < Date.parse(since);
+}
+
+function gapEvent(args: PrActivityArguments, reason: string, anchor: string, now: Date, count?: number): PluginEvent {
+  return {
+    eventId: `github:${args.repo}:pr:${args.number}:activity-gap:${reason}:${anchor}`,
+    name: PR_ACTIVITY_EVENT_NAME,
+    timestamp: now.toISOString(),
+    data: {
+      repo: args.repo, number: args.number, isPullRequest: true,
+      eventType: "ActivityGap", action: "activity_gap", reason, possibleGap: true, synthetic: true,
+      ...(count === undefined ? {} : { unresolvedCount: count }),
+    },
+    _meta: { "io.holon.inbox": {
+      subject: `repo:${args.repo}:pr:${args.number}`,
+      summary: `PR #${args.number}: possible GitHub activity gap (${reason})`,
+      wakeClass: "immediate",
+    } },
+  };
 }
 
 function terminalFingerprint(pull: Record<string, unknown>): string | undefined {
@@ -269,12 +420,28 @@ function decodeCursorState(rawCursor: string | null | undefined): PrActivityCurs
   if (record.kind !== "pr.activity") {
     throw invalidParams("cursor does not belong to github.pr.activity", { field: "cursor", reason: "wrong_kind" });
   }
+  const modern = record.v === 3;
+  const pending: Record<string, number> = Object.create(null);
+  if (modern) {
+    const entries = Object.entries(asRecord(record.pending));
+    if (entries.length > MAX_PENDING || entries.some(([id, first]) => !/^\d+$/.test(id)
+      || typeof first !== "number" || !Number.isSafeInteger(first))) {
+      throw invalidParams("Invalid GitHub PR attribution cursor", { field: "cursor", reason: "invalid_state" });
+    }
+    for (const [id, first] of entries) pending[id] = first as number;
+  }
   return {
-    v: 2,
+    v: 3,
     kind: "pr.activity",
-    seenEventIds: decodeSeenFeedIds(record),
+    seenEventIds: decodeSeenFeedIds(modern ? { ...record, v: 2 } : record),
     baselineDone: asBoolean(record.baselineDone),
     terminalFingerprint: asString(record.terminalFingerprint),
+    ...(modern ? {
+      reconcile: decodeReconcileState(record.reconcile),
+      feedHead: record.feedHead === undefined ? undefined : decodeSeenFeedIds({ v: 2, seenEventIds: record.feedHead }),
+      gapReported: asBoolean(record.gapReported),
+    } : {}),
+    pending,
   };
 }
 

@@ -60,6 +60,25 @@ export class GithubApi {
     return this.getJson(`/repos/${owner}/${repo}/events?${query}`) as Promise<Array<Record<string, unknown>>>;
   }
 
+  async listPullActivity(
+    owner: string, repo: string, number: number,
+    resource: "issue-comments" | "reviews" | "review-comments",
+    page: number, since: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    const query = new URLSearchParams({ per_page: "100", page: String(page) });
+    const path = resource === "issue-comments"
+      ? `issues/${number}/comments`
+      : `pulls/${number}/${resource === "reviews" ? "reviews" : "comments"}`;
+    if (resource !== "reviews") query.set("since", since);
+    if (resource === "review-comments") {
+      query.set("sort", "created");
+      query.set("direction", "asc");
+    }
+    const result = await this.getJson(`/repos/${owner}/${repo}/${path}?${query}`);
+    if (!Array.isArray(result)) throw new GithubApiError(502, "GitHub PR activity response was not a list");
+    return result;
+  }
+
   async listPulls(
     owner: string,
     repo: string,
@@ -181,7 +200,12 @@ export class GithubApi {
       const message = (body && typeof body === "object" && typeof (body as Record<string, unknown>).message === "string")
         ? (body as Record<string, unknown>).message as string
         : `GitHub request failed with status ${response.status}`;
-      throw new GithubApiError(response.status, message, { status: response.status });
+      const retryAfter = response.headers.get("retry-after");
+      const retryAfterMs = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : undefined;
+      throw new GithubApiError(response.status, message, {
+        status: response.status,
+        ...(retryAfterMs !== undefined && Number.isSafeInteger(retryAfterMs) ? { retryAfterMs } : {}),
+      });
     }
     return body;
   }

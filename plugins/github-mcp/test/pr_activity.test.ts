@@ -11,6 +11,11 @@ function pullRoute(pull: Record<string, unknown>) {
   return { match: (url: string) => url.endsWith(`/pulls/55`), respond: () => jsonResponse(pull) };
 }
 
+const EMPTY_RECONCILIATION = {
+  match: (url: string) => /\/(?:issues|pulls)\/55\/(?:comments|reviews)\?/.test(url),
+  respond: () => jsonResponse([]),
+};
+
 test("first poll emits a baseline snapshot and captures the feed head", async () => {
   const api = createFakeApi([pullRoute(pullRequest()), eventsRoute([repoEvent("100")])]);
   const outcome = await pollPrActivity(api, { repo: REPO, number: 55 }, null, {});
@@ -29,7 +34,7 @@ test("first poll emits a baseline snapshot and captures the feed head", async ()
   assert.equal(meta!.lifecycle, undefined);
   const state = decodeCursorJson(outcome.cursor);
   assert.equal(state.kind, "pr.activity");
-  assert.equal(state.v, 2);
+  assert.equal(state.v, 3);
   assert.deepEqual(state.seenEventIds, ["100"]);
   assert.equal(state.baselineDone, true);
 });
@@ -94,7 +99,7 @@ test("v1 replay delivers a historical close and reopen without retiring an open 
       payload: { action: "closed", pull_request: pullRequest({ state: "closed", closed_at: closedAt }) },
     }),
   ];
-  const api = createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]);
+  const api = createFakeApi([pullRoute(pullRequest()), eventsRoute(feed), EMPTY_RECONCILIATION]);
   const args = { repo: REPO, number: 55 };
   const first = await pollPrActivity(api, args, cursor, { maxEvents: 1 });
   assert.deepEqual(first.events.map(({ data }) => data.action), ["closed"]);
@@ -137,7 +142,7 @@ test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot 
 
   // Re-poll with the same closed state: no further terminal events.
   const again = await pollPrActivity(
-    createFakeApi([pullRoute(closedPull), eventsRoute([])]),
+    createFakeApi([pullRoute(closedPull), eventsRoute([repoEvent("301")]), EMPTY_RECONCILIATION]),
     { repo: REPO, number: 55 },
     outcome.cursor,
     {},
@@ -170,7 +175,7 @@ test("maxEvents truncation resumes after the last delivered feed event", async (
   assert.deepEqual(new Set(decodeCursorJson(first.cursor).seenEventIds as string[]), new Set(["900", "901", "902"]));
 
   const second = await pollPrActivity(
-    createFakeApi([pullRoute(pullRequest()), eventsRoute(feed)]),
+    createFakeApi([pullRoute(pullRequest()), eventsRoute(feed), EMPTY_RECONCILIATION]),
     { repo: REPO, number: 55 },
     first.cursor,
     { maxEvents: 2 },
@@ -207,7 +212,7 @@ test("a truncated response drops the terminal safety net without persisting its 
   assert.equal(decodeCursorJson(first.cursor).terminalFingerprint, undefined);
 
   const second = await pollPrActivity(
-    createFakeApi([pullRoute(closedPull), eventsRoute([])]),
+    createFakeApi([pullRoute(closedPull), eventsRoute([]), EMPTY_RECONCILIATION]),
     { repo: REPO, number: 55 },
     first.cursor,
     {},

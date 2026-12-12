@@ -101,7 +101,7 @@ export const EVENT_PLANES: EventPlane[] = [
     descriptor: {
       name: PR_ACTIVITY_EVENT_NAME,
       description:
-        "Activity for one pull request, scoped from the repository event feed. First poll delivers a baseline snapshot of the PR (#221 compensation for PRs that predate the subscription); closed/merged events carry lifecycle.terminal so task-scoped subscriptions auto-retire.",
+        "Activity for one pull request from the repository feed, reconciled against PR comments and reviews. First poll delivers a baseline snapshot; possible feed gaps are reported, and closed/merged events carry lifecycle.terminal so task-scoped subscriptions auto-retire.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -127,6 +127,7 @@ export const EVENT_PLANES: EventPlane[] = [
           headBranch: { type: "string" },
           synthetic: { type: "boolean" },
           reason: { type: "string" },
+          possibleGap: { type: "boolean" },
         },
       },
       delivery: ["poll"],
