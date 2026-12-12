@@ -33,6 +33,12 @@ File transfers work without configuration; see [File transfers](#file-transfers)
   `truncated: true` to signal a possible replay gap, even if the queue is empty.
   Telegram can choose a new update-ID sequence after a week without updates.
   The plugin cannot backfill expired items.
+- When `getUpdates` still returns HTTP 409 after the poll's retries,
+  `events/poll` returns JSON-RPC `-32000` with
+  `error.data.code: "GET_UPDATES_CONFLICT"` and no cursor. This reports an
+  upstream conflict, not its cause. Hosts should match the structured code,
+  not the message; other errors (including interrupted retries) omit it.
+  See the [sanitized JSON-RPC response fixture](test/fixtures/get-updates-conflict.json).
 
 ## Tools
 
