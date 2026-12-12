@@ -10,6 +10,8 @@
  * headers, tokens, or full URLs with credentials.
  */
 
+import { githubWebInstance } from "./business_keys";
+
 export interface GithubApiOptions {
   fetchImpl?: typeof fetch;
   baseUrl?: string;
@@ -34,6 +36,7 @@ const MAX_JSON_BYTES = 10 * 1024 * 1024;
 type FetchLike = typeof fetch;
 
 export class GithubApi {
+  readonly businessInstance: string | undefined;
   private readonly fetchImpl: FetchLike;
   private readonly baseUrl: string;
   private readonly token: string | null;
@@ -43,6 +46,7 @@ export class GithubApi {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     const env = process.env;
     this.baseUrl = (options.baseUrl ?? env.GITHUB_API_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.businessInstance = githubWebInstance(this.baseUrl);
     this.token = options.token !== undefined ? options.token : (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? null);
     this.now = options.now ?? (() => new Date());
   }

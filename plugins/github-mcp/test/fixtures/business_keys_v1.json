@@ -1,0 +1,21 @@
+{
+  "pullOpened": {
+    "entityKey": "v1:github:github.com:42:pr:7",
+    "operationKey": "v1:github:github.com:42:pr:7:opened:1"
+  },
+  "reviewCommentCreated": {
+    "entityKey": "v1:github:github.com:42:review_comment:99",
+    "operationKey": "v1:github:github.com:42:review_comment:99:created:1"
+  },
+  "reviewCommentEditedWithoutRevision": {
+    "entityKey": "v1:github:github.com:42:review_comment:99"
+  },
+  "workflowRunAttempt1": {
+    "entityKey": "v1:github:github.com:42:workflow_run:9001",
+    "operationKey": "v1:github:github.com:42:workflow_run:9001:completed:1"
+  },
+  "workflowRunAttempt2": {
+    "entityKey": "v1:github:github.com:42:workflow_run:9001",
+    "operationKey": "v1:github:github.com:42:workflow_run:9001:completed:2"
+  }
+}
