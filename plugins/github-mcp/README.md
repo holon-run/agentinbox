@@ -61,9 +61,27 @@ A non-overlapping window or attribution that stays unresolved for five minutes
 produces an advisory `activity_gap` event with `data.possibleGap: true`.
 It does not prove that an event was lost: REST can recover creations and
 submissions, but not every edit, deletion, or transient lifecycle occurrence.
-If reconciliation fails, `events/poll` returns JSON-RPC error `-32001`; retry
-with the same cursor (after any supplied `retryAfterMs`). The error does not
-advance the checkpoint.
+For reconciliation failures other than rate limits, `events/poll` returns
+JSON-RPC error `-32001`; retry with the same cursor (after any supplied
+`retryAfterMs`). The error does not advance the checkpoint.
+
+Polls in one plugin process coalesce identical in-flight GitHub GETs and
+reuse successful responses for up to one second from the start of the
+upstream request (bounded cache). Reads are keyed by API base URL, exact
+credential (or anonymous access), repository, endpoint, query, and page. PR
+detail reads share only for the same PR. Subscription filters, event limits,
+cursors, and terminal state are independent. Explicit rereads used to hydrate
+incomplete events and tool calls bypass the cache.
+
+On a GitHub rate limit, the plugin pauses upstream requests for that API base
+URL and credential across repositories. It respects `Retry-After` and primary
+rate-limit reset headers and waits at least 60 seconds when no usable retry
+time is available. `events/poll` returns a JSON-RPC error with
+`error.data.kind = "github_rate_limited"`, `status`, `retryAt` (UTC timestamp),
+and `retryAfterMs`, with no new cursor. Hosts should retry the previous cursor
+at or after that deadline. Cache and cooldown state are process-local: hosts
+that spawn a fresh stdio process per poll or run multiple workers must retain
+the retry deadline and coordinate shared credential budgets themselves.
 
 ## Inbox hints
 

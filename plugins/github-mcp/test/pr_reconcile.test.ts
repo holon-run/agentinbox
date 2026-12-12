@@ -160,18 +160,32 @@ test("#314: page and delivery budgets resume across API instances and rate limit
   const first = await f.poll(baseline.cursor, 1);
   assert.deepEqual(first.events.map(({ data }) => data.eventType), ["IssueCommentEvent"]);
   assert.equal(first.hasMore, true);
-  f.state.inlineStatus = 429;
-  const wire = await handleRpcMessage({
+  const api = f.api();
+  const pollNext = () => handleRpcMessage({
     jsonrpc: "2.0", id: 1, method: "events/poll",
     params: { name: "github.pr.activity", arguments: args, cursor: first.cursor, maxEvents: 1 },
-  }, { api: f.api() });
-  assert.equal((wire?.error?.data as Record<string, unknown>).reason, "activity_reconciliation_failed");
-  assert.equal((wire?.error?.data as Record<string, unknown>).possibleGap, true);
-  assert.equal((wire?.error?.data as Record<string, unknown>).status, 429);
-  assert.equal((wire?.error?.data as Record<string, unknown>).retryAfterMs, 15000);
-  assert.equal(wire?.result, undefined);
+  }, { api });
+  f.state.inlineStatus = 503;
+  const unavailable = await pollNext();
+  assert.equal(unavailable?.error?.code, -32001);
+  assert.deepEqual(unavailable?.error?.data, {
+    reason: "activity_reconciliation_failed", resource: "review-comments", page: 1, possibleGap: true,
+    status: 503, retryAfterMs: 15_000,
+  });
+  assert.equal(unavailable?.result, undefined);
+  f.state.inlineStatus = 429;
+  const limited = await pollNext();
+  const retryAt = new Date(Date.parse(created) + 15_000).toISOString();
+  assert.deepEqual(limited?.error?.data, {
+    kind: "github_rate_limited", status: 429, retryAt, retryAfterMs: 15_000,
+  });
+  assert.equal(limited?.result, undefined);
   f.state.inlineStatus = 200;
-  const second = await f.poll(first.cursor, 1);
+  const readsDuringCooldown = f.state.requests.length;
+  assert.deepEqual((await pollNext())?.error?.data, limited?.error?.data);
+  assert.equal(f.state.requests.length, readsDuringCooldown);
+  f.state.now = retryAt;
+  const second = await pollPrActivity(api, args, first.cursor, { maxEvents: 1 });
   assert.deepEqual(second.events.map(({ data }) => data.eventType), ["PullRequestReviewEvent"]);
   const third = await f.poll(second.cursor, 1);
   assert.deepEqual(third.events.map(({ data }) => data.eventType), ["PullRequestReviewCommentEvent"]);

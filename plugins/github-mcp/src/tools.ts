@@ -8,6 +8,7 @@
 
 import { CallToolResult, invalidParams, PluginRpcError, ToolDescriptor } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
+import { GithubRateLimitError } from "./github_requests";
 import { asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
 
 export const GITHUB_TOOLS: ToolDescriptor[] = [
@@ -150,6 +151,9 @@ export async function callGithubTool(
       // JSON-RPC errors; only upstream/tool failures become isError results.
       throw error;
     }
+    if (error instanceof GithubRateLimitError) {
+      return failure(`${error.message}; retry at ${new Date(error.retryAtMs).toISOString()}`);
+    }
     if (error instanceof GithubApiError) {
       return failure(`GitHub request failed (${error.status}): ${error.message}`);
     }
@@ -159,7 +163,7 @@ export async function callGithubTool(
 
 async function toolPull(api: GithubApi, rawInput: Record<string, unknown>): Promise<Record<string, unknown>> {
   const { owner, repo, number } = toolOwnerRepoNumber(rawInput);
-  return api.getPull(owner, repo, number);
+  return api.getPull(owner, repo, number, { fresh: true });
 }
 
 function toolOwnerRepoNumber(rawInput: Record<string, unknown>): { owner: string; repo: string; number: number } {
