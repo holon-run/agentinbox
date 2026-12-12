@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
-import { BotApiError, record, TelegramBotApi, type RecordValue } from "./bot_api";
+import { BotApiError, GetUpdatesConflictError, record, TelegramBotApi, type RecordValue } from "./bot_api";
 import { AttachmentError, InvalidParams } from "./errors";
 import { EVENT_DESCRIPTOR, EVENT_NAME, pollEvents } from "./events";
 import { AttachmentStore } from "./files";
@@ -100,6 +100,9 @@ export function createServer(apiFactory = () => new TelegramBotApi(), now = Date
           return fail(-32601, "Method not found.");
       }
     } catch (error) {
+      if (request.method === "events/poll" && error instanceof GetUpdatesConflictError) {
+        return fail(-32000, errorText(error), { code: "GET_UPDATES_CONFLICT" });
+      }
       return fail(error instanceof InvalidParams ? -32602 : error instanceof BotApiError ? -32000 : -32603, errorText(error));
     }
   };

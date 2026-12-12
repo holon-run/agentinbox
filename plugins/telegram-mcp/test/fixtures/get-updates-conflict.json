@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {
+    "code": -32000,
+    "message": "Telegram getUpdates failed (HTTP 409).",
+    "data": { "code": "GET_UPDATES_CONFLICT" }
+  }
+}

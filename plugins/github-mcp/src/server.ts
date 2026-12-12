@@ -32,6 +32,7 @@ import {
 } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
+import { CI_RUNS_DESCRIPTOR, pollCiRuns } from "./ci_runs";
 import { pollChecksSettled, PR_CHECKS_SETTLED_EVENT_NAME } from "./ci_settled";
 import { pollPrActivity, PR_ACTIVITY_EVENT_NAME } from "./pr_activity";
 import { pollRepoEvents, REPO_EVENTS_EVENT_NAME } from "./repo_events";
@@ -177,6 +178,7 @@ export const EVENT_PLANES: EventPlane[] = [
     },
     poll: (api, args, cursor, options) => pollChecksSettled(api, args, cursor, options),
   },
+  { descriptor: CI_RUNS_DESCRIPTOR, poll: pollCiRuns },
 ];
 
 export function listEventDescriptors(): EventsListResult {

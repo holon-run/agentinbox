@@ -326,8 +326,33 @@ test("bounds persistent conflicts, redacts the error and releases the bot queue"
   const [failure, success] = await Promise.all([first, second]);
   assert.equal(attempts, 3);
   assert.equal(attemptsAtNextPoll, 3, "the replacement must wait through conflict retries");
-  assert.deepEqual(failure.error, { code: -32000, message: "Telegram getUpdates failed (HTTP 409)." });
+  assert.deepEqual(failure.error, {
+    code: -32000, message: "Telegram getUpdates failed (HTTP 409).", data: { code: "GET_UPDATES_CONFLICT" },
+  });
   assert.equal(success.error, undefined);
+});
+
+test("an abort during conflict backoff does not mark the poll as exhausted", async (t) => {
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  let requests = 0;
+  const response = await setup(async () => {
+    requests++;
+    setImmediate(() => controller.abort(new Error(TOKEN)));
+    return new Response(TOKEN, { status: 409 });
+  }).call("events/poll", { name: EVENT_NAME });
+  assert.equal(requests, 1);
+  assert.deepEqual(response.error, { code: -32000, message: "Telegram getUpdates failed (HTTP 409)." });
+});
+
+test("timeout and unexpected exception text never determine the poll error code", async () => {
+  const text = `Telegram getUpdates failed (HTTP 409). ${TOKEN}`;
+  const timeout = await setup(async () => {
+    throw new DOMException(text, "TimeoutError");
+  }).call("events/poll", { name: EVENT_NAME });
+  assert.deepEqual(timeout.error, { code: -32000, message: "Telegram getUpdates transport failed." });
+  const unexpected = await createServer(() => { throw new Error(text); })(rpc("events/poll", { name: EVENT_NAME }));
+  assert.deepEqual(unexpected?.error, { code: -32603, message: "Internal Telegram plugin error." });
 });
 
 test("does not retry unrelated poll failures or sendMessage conflicts", async () => {

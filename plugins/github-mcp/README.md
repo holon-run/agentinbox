@@ -38,13 +38,14 @@ The plugin never reads `~/.uxc/`, Holon stores, or agent state.
 
 ## Event planes
 
-`events/list` advertises three event planes, all delivered via `events/poll`:
+`events/list` advertises four event planes, all delivered via `events/poll`:
 
 | Event | Scope | Notable behavior |
 | --- | --- | --- |
 | `github.repo.events` | one repository | full 100-item `/events` page with bounded catch-up (#282); `/pulls` compensation for PR-opened events the feed dropped (#221); review/comment activity is windowed, lifecycle transitions immediate |
 | `github.pr.activity` | one pull request | repository feed plus PR-specific comment/review reconciliation; first poll delivers a baseline snapshot (#221); closed/merged events carry `lifecycle.terminal` |
 | `github.pr.checks_settled` | one pull request | converged CI outcome (#292): expected workflow set learned from observed run history (or explicit `expectedWorkflowIds` barrier); emits only settled outcomes — first actionable failure, all-terminal completion, hard timeout, or PR merged/closed with `lifecycle.terminal` — and stays silent on intermediate states |
+| `github.repo.ci_runs` | one repository | GitHub Actions run states and attempts, including push and scheduled runs with no PR; never terminates on PR closure or run completion |
 
 Polling is resumable: each `events/poll` returns a stable `cursor`, and each
 event carries a stable `eventId` so the host can deduplicate and persist
@@ -90,6 +91,63 @@ and `retryAfterMs`, with no new cursor. Hosts should retry the previous cursor
 at or after that deadline. Cache and cooldown state are process-local: hosts
 that spawn a fresh stdio process per poll or run multiple workers must retain
 the retry deadline and coordinate shared credential budgets themselves.
+
+### Repository CI runs
+
+Select `github.repo.ci_runs` in your MCP event host and pass one of these
+`arguments` objects (no PR number):
+
+```json
+{"repo":"owner/name","branches":["main"],"events":["push"],"conclusions":["failure"]}
+```
+
+```json
+{"repo":"owner/name","events":["schedule"],"workflows":["Nightly",12345],"conclusions":["failure"]}
+```
+
+- Omitted filters match all values. Values within a filter are ORed, and
+  different filters are ANDed. `branches` matches exact, case-sensitive head
+  branch names (not `refs/heads/…`); `workflows` matches exact, case-sensitive
+  display names or positive numeric workflow IDs. `events` matches the
+  original GitHub Actions trigger (`push`, `schedule`, etc.).
+- `conclusions` matches only completed runs with one of the selected GitHub
+  conclusions. For example, `failure` does not also match `cancelled` or
+  `timed_out`; list those separately if wanted. Omit the filter to observe
+  in-progress and completed states. Empty arrays, unknown arguments, invalid
+  array elements, and unsupported trigger or conclusion values return
+  `InvalidParams`; `events/list` exposes the accepted argument values.
+- `lookbackHours` defaults to 24 (integer, 1–168); the Actions query uses a
+  rolling window based on **run creation**, not rerun or completion time.
+  `pollIntervalSecs` defaults to 30 (integer, 5–86400). A null cursor seeds a
+  baseline without sending historical snapshots. Later polls deliver observed
+  changes, one occurrence per `(runId, attempt, status, conclusion)`; metadata
+  edits alone do not resend it. GitHub lists snapshots, not a transition
+  history, so states that start and end between scans and reruns of runs
+  outside the lookback are not recovered.
+- Keep the returned cursor across restarts. Buffered events survive delivery
+  limits; drain `hasMore` using the returned cursor. `maxAgeMs`, if set, skips
+  events older than that age by GitHub's last update time. Changing the
+  repository, filters or lookback requires a fresh cursor and baseline.
+  If the Actions query reaches GitHub's 1,000-result search limit, the poll
+  fails without advancing the cursor. Shorten `lookbackHours` or narrow the
+  query to a single branch or trigger (those can be applied on GitHub).
+- The payload includes `runId`, `attempt`, `workflowId`, `workflowName`,
+  `headSha`, `branch`, `event`, `status`, `conclusion`, `url`, and
+  `pullRequests` as reported by Actions. `pullRequests: []` does not suppress
+  delivery. The host-injected credential needs access to read Actions runs.
+
+To migrate a repository watch from AgentInbox's legacy `github_repo_ci`
+source / `ci_runs` stream, carry over the repository and translate branch,
+trigger, workflow and conclusion predicates into the arguments above. For
+legacy payload filters, `metadata.headBranch` maps to `branches`, and run
+selection by `metadata.name` or `metadata.workflowId` maps to `workflows`;
+`metadata.event` and `metadata.conclusion` map to `events` and `conclusions`.
+Configure the credential on the MCP host, not via legacy
+`uxcAuth` arguments. Start with a new MCP cursor; legacy stream cursors and
+its `workflow_run:<id>` / `eventVariant` identities do not transfer. Validate
+the MCP watch before retiring the legacy watch to avoid duplicate
+notifications. For a PR-specific `withCi` watch that needs a converged
+result and auto-retirement, use `github.pr.checks_settled` instead.
 
 ## Cross-subscription business keys
 
