@@ -24,6 +24,19 @@ type BotMethod =
   | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
   | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "getFile";
 
+class BotApiHttpError extends BotApiError {
+  constructor(readonly method: BotMethod, status: number) {
+    super(`Telegram ${method} failed (HTTP ${status}).`, status);
+  }
+}
+
+/** Raised only when the last getUpdates attempt still received HTTP 409. */
+export class GetUpdatesConflictError extends BotApiHttpError {
+  constructor() {
+    super("getUpdates", 409);
+  }
+}
+
 /** Standalone Bot API adapter, derived from src/sources/telegram.ts. Never expose upstream error text. */
 export class TelegramBotApi {
   readonly botId: string;
@@ -67,7 +80,7 @@ export class TelegramBotApi {
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      throw new BotApiError(`Telegram ${method} failed (HTTP ${response.status}).`, response.status);
+      throw new BotApiHttpError(method, response.status);
     }
     let result: RecordValue | undefined;
     try {
@@ -101,10 +114,14 @@ export class TelegramBotApi {
         result = await this.#request("getUpdates", body, signal);
         break;
       } catch (error) {
+        if (!(error instanceof BotApiHttpError) || error.method !== "getUpdates" || error.status !== 409) throw error;
         const delay = POLL_CONFLICT_DELAYS_MS[attempt];
-        if (!(error instanceof BotApiError) || error.status !== 409 || delay === undefined) throw error;
+        if (delay === undefined) {
+          if (signal.aborted) throw error;
+          throw new GetUpdatesConflictError();
+        }
         // A previous request may still be active upstream after a local abort. Keep the same
-        // offset and deadline; an ongoing conflict (including a webhook) still surfaces as 409.
+        // offset and deadline; an abort during backoff is not an exhausted retry sequence.
         await sleep(delay, undefined, { signal }).catch(() => { throw error; });
         if (signal.aborted) throw error;
       }
