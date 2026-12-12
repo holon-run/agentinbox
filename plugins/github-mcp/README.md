@@ -8,13 +8,21 @@ stateless MCP Event + Tool plugin, per the pluginization plan in
 [#293](https://github.com/holon-run/agentinbox/issues/293). It is the example
 to follow when migrating the Feishu, Email, and Telegram connectors.
 
-## Run
+## Run from source
+
+Use Node.js `^22.23.4 || ^24.22.1 || >=26.12.1`, as declared in
+[`package.json`](package.json). From the repository root:
 
 ```sh
-npx @holon-run/agentinbox-plugin-github
-# or, from a checkout:
+npm ci
+npm run build --workspace @holon-run/agentinbox-plugin-github
 node plugins/github-mcp/dist/src/server.js
 ```
+
+The workspace version does not imply an npm release. Use the source steps
+above until the exact version you want is available on the public registry.
+See [standalone plugin releases](../../docs/plugin-releases.md) for registry
+checks, pinned launches, prereleases, and rollback.
 
 The server speaks newline-delimited JSON-RPC 2.0 over stdio. It answers the
 modern `server/discover` handshake (MCP `2026-07-28`, advertising
