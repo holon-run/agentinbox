@@ -13,6 +13,7 @@
  *   itself drops the closed event.
  */
 
+import { pullBaseRepoId, pullBusinessKeys } from "./business_keys";
 import { invalidParams, PluginEvent, PluginRpcError } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { DEFAULT_REPO_EVENT_TYPES, normalizeRepoEventItem } from "./repo_events";
@@ -100,6 +101,8 @@ export async function pollPrActivity(
   });
   const prState = asString(pull.state) ?? "unknown";
   const prMerged = asBoolean(pull.merged) ?? false;
+  const repoId = pull.number === args.number ? pullBaseRepoId(pull) : undefined;
+  const prKeys = pullBusinessKeys(api.businessInstance, repoId, pull.number);
   const fingerprint = terminalFingerprint(pull);
   const { entries: window, saturated } = await readRepoFeedWindowInfo(api, owner, repo);
 
@@ -118,7 +121,7 @@ export async function pollPrActivity(
       terminalFingerprint: fingerprint,
     };
     return {
-      events: [baselineEvent(args.repo, args.number, pull)],
+      events: [{ ...baselineEvent(args.repo, args.number, pull), ...prKeys }],
       cursor: encodeState(baseline),
       hasMore: false,
       nextPollMs,
@@ -148,7 +151,7 @@ export async function pollPrActivity(
   };
   const terminal: PluginEvent[] = [];
   for (const { id, raw } of unseenFeedEntries(window, seen)) {
-    const item = normalizeRepoEventItem(args.repo, raw, { eventTypes });
+    const item = normalizeRepoEventItem(args.repo, raw, { eventTypes, instance: api.businessInstance });
     const attribution = item ? attributeToPull(item, raw, args) : "other";
     if (attribution === "unknown"
         && (options.maxAgeMs === undefined || !isOlderThan(item!.timestamp, options.maxAgeMs, now))) {
@@ -167,9 +170,15 @@ export async function pollPrActivity(
       continue;
     }
     // Re-normalize enriched payloads so inbox grouping and summary carry the
-    // same PR attribution as the delivered data.
+    // same PR attribution as the delivered data. Business keys stay based on
+    // the original structured IDs, not this subscription's inferred number.
     const enriched = item.data.number !== args.number || item.data.isPullRequest !== true
-      ? enrichPrAttribution(args, raw, eventTypes) : item;
+      ? {
+          ...enrichPrAttribution(args, raw, eventTypes),
+          ...(item.entityKey ? { entityKey: item.entityKey } : {}),
+          ...(item.operationKey ? { operationKey: item.operationKey } : {}),
+        }
+      : item;
     const key = activityKey(enriched);
     if (key && (keys.has(key) || (state.reconcile !== undefined && predatesBaseline(enriched, raw, reconcile.since)))) {
       seen.add(id);
@@ -197,7 +206,7 @@ export async function pollPrActivity(
     const more = await reconcilePrActivity(api, owner, repo, args.repo, args.number, reconcile, keys, eventTypes, (item) => {
       item.name = PR_ACTIVITY_EVENT_NAME;
       return add(item);
-    }, options.maxAgeMs, now);
+    }, options.maxAgeMs, now, repoId);
     hasMore ||= more;
     if (!more) {
       reconcile.nextScanAt = now.getTime() + RECONCILE_INTERVAL_MS;
@@ -227,7 +236,7 @@ export async function pollPrActivity(
       item._meta = { ...(item._meta ?? {}), "io.holon.inbox": withTerminalLifecycle(item._meta?.["io.holon.inbox"], prMerged ? "merged" : "closed") };
     }
     if (prState === "closed" && fingerprint && state.terminalFingerprint !== fingerprint
-        && add(syntheticTerminalEvent(args.repo, args.number, pull))) {
+        && add({ ...syntheticTerminalEvent(args.repo, args.number, pull), ...prKeys })) {
       state.terminalFingerprint = fingerprint;
     }
   }

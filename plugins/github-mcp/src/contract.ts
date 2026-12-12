@@ -57,6 +57,9 @@ export interface HolonInboxMeta {
 /** One SEP-3415 delivered occurrence. */
 export interface PluginEvent {
   eventId: string;
+  /** Cross-subscription correlation, not an identifier for delivery or ack. */
+  entityKey?: string;
+  operationKey?: string;
   name: string;
   timestamp: string;
   data: Record<string, unknown>;
