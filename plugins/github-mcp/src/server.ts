@@ -31,6 +31,7 @@ import {
   PollEventsParams,
 } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
+import { GithubRateLimitError } from "./github_requests";
 import { CI_RUNS_DESCRIPTOR, pollCiRuns } from "./ci_runs";
 import { pollChecksSettled, PR_CHECKS_SETTLED_EVENT_NAME } from "./ci_settled";
 import { pollPrActivity, PR_ACTIVITY_EVENT_NAME } from "./pr_activity";
@@ -215,6 +216,22 @@ export async function handleRpcMessage(value: unknown, options: ServerOptions = 
         jsonrpc: "2.0",
         id: request.id ?? null,
         error: { code: error.code, message: error.message, ...(error.data !== undefined ? { data: error.data } : {}) },
+      };
+    }
+    if (error instanceof GithubRateLimitError) {
+      return {
+        jsonrpc: "2.0",
+        id: request.id ?? null,
+        error: {
+          code: -32000,
+          message: error.message,
+          data: {
+            kind: "github_rate_limited",
+            status: error.status,
+            retryAt: new Date(error.retryAtMs).toISOString(),
+            retryAfterMs: error.retryAfterMs,
+          },
+        },
       };
     }
     if (error instanceof GithubApiError) {

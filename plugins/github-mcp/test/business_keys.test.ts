@@ -32,7 +32,7 @@ function keys({ entityKey, operationKey }: PluginEvent) {
 
 function fixture() {
   const state = {
-    now: baseline, feed: [] as Record<string, unknown>[], pulls: [] as Record<string, unknown>[],
+    now: Date.parse(baseline), feed: [] as Record<string, unknown>[], pulls: [] as Record<string, unknown>[],
     inline: [] as Record<string, unknown>[], runs: [workflowRun()],
   };
   const api = new GithubApi({
@@ -50,7 +50,9 @@ function fixture() {
       }
     },
   });
-  return { state, api };
+  // Model separate poll ticks so each changed upstream snapshot outlives the read cache.
+  const nextTick = () => { state.now += 60_000; };
+  return { state, api, nextTick };
 }
 
 test("#316: feed and pulls compensation correlate without sharing eventId or cursor", async () => {
@@ -59,9 +61,10 @@ test("#316: feed and pulls compensation correlate without sharing eventId or cur
     pollRepoEvents(f.api, { repo, compensatePrOpened: false }, null, {}),
     pollRepoEvents(f.api, { repo }, null, {}),
   ]);
-  f.state.now = happened;
+  f.nextTick();
   f.state.pulls = [pr];
   const compensated = await pollRepoEvents(f.api, { repo }, repair.cursor, {});
+  f.nextTick();
   f.state.feed = [rawOpened];
   const raw = await pollRepoEvents(f.api, { repo, compensatePrOpened: false }, feed.cursor, {});
   assert.deepEqual(raw.events.map(keys), [vectors.pullOpened]);
@@ -79,13 +82,14 @@ test("#316: repo feed, PR feed and resource compensation deliver the same review
     pollPrActivity(f.api, args, null, {}),
   ]);
   assert.deepEqual(prBaseline.events.map(keys), [{ entityKey: vectors.pullOpened.entityKey }]);
-  f.state.now = happened;
+  f.nextTick();
   f.state.feed = [rawComment];
   const [repoPoll, prPoll, replay] = await Promise.all([
     pollRepoEvents(f.api, repoArgs, repoBaseline.cursor, {}),
     pollPrActivity(f.api, args, prBaseline.cursor, {}),
     pollPrActivity(f.api, args, prBaseline.cursor, {}),
   ]);
+  f.nextTick();
   f.state.feed = [];
   f.state.inline = [reviewComment];
   const repair = await pollPrActivity(f.api, args, prBaseline.cursor, {});
@@ -95,6 +99,7 @@ test("#316: repo feed, PR feed and resource compensation deliver the same review
   assert.equal(repoPoll.events[0].eventId, `github:${repo}:event:502`);
   assert.equal(prPoll.events[0].eventId, `github:${repo}:event:502`);
   assert.equal(repair.events[0].eventId, `github:${repo}:pr:7:review-comments:99`);
+  f.nextTick();
   f.state.feed = [rawComment];
   assert.deepEqual((await pollPrActivity(f.api, args, repair.cursor, {})).events, []);
 });
@@ -157,6 +162,7 @@ test("#316: individual CI runs separate attempts; aggregate check events get onl
   const f = fixture();
   const ciArgs = { ...args, expectedWorkflowIds: [77] };
   const first = await pollChecksSettled(f.api, ciArgs, null, {});
+  f.nextTick();
   f.state.runs = [rerun];
   const second = await pollChecksSettled(f.api, ciArgs, first.cursor, {});
   assert.deepEqual(first.events.map(keys), [{ entityKey: vectors.pullOpened.entityKey }]);

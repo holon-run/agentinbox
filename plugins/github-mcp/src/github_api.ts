@@ -10,7 +10,9 @@
  * headers, tokens, or full URLs with credentials.
  */
 
+import { createHash } from "node:crypto";
 import { githubWebInstance } from "./business_keys";
+import { githubRequests, type JsonRead } from "./github_requests";
 
 export interface GithubApiOptions {
   fetchImpl?: typeof fetch;
@@ -40,6 +42,8 @@ export class GithubApi {
   private readonly fetchImpl: FetchLike;
   private readonly baseUrl: string;
   private readonly token: string | null;
+  private readonly scope: string;
+  private readonly requests: ReturnType<typeof githubRequests>;
   readonly now: () => Date;
 
   constructor(options: GithubApiOptions = {}) {
@@ -48,6 +52,10 @@ export class GithubApi {
     this.baseUrl = (options.baseUrl ?? env.GITHUB_API_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.businessInstance = githubWebInstance(this.baseUrl);
     this.token = options.token !== undefined ? options.token : (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? null);
+    // Exact bearer identity, not a username or credential alias. Never store
+    // raw credentials in shared keys (the base URL can also be sensitive).
+    this.scope = createHash("sha256").update(JSON.stringify([this.baseUrl, this.token || null])).digest("hex");
+    this.requests = githubRequests(this.fetchImpl);
     this.now = options.now ?? (() => new Date());
   }
 
@@ -56,12 +64,12 @@ export class GithubApi {
     return typeof this.token === "string" && this.token.length > 0;
   }
 
-  async listRepoEvents(owner: string, repo: string, options: { perPage?: number; page?: number } = {}): Promise<Array<Record<string, unknown>>> {
+  async listRepoEvents(owner: string, repo: string, options: { perPage?: number; page?: number; fresh?: boolean } = {}): Promise<Array<Record<string, unknown>>> {
     const query = new URLSearchParams({ per_page: String(options.perPage ?? 100) });
     if (options.page && options.page > 1) {
       query.set("page", String(options.page));
     }
-    return this.getJson(`/repos/${owner}/${repo}/events?${query}`) as Promise<Array<Record<string, unknown>>>;
+    return this.getJson(`/repos/${owner}/${repo}/events?${query}`, options.fresh) as Promise<Array<Record<string, unknown>>>;
   }
 
   async listPullActivity(
@@ -100,8 +108,8 @@ export class GithubApi {
     return this.getJson(`/repos/${owner}/${repo}/pulls?${query}`) as Promise<Array<Record<string, unknown>>>;
   }
 
-  async getPull(owner: string, repo: string, number: number): Promise<Record<string, unknown>> {
-    return this.getJson(`/repos/${owner}/${repo}/pulls/${number}`) as Promise<Record<string, unknown>>;
+  async getPull(owner: string, repo: string, number: number, options: { fresh?: boolean } = {}): Promise<Record<string, unknown>> {
+    return this.getJson(`/repos/${owner}/${repo}/pulls/${number}`, options.fresh) as Promise<Record<string, unknown>>;
   }
 
   async listWorkflowRunsByHeadSha(owner: string, repo: string, headSha: string, options: { perPage?: number } = {}): Promise<Array<Record<string, unknown>>> {
@@ -163,8 +171,13 @@ export class GithubApi {
     return (await this.putJson(`/repos/${input.owner}/${input.repo}/pulls/${input.number}/merge`, payload)) as Record<string, unknown>;
   }
 
-  private async getJson(path: string): Promise<unknown> {
-    return this.requestJson("GET", path);
+  private async getJson(path: string, fresh = false): Promise<unknown> {
+    if (fresh) {
+      return this.requestJson("GET", path);
+    }
+    const now = () => this.now().getTime();
+    this.requests.checkBudget(this.scope, now());
+    return this.requests.read(`${this.scope}:${path}`, now, () => this.fetchJson("GET", path));
   }
 
   private async postJson(path: string, payload: Record<string, unknown>): Promise<unknown> {
@@ -180,6 +193,11 @@ export class GithubApi {
   }
 
   private async requestJson(method: string, path: string, payload?: Record<string, unknown>): Promise<unknown> {
+    this.requests.checkBudget(this.scope, this.now().getTime());
+    return (await this.fetchJson(method, path, payload)).body;
+  }
+
+  private async fetchJson(method: string, path: string, payload?: Record<string, unknown>): Promise<JsonRead> {
     let response: Response;
     try {
       const headers: Record<string, string> = {
@@ -195,24 +213,37 @@ export class GithubApi {
         headers,
         body: payload === undefined ? undefined : JSON.stringify(payload),
       });
-    } catch (error) {
-      throw new GithubApiError(0, `GitHub request failed: ${error instanceof Error ? error.message : String(error)}`);
+    } catch {
+      throw new GithubApiError(0, "GitHub transport request failed");
     }
     return this.parseJsonResponse(response);
   }
 
-  private async parseJsonResponse(response: Response): Promise<unknown> {
+  private async parseJsonResponse(response: Response): Promise<JsonRead> {
     if (response.status === 204) {
-      return {};
+      return { body: {}, bytes: 2 };
     }
-    const text = await response.text();
+    const { status, headers } = response;
+    if (status === 429 || (status === 403 && (headers.has("retry-after") || headers.get("x-ratelimit-remaining") === "0"))) {
+      // Start the cooldown from the headers, even if the body can't be read.
+      void response.body?.cancel().catch(() => {});
+      this.requests.rateLimited(this.scope, status, headers, this.now().getTime());
+    }
+    let text: string;
+    try {
+      text = await response.text();
+    } catch {
+      throw new GithubApiError(status, "GitHub response body could not be read");
+    }
     if (text.length > MAX_JSON_BYTES) {
       throw new GithubApiError(response.status, "GitHub response body exceeded the plugin size budget");
     }
     let body: unknown = null;
+    let bytes: number | null = null;
     if (text.length > 0) {
       try {
         body = JSON.parse(text);
+        bytes = text.length * 2;
       } catch {
         body = null;
       }
@@ -221,13 +252,16 @@ export class GithubApi {
       const message = (body && typeof body === "object" && typeof (body as Record<string, unknown>).message === "string")
         ? (body as Record<string, unknown>).message as string
         : `GitHub request failed with status ${response.status}`;
-      const retryAfter = response.headers.get("retry-after");
+      if (status === 403 && /\b(?:API rate limit exceeded|secondary rate limit|abuse detection)\b/i.test(message)) {
+        this.requests.rateLimited(this.scope, status, headers, this.now().getTime());
+      }
+      const retryAfter = headers.get("retry-after");
       const retryAfterMs = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : undefined;
-      throw new GithubApiError(response.status, message, {
-        status: response.status,
+      throw new GithubApiError(status, this.token ? message.replaceAll(this.token, "[redacted]") : message, {
+        status,
         ...(retryAfterMs !== undefined && Number.isSafeInteger(retryAfterMs) ? { retryAfterMs } : {}),
       });
     }
-    return body;
+    return { body, bytes };
   }
 }

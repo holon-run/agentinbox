@@ -15,6 +15,7 @@
 import { pullBaseRepoId, pullBusinessKeys, reviewCommentBusinessKeys } from "./business_keys";
 import { HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
+import { GithubRateLimitError } from "./github_requests";
 import { checkpointFeedWindow, decodeSeenFeedIds, MAX_REPO_FEED_PAGES, readRepoFeedWindow, unseenFeedEntries } from "./repo_feed";
 import { asBoolean, asNumber, asRecord, asString, asStringArray, parseRepoRef, truncateText } from "./shared";
 
@@ -245,8 +246,9 @@ async function hydrateRepoEvent(
   for (let page = 1; page <= MAX_REPO_FEED_PAGES; page += 1) {
     let feed: Array<Record<string, unknown>>;
     try {
-      feed = await api.listRepoEvents(owner, repo, { perPage, page });
-    } catch {
+      feed = await api.listRepoEvents(owner, repo, { perPage, page, fresh: true });
+    } catch (error) {
+      if (error instanceof GithubRateLimitError) throw error;
       return raw;
     }
     for (const candidate of feed) {

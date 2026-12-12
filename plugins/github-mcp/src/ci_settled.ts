@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { pullBaseRepoId, pullBusinessKeys } from "./business_keys";
 import { invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
+import { GithubRateLimitError } from "./github_requests";
 import { asBoolean, asNumber, asRecord, asString, asNumberArray, shortSha, truncateText } from "./shared";
 
 export const PR_CHECKS_SETTLED_EVENT_NAME = "github.pr.checks_settled";
@@ -180,7 +181,10 @@ export async function pollChecksSettled(
   // Learn the per-trigger-event workflow history used to derive the expected
   // set (#292). Skipped when the barrier is explicit.
   if (!args.expectedWorkflowIds) {
-    const repoRuns = await api.listRepoWorkflowRuns(owner, repo, { perPage: 100 }).catch(() => [] as Array<Record<string, unknown>>);
+    const repoRuns = await api.listRepoWorkflowRuns(owner, repo, { perPage: 100 }).catch((error: unknown) => {
+      if (error instanceof GithubRateLimitError) throw error;
+      return [];
+    });
     state.observedWorkflowsByEvent = learnObservedWorkflows(repoRuns, state.observedWorkflowsByEvent);
   }
 

@@ -28,10 +28,11 @@ test("first poll with no cursor establishes the baseline without replaying histo
 
 test("subsequent polls emit new events oldest-first with inbox hints", async () => {
   let feed: Array<Record<string, unknown>> = [repoEvent("101")];
+  let now = new Date("2026-12-02T12:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
     pullsRoute([]),
-  ]);
+  ], () => now);
   const first = await pollRepoEvents(api, { repo: REPO }, null, {});
   feed = [
     repoEvent("103", {
@@ -44,6 +45,7 @@ test("subsequent polls emit new events oldest-first with inbox hints", async () 
     }),
     repoEvent("102"),
   ];
+  now = new Date("2026-12-02T12:00:30Z");
   const second = await pollRepoEvents(api, { repo: REPO }, first.cursor, {});
   assert.equal(second.events.length, 2);
   assert.equal(second.events[0].data.number, 42);
