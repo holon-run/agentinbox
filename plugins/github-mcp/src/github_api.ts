@@ -116,6 +116,23 @@ export class GithubApi {
     return Array.isArray(body.workflow_runs) ? (body.workflow_runs as Array<Record<string, unknown>>) : [];
   }
 
+  async listRepoWorkflowRunsPage(owner: string, repo: string, options: {
+    page: number;
+    createdSince: string;
+    branch?: string;
+    event?: string;
+  }): Promise<{ runs: unknown[]; totalCount: number }> {
+    const query = new URLSearchParams({ per_page: "100", page: String(options.page), created: `>=${options.createdSince}` });
+    if (options.branch !== undefined) query.set("branch", options.branch);
+    if (options.event !== undefined) query.set("event", options.event);
+    const body = (await this.getJson(`/repos/${owner}/${repo}/actions/runs?${query}`)) as Record<string, unknown> | null;
+    if (!Array.isArray(body?.workflow_runs) || typeof body.total_count !== "number"
+      || !Number.isSafeInteger(body.total_count) || body.total_count < 0) {
+      throw new GithubApiError(502, "GitHub returned an invalid workflow run page");
+    }
+    return { runs: body.workflow_runs, totalCount: body.total_count };
+  }
+
   async createIssueComment(input: { owner: string; repo: string; number: number; body: string }): Promise<Record<string, unknown>> {
     return (await this.postJson(`/repos/${input.owner}/${input.repo}/issues/${input.number}/comments`, { body: input.body })) as Record<string, unknown>;
   }

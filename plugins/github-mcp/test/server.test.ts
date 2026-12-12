@@ -47,14 +47,14 @@ test("ping answers an empty result", async () => {
   assert.deepEqual(response.result, {});
 });
 
-test("events/list returns the three GitHub event descriptors with poll delivery", async () => {
+test("events/list returns the four GitHub event descriptors with poll delivery", async () => {
   const response = await handleRpcMessage({ jsonrpc: "2.0", id: 4, method: "events/list" });
   assert.ok(response);
   const result = response.result as ReturnType<typeof listEventDescriptors>;
   assert.equal(result.resultType, "complete");
   assert.deepEqual(
     result.events.map((descriptor) => descriptor.name),
-    ["github.repo.events", "github.pr.activity", "github.pr.checks_settled"],
+    ["github.repo.events", "github.pr.activity", "github.pr.checks_settled", "github.repo.ci_runs"],
   );
   for (const descriptor of result.events) {
     assert.deepEqual(descriptor.delivery, ["poll"]);
@@ -66,6 +66,8 @@ test("events/list returns the three GitHub event descriptors with poll delivery"
   assert.deepEqual(prActivity.inputSchema.required, ["repo", "number"]);
   const checks = result.events.find((descriptor) => descriptor.name === "github.pr.checks_settled")!;
   assert.deepEqual(checks.inputSchema.required, ["repo", "number"]);
+  const ciRuns = result.events.find((descriptor) => descriptor.name === "github.repo.ci_runs")!;
+  assert.deepEqual(ciRuns.inputSchema.required, ["repo"]);
   // The payload schema must accept every phase the poller actually emits,
   // including the record-only baseline snapshot.
   const schema = checks.payloadSchema as { properties?: { phase?: { enum?: string[] } } };
