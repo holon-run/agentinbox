@@ -12,6 +12,7 @@
  *   mirroring the daemon's notification grouping families.
  */
 
+import { pullBaseRepoId, pullBusinessKeys, reviewCommentBusinessKeys } from "./business_keys";
 import { HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
@@ -100,6 +101,7 @@ export async function pollRepoEvents(
     }
     const item = normalizeRepoEventItem(args.repo, event, {
       eventTypes: args.eventTypes,
+      instance: api.businessInstance,
     });
     if (!item || (options.maxAgeMs !== undefined && isOlderThan(item.timestamp, options.maxAgeMs, api.now()))) {
       seen.add(id);
@@ -314,7 +316,7 @@ function extractNumberFromUrl(url: string | undefined): number | undefined {
 export function normalizeRepoEventItem(
   repoRef: string,
   raw: Record<string, unknown>,
-  options: { eventTypes?: string[] },
+  options: { eventTypes?: string[]; instance?: string },
 ): PluginEvent | null {
   const eventType = asString(raw.type);
   if (!eventType || !(options.eventTypes ?? DEFAULT_REPO_EVENT_TYPES).includes(eventType)) {
@@ -340,6 +342,12 @@ export function normalizeRepoEventItem(
   const mentions = extractMentions(title, body);
   const author = asString(actor.login) ?? null;
   const reviewState = asString(review.state) ?? null;
+  const repoId = asRecord(raw.repo).id;
+  const businessKeys = eventType === "PullRequestReviewCommentEvent"
+    ? reviewCommentBusinessKeys(options.instance, repoId, comment.id, action === "created")
+    : eventType === "PullRequestEvent"
+      ? pullBusinessKeys(options.instance, repoId, pullRequest.number ?? payload.number, action === "opened")
+      : {};
 
   const data: Record<string, unknown> = {
     repo: repoRef,
@@ -361,6 +369,7 @@ export function normalizeRepoEventItem(
 
   return {
     eventId: `github:${repoRef}:event:${eventId}`,
+    ...businessKeys,
     name: REPO_EVENTS_EVENT_NAME,
     timestamp: asString(raw.created_at) ?? new Date().toISOString(),
     data,
@@ -504,7 +513,7 @@ async function compensateMissingPrOpened(
         break scan;
       }
       seenPrOpened.add(number);
-      events.push(syntheticPrOpenedEvent(`${owner}/${repo}`, pull));
+      events.push(syntheticPrOpenedEvent(`${owner}/${repo}`, pull, api.businessInstance));
       remaining -= 1;
     }
     if (pulls.length < MAX_PULLS_PER_POLL) {
@@ -522,13 +531,14 @@ async function compensateMissingPrOpened(
   return { events, hasMore: !scanComplete };
 }
 
-function syntheticPrOpenedEvent(repoRef: string, pull: Record<string, unknown>): PluginEvent {
+function syntheticPrOpenedEvent(repoRef: string, pull: Record<string, unknown>, instance: string | undefined): PluginEvent {
   const number = asNumber(pull.number) as number;
   const user = asRecord(pull.user);
   const head = asRecord(pull.head);
   const title = asString(pull.title) ?? null;
   return {
     eventId: `github:${repoRef}:pr_opened:${number}`,
+    ...pullBusinessKeys(instance, pullBaseRepoId(pull), pull.number, true),
     name: REPO_EVENTS_EVENT_NAME,
     timestamp: asString(pull.created_at) ?? new Date().toISOString(),
     data: {

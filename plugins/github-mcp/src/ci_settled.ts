@@ -17,6 +17,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { pullBaseRepoId, pullBusinessKeys } from "./business_keys";
 import { invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
@@ -240,7 +241,9 @@ export async function pollChecksSettled(
     state.terminalFingerprint = fingerprint;
   }
 
-  return { events, cursor: encodeState(state), hasMore, nextPollMs };
+  // A convergence result describes the PR, not one workflow run/attempt.
+  const keys = pull.number === args.number ? pullBusinessKeys(api.businessInstance, pullBaseRepoId(pull), pull.number) : {};
+  return { events: events.map((event) => ({ ...event, ...keys })), cursor: encodeState(state), hasMore, nextPollMs };
 }
 
 interface SettlementOutcome {

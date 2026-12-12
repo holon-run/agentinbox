@@ -278,6 +278,7 @@ Public docs live in the mdorigin site under [`docs/site`](./docs/site).
 - skill docs: [`skills/README.md`](./skills/README.md)
 - CLI reference: [`docs/site/reference/cli.md`](./docs/site/reference/cli.md)
 - source types: [`docs/site/reference/source-types.md`](./docs/site/reference/source-types.md)
+- standalone MCP plugin installation and releases: [`docs/plugin-releases.md`](./docs/plugin-releases.md)
 - architecture: [`docs/site/concepts/architecture.md`](./docs/site/concepts/architecture.md)
 - event bus design: [`docs/site/concepts/eventbus-backend.md`](./docs/site/concepts/eventbus-backend.md)
 - event filtering RFC: [`docs/site/rfcs/event-filtering.md`](./docs/site/rfcs/event-filtering.md)

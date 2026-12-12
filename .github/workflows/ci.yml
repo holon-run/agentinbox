@@ -49,3 +49,22 @@ jobs:
           npm install "$GITHUB_WORKSPACE/$PACK_FILE"
           npx agentinbox --version
           npx agentinbox --help
+
+  plugin-pack:
+    name: MCP Plugin Pack (${{ matrix.plugin }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [email, feishu, github, telegram]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Pack and smoke the standalone plugin
+        env:
+          PLUGIN: ${{ matrix.plugin }}
+        run: bash scripts/pack_mcp_plugin.sh "$PLUGIN" "$RUNNER_TEMP/plugin-pack"

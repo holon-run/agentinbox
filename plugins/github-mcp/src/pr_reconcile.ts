@@ -78,7 +78,7 @@ export function rememberActivity(keys: Set<string>, key: string): void {
 export async function reconcilePrActivity(
   api: GithubApi, owner: string, repo: string, repoRef: string, number: number,
   state: ReconcileState, keys: Set<string>, eventTypes: string[],
-  add: (item: PluginEvent) => boolean, maxAgeMs: number | undefined, now: Date,
+  add: (item: PluginEvent) => boolean, maxAgeMs: number | undefined, now: Date, repoId: unknown,
 ): Promise<boolean> {
   let hasMore = false;
   for (const source of SOURCES) {
@@ -124,6 +124,7 @@ export async function reconcilePrActivity(
       if (time <= Date.parse(state.since) || (maxAgeMs !== undefined && now.getTime() - time > maxAgeMs)) continue;
       const item = normalizeRepoEventItem(repoRef, {
         id: String(id),
+        repo: { id: repoId },
         type: source.type,
         created_at: timestamp,
         actor: row.user,
@@ -132,7 +133,7 @@ export async function reconcilePrActivity(
           ...(resource === "issue-comments" ? { issue: { number, pull_request: { url: `/pulls/${number}` } } } : { pull_request: { number } }),
           [source.field]: row,
         },
-      }, { eventTypes });
+      }, { eventTypes, instance: api.businessInstance });
       const key = item && activityKey(item);
       if (!item || !key || keys.has(key)) continue;
       item.eventId = `github:${repoRef}:pr:${number}:${resource}:${id}`;

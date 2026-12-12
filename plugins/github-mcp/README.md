@@ -8,13 +8,21 @@ stateless MCP Event + Tool plugin, per the pluginization plan in
 [#293](https://github.com/holon-run/agentinbox/issues/293). It is the example
 to follow when migrating the Feishu, Email, and Telegram connectors.
 
-## Run
+## Run from source
+
+Use Node.js `^22.23.4 || ^24.22.1 || >=26.12.1`, as declared in
+[`package.json`](package.json). From the repository root:
 
 ```sh
-npx @holon-run/agentinbox-plugin-github
-# or, from a checkout:
+npm ci
+npm run build --workspace @holon-run/agentinbox-plugin-github
 node plugins/github-mcp/dist/src/server.js
 ```
+
+The workspace version does not imply an npm release. Use the source steps
+above until the exact version you want is available on the public registry.
+See [standalone plugin releases](../../docs/plugin-releases.md) for registry
+checks, pinned launches, prereleases, and rollback.
 
 The server speaks newline-delimited JSON-RPC 2.0 over stdio. It answers the
 modern `server/discover` handshake (MCP `2026-07-28`, advertising
@@ -82,6 +90,54 @@ and `retryAfterMs`, with no new cursor. Hosts should retry the previous cursor
 at or after that deadline. Cache and cooldown state are process-local: hosts
 that spawn a fresh stdio process per poll or run multiple workers must retain
 the retry deadline and coordinate shared credential budgets themselves.
+
+## Cross-subscription business keys
+
+The GitHub plugin implements the v1 correlation contract shared by
+holon-run/agentinbox#316 and holon-run/holon#5186. `entityKey` and
+`operationKey` are optional siblings of `eventId`. The first identifies an
+object; the second identifies one operation on that object. The plugin does
+not use these fields for delivery, cursor deduplication, wakeups or acks.
+
+An entity key is `v1:<provider>:<instance>:<scope>:<kind>:<id>`. An operation
+key appends `:<action>:<revision>` to that exact entity key. Compare the
+encoded strings byte-for-byte. Each segment is non-empty: ASCII letters,
+digits and `-._~` stay literal, and other UTF-8 bytes use uppercase `%HH`
+once. Neither key may exceed 512 encoded bytes. Controls and credentials
+are not valid inputs.
+
+GitHub keys use `github`, the lowercase web host (including any non-default
+port, encoded as `%3A<port>`), and the immutable numeric repository ID.
+The plugin derives the host from the configured API origin, not event
+content. It uses `repo.id` from the event feed, or `base.repo.id` from the
+PR API for PR and reconciled comment records. It does not derive keys from
+the mutable repository slug or the fork's ID.
+
+| GitHub operation (repository ID `42`) | `entityKey` | `operationKey` |
+| --- | --- | --- |
+| PR `7` first opened, from the feed or `/pulls` compensation | `v1:github:github.com:42:pr:7` | `v1:github:github.com:42:pr:7:opened:1` |
+| Review comment `99` created, from the repo feed, PR feed or PR resource | `v1:github:github.com:42:review_comment:99` | `v1:github:github.com:42:review_comment:99:created:1` |
+| Review comment `99` edited without a reliable revision | `v1:github:github.com:42:review_comment:99` | absent |
+
+A consumer processing a verified GitHub webhook can build the same
+`review_comment:99` keys from the trusted connector instance, `repository.id`,
+`comment.id` and `action: created` of a `pull_request_review_comment` event.
+A webhook delivery ID or an old source's transport ID alone cannot do this.
+Individual completed workflow runs use `workflow_run:<run-id>:completed:<run_attempt>`
+after the v1 repository prefix. In contrast, `github.pr.checks_settled` describes
+the PR as a whole and carries only its PR entity key, never a run operation key.
+
+If trustworthy instance, repository or object identity is missing, omit both
+keys. If only the revision or operation is unknown, emit just the entity key.
+For example, a PR baseline is a state observation, not a first-open
+operation. The plugin does not guess revision from body text, timestamps,
+subscription IDs or delivery IDs.
+
+Holon validates and stores valid keys independently of delivery; invalid or
+unsupported keys do not invalidate the delivery. Correlation is not
+authorization. Consumers may deduplicate processing atomically within their
+own scope and processing action using a trusted `operationKey`, but two
+deliveries still need separate acks.
 
 ## Inbox hints
 
