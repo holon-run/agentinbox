@@ -214,6 +214,14 @@ export class Graph implements Provider {
     };
   }
 
+  async replySource(messageId: string) {
+    const data = await this.get(this.url(`messages/${pathId(messageId)}`, {
+      $select: "id,parentFolderId,subject,internetMessageHeaders",
+    }));
+    if (data.id !== messageId || data.parentFolderId !== await this.folderId()) throw invalid();
+    return { headers: data.internetMessageHeaders, subject: text(data.subject) };
+  }
+
   async inspect(messageId: string): Promise<Message> {
     const data = await this.get(this.url(`messages/${pathId(messageId)}`, { $select: MESSAGE_FIELDS }));
     if (data.id !== messageId) throw invalid();

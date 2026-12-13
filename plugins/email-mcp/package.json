@@ -1,7 +1,7 @@
 {
   "name": "@holon-run/agentinbox-plugin-email",
   "version": "0.1.0",
-  "description": "Read-only Email MCP event and tool plugin for AgentInbox and Holon.",
+  "description": "Email MCP events and tools with optional host-authorized SMTP delivery for AgentInbox and Holon.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -16,7 +16,10 @@
     "build": "tsc -p tsconfig.json",
     "test": "node --require ts-node/register --test --test-force-exit test/*.test.ts"
   },
-  "dependencies": { "imapflow": "^2.12.2" },
+  "dependencies": {
+    "imapflow": "^2.12.2",
+    "nodemailer": "^10.6.6"
+  },
   "devDependencies": {
     "@types/node": "^24.5.2",
     "ts-node": "^10.9.2",

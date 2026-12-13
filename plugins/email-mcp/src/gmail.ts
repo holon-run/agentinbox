@@ -250,6 +250,12 @@ export class Gmail implements Provider {
     return data;
   }
 
+  async replySource(messageId: string) {
+    const data = await this.get(`messages/${id(messageId)}`, { format: "metadata" });
+    if (data.id !== messageId || !list(data.labelIds).includes(await this.labelId())) throw invalid();
+    return { headers: record(data.payload).headers };
+  }
+
   async inspect(messageId: string): Promise<Message> {
     const data = await this.full(messageId);
     const root = record(data.payload);

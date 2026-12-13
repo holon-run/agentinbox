@@ -136,7 +136,7 @@ export class Imap implements Provider {
     });
   }
 
-  private withMessage<T>(id: string, work: (client: Client, row: FetchMessageObject, epoch: string) => Promise<T>): Promise<T> {
+  private withMessage<T>(id: string, work: (client: Client, row: FetchMessageObject, epoch: string) => Promise<T>, headers?: string[]): Promise<T> {
     const [uidValidity, uidText, extra] = id.split(":");
     const uid = Number(uidText);
     if (extra !== undefined || !isEpoch(uidValidity) || !isUid(uid) || String(uid) !== uidText) {
@@ -144,10 +144,23 @@ export class Imap implements Provider {
     }
     return this.inMailbox(async (client, epoch) => {
       if (epoch !== uidValidity) throw new PluginError("IMAP message belongs to an earlier mailbox generation.");
-      const row = await client.fetchOne(String(uid), structure, { uid: true });
+      const row = await client.fetchOne(String(uid), headers ? { envelope: true, headers } : structure, { uid: true });
       if (!row || row.uid !== uid) throw new PluginError("IMAP message is no longer available.");
       return work(client, row, epoch);
     });
+  }
+
+  replySource(id: string) {
+    return this.withMessage(id, async (_client, row) => {
+      if (!row.headers || row.headers.length > 65536) throw new PluginError("Invalid IMAP reply headers.");
+      const lines = row.headers.toString("utf8").replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/);
+      const headers = lines.filter(Boolean).map(line => {
+        const colon = line.indexOf(":");
+        if (colon < 1) throw new PluginError("Invalid IMAP reply headers.");
+        return { name: line.slice(0, colon), value: line.slice(colon + 1) };
+      });
+      return { headers, subject: row.envelope?.subject };
+    }, ["From", "Reply-To", "Message-ID", "References", "In-Reply-To", "Subject"]);
   }
 
   inspect(id: string): Promise<Message> {
