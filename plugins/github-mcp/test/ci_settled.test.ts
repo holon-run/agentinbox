@@ -1,5 +1,6 @@
 import { createFakeApi, decodeCursorJson, jsonResponse, pullRequest, test, assert, workflowRun } from "./helpers";
 import { evaluateSettlement, pollChecksSettled } from "../src/ci_settled";
+import { pollPrActivity } from "../src/pr_activity";
 
 const REPO = "example/playground";
 
@@ -291,6 +292,41 @@ test("poll: merged PR emits a terminal event that retires the subscription", asy
     {},
   );
   assert.deepEqual(third.events, []);
+});
+
+test("terminal wake is opt-in without changing lifecycle or CI notifications", async () => {
+  for (const merged of [true, false]) {
+    const closedAt = "2026-12-02T11:55:00Z";
+    const pull = pullRequest({ state: "closed", merged, closed_at: closedAt, ...(merged ? { merged_at: closedAt } : {}) });
+    const args = { repo: REPO, number: 55, expectedWorkflowIds: [17] };
+    const runs = [workflowRun({ workflow_id: 17, conclusion: merged ? "success" : "failure" })];
+    const api = () => createFakeApi([
+      pullRoute(pull),
+      runsRoute(runs),
+      { match: (url: string) => new URL(url).pathname.endsWith("/events"), respond: () => jsonResponse([]) },
+    ]);
+    const ciOnly = await pollChecksSettled(api(), args, null, {});
+    const combinedArgs = { ...args, terminalWakeClass: "record_only" };
+    const combined = await pollChecksSettled(api(), combinedArgs, null, {});
+    const activity = await pollPrActivity(api(), { repo: REPO, number: 55 }, null, {});
+    const terminal = ciOnly.events.find(({ data }) => data.phase === "terminal");
+    const ciMeta = terminal?._meta?.["io.holon.inbox"];
+    assert.ok(ciMeta);
+    assert.equal(ciMeta.wakeClass, "immediate");
+    const activityMeta = activity.events[0]._meta?.["io.holon.inbox"];
+    assert.equal(activityMeta?.wakeClass, "immediate");
+    for (const meta of [ciMeta, activityMeta]) {
+      assert.equal(meta?.lifecycle?.terminal, true);
+      assert.equal(meta?.lifecycle?.result, merged ? "merged" : "closed");
+    }
+    assert.ok(ciOnly.events.some(({ data, _meta }) => data.phase === (merged ? "settled" : "first_failure")
+      && _meta?.["io.holon.inbox"]?.wakeClass === "immediate"));
+    assert.deepEqual(combined.events, ciOnly.events.map((event) => event === terminal
+      ? { ...event, _meta: { ...event._meta, "io.holon.inbox": { ...ciMeta, wakeClass: "record_only" } } }
+      : event));
+    assert.equal(combined.cursor, ciOnly.cursor);
+    assert.deepEqual((await pollChecksSettled(api(), combinedArgs, combined.cursor, {})).events, []);
+  }
 });
 
 test("poll: a new head sha resets the generation so the new push can notify again", async () => {

@@ -63,6 +63,7 @@ test("add_comment posts to the issues comments endpoint with owner/name split", 
   const result = await callGithubTool(api, "add_comment", { repo: REPO, number: 55, body: "hello" });
   assert.equal(result.isError, undefined);
   assert.equal((result.structuredContent as Record<string, unknown>).url, "https://github.test/c1");
+  assert.equal(result.structuredContent?.commentId, 1);
   assert.equal(captured.length, 1);
   assert.ok(String(captured[0].url).startsWith("https://api.github.test/repos/example/playground/issues/55/comments"));
   assert.deepEqual(captured[0].body, { body: "hello" });
@@ -73,9 +74,19 @@ test("reply_to_review_comment posts to the review comment replies endpoint", asy
   const api = createFakeApi([
     captureRoute("POST", "/pulls/55/comments/888/replies", { id: 2, html_url: "https://github.test/r1" }, captured),
   ]);
-  await callGithubTool(api, "reply_to_review_comment", { repo: REPO, number: 55, commentId: 888, body: "done" });
+  const result = await callGithubTool(api, "reply_to_review_comment", { repo: REPO, number: 55, commentId: 888, body: "done" });
+  assert.equal(result.structuredContent?.commentId, 2);
   assert.ok(String(captured[0].url).includes("/pulls/55/comments/888/replies"));
   assert.deepEqual(captured[0].body, { body: "done" });
+});
+
+test("comment result omits unknown or unsafe IDs", async () => {
+  for (const id of [undefined, "123", Number.MAX_SAFE_INTEGER + 1]) {
+    const api = createFakeApi([captureRoute("POST", "/issues/55/comments", { id }, [])]);
+    const result = await callGithubTool(api, "add_comment", { repo: REPO, number: 55, body: "hello" });
+    assert.equal(result.structuredContent?.status, "sent");
+    assert.equal(result.structuredContent?.commentId, undefined);
+  }
 });
 
 test("update_issue_state PATCHes the issue state", async () => {

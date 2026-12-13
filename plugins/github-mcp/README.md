@@ -216,6 +216,39 @@ debounce wakeups, `groupKey` for digest grouping, and `lifecycle.terminal` to
 retire task-scoped subscriptions. These are hints: the plugin has no opinion
 on wake scheduling or agent routing.
 
+### Per-subscription PR wake hints
+
+When subscribing to **both** `github.pr.activity` and `github.pr.checks_settled`
+for a PR, leave activity unchanged and use these arguments for the checks
+subscription:
+
+```json
+{ "repo": "holon-run/agentinbox", "number": 326, "terminalWakeClass": "record_only" }
+```
+
+Only the CI subscription's merged/closed event becomes record-only. It still
+has `lifecycle.terminal: true`, so hosts using `retire_on_terminal` can retire
+both subscriptions independently. First failure and settled CI notifications
+are unchanged. For a CI-only subscription, omit `terminalWakeClass` to keep
+the default `immediate` terminal notification.
+
+For activity, a subscriber that knows the IDs of comments it posted can supply
+them before polling:
+
+```json
+{ "repo": "holon-run/agentinbox", "number": 326, "ownIssueCommentIds": [123], "ownReviewCommentIds": [456] }
+```
+
+Use the new `commentId` from a successful `add_comment` or
+`reply_to_review_comment` result, respectively (for a reply, use the new reply
+ID, not the parent ID). The subscriber supplies these IDs in its activity poll
+arguments; there is no automatic coordination with the outbound tools.
+Matching creation events from either the feed or reconciliation retain their
+records, grouping, and deduplication but carry `wakeClass: "record_only"`.
+Edits, unlisted IDs, and comments without a known ID keep their normal hints,
+even when the GitHub login is shared. The consumer controls wake scheduling
+and any aggregation window.
+
 ## Tool plane
 
 `tools/list` / `tools/call` expose the on-demand context queries and outbound
