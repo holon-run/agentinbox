@@ -28,6 +28,8 @@ type MessageListParams = NonNullable<Parameters<Client["im"]["message"]["list"]>
 type Download = { getReadableStream(): Readable; headers: Record<string, unknown> };
 
 export interface MessageApi {
+  listChats(params: { page_size: number; page_token?: string }): Promise<RecordValue>;
+  getChat(id: string): Promise<RecordValue>;
   getMessage(id: string): Promise<RecordValue>;
   listMessages(params: MessageListParams): Promise<RecordValue>;
   messageResource(messageId: string, key: string, type: "image" | "file"): Promise<Readable>;
@@ -132,6 +134,16 @@ export class FeishuClient implements LiveFeed, Outbound, MessageApi {
     } finally {
       file.destroy();
     }
+  }
+
+  listChats(params: { page_size: number; page_token?: string }): Promise<RecordValue> {
+    return apiResult("Feishu chat listing failed. Check bot permissions.", () =>
+      this.api.im.chat.list({ params }, this.options));
+  }
+
+  getChat(id: string): Promise<RecordValue> {
+    return apiResult("Feishu chat lookup failed. Check bot access.", () =>
+      this.api.im.chat.get({ path: { chat_id: id } }, this.options));
   }
 
   async getMessage(id: string): Promise<RecordValue> {

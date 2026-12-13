@@ -4,13 +4,34 @@ import { link, lstat, mkdtemp, realpath, rename, rm, stat } from "node:fs/promis
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { FeishuError, InvalidParams, nonEmpty, onlyKeys, record, stringArg, type RecordValue } from "./common";
+import { FeishuError, InvalidParams, intArg, nonEmpty, onlyKeys, record, stringArg, type RecordValue } from "./common";
 import { isApiId, type ExportFormat, type MessageApi } from "./feishu";
 
 const text = { type: "string", minLength: 1 };
 const windowSize = { type: "integer", minimum: 0, maximum: 25 };
 const formats = ["original", "markdown", "xlsx", "csv"] as const;
+const page = { limit: { type: "integer", minimum: 1, maximum: 50, default: 20 }, pageToken: text };
+const readOnly = { readOnlyHint: true, openWorldHint: true };
 export const queryTools = [
+  {
+    name: "list_chats", description: "List one page of groups joined by the bot.", annotations: readOnly,
+    inputSchema: { type: "object", properties: page, additionalProperties: false },
+  },
+  {
+    name: "search_chats", description: "Filter one page of joined groups. Follow hasMore even on empty pages; disambiguate by chatId.",
+    annotations: readOnly,
+    inputSchema: { type: "object", properties: { query: text, ...page }, required: ["query"], additionalProperties: false },
+  },
+  {
+    name: "get_chat", description: "Look up bot-visible details for a chat ID.", annotations: readOnly,
+    inputSchema: { type: "object", properties: { chatId: text }, required: ["chatId"], additionalProperties: false },
+  },
+  {
+    name: "list_recent_messages", description: "Read a chat history page newest first, optionally before a Unix time in seconds.",
+    annotations: readOnly,
+    inputSchema: { type: "object", properties: { chatId: text, before: { type: "string", pattern: "^[0-9]{1,10}$" }, ...page },
+      required: ["chatId"], additionalProperties: false },
+  },
   {
     name: "get_message_context", description: "Fetch a message, nearby chat history and bounded thread history.",
     inputSchema: { type: "object", properties: { messageId: text, windowBefore: windowSize, windowAfter: windowSize },
@@ -37,19 +58,68 @@ function messageIdArg(args: RecordValue): string {
 }
 
 export async function callQuery(name: string, args: RecordValue, api: MessageApi, root: string | undefined) {
-  const id = messageIdArg(args);
   switch (name) {
+    case "list_chats":
+    case "search_chats": {
+      const search = name === "search_chats";
+      onlyKeys(args, search ? ["query", "limit", "pageToken"] : ["limit", "pageToken"]);
+      const query = search ? stringArg(args, "query", true)!.trim().toLowerCase() : undefined;
+      // Filter the entire joined-chat page locally; never discard matches before advancing the token.
+      const data = await api.listChats(pageArgs(args));
+      const chats = rows(data).flatMap((row) => isApiId(row.chat_id) ? [chatInfo(row, row.chat_id)] : [])
+        .filter((chat) => !query || [chat.chatId, chat.name, chat.description, chat.type]
+          .some((field) => field?.toLowerCase().includes(query)));
+      return { chats, ...pageResult(data) };
+    }
+    case "get_chat": {
+      onlyKeys(args, ["chatId"]);
+      const chatId = chatIdArg(args);
+      return { chat: chatInfo(await api.getChat(chatId), chatId) };
+    }
+    case "list_recent_messages": {
+      onlyKeys(args, ["chatId", "before", "limit", "pageToken"]);
+      const chatId = chatIdArg(args);
+      const before = stringArg(args, "before");
+      if (before && !/^[0-9]{1,10}$/.test(before)) throw new InvalidParams("before must be a Unix time in seconds.");
+      const data = await api.listMessages({ container_id_type: "chat", container_id: chatId,
+        sort_type: "ByCreateTimeDesc", ...(before ? { end_time: before } : {}), ...pageArgs(args) });
+      return { chatId, messages: rows(data), ...pageResult(data) };
+    }
     case "get_message_context":
       onlyKeys(args, ["messageId", "windowBefore", "windowAfter"]);
-      return context(api, id, windowArg(args.windowBefore), windowArg(args.windowAfter));
-    case "list_message_attachments":
+      return context(api, messageIdArg(args), windowArg(args.windowBefore), windowArg(args.windowAfter));
+    case "list_message_attachments": {
       onlyKeys(args, ["messageId"]);
+      const id = messageIdArg(args);
       return { messageId: id, attachments: attachments(await api.getMessage(id), id), warnings: [] };
+    }
     case "save_attachment":
-      return saveAttachment(api, id, args, root);
+      return saveAttachment(api, messageIdArg(args), args, root);
     default:
       throw new InvalidParams("Unknown Feishu tool.");
   }
+}
+
+function chatIdArg(args: RecordValue): string {
+  if (!isApiId(args.chatId)) throw new InvalidParams("Invalid chatId.");
+  return args.chatId;
+}
+
+function chatInfo(row: RecordValue, chatId: string) {
+  return { chatId, name: nonEmpty(row.name), description: nonEmpty(row.description),
+    type: nonEmpty(row.chat_type) ?? nonEmpty(row.chat_mode), status: nonEmpty(row.chat_status),
+    userCount: nonEmpty(row.user_count), external: typeof row.external === "boolean" ? row.external : undefined };
+}
+
+function pageArgs(args: RecordValue) {
+  const token = stringArg(args, "pageToken");
+  return { page_size: intArg(args.limit, "limit", 20, 50), ...(token ? { page_token: token } : {}) };
+}
+
+function pageResult(data: RecordValue) {
+  const pageToken = nonEmpty(data.page_token);
+  if (data.has_more === true && !pageToken) throw new FeishuError("Feishu omitted the next page token.");
+  return data.has_more !== false && pageToken ? { hasMore: true, pageToken } : { hasMore: false };
 }
 
 function windowArg(value: unknown): number {
