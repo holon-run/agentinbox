@@ -84,6 +84,9 @@ test("official SDK receives Feishu WS events, replies to the received ID, and si
           return json(res, { code: 1, msg: "Malformed fixture request" }, 400);
         }
         requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+        if (req.method === "GET" && req.url?.startsWith("/open-apis/im/v1/chats?")) {
+          return json(res, { code: 0, data: { items: [{ chat_id: chatId, name: "Fixture" }], has_more: false } });
+        }
         if (req.method === "POST") {
           switch (req.url) {
             case "/callback/ws/endpoint":
@@ -135,8 +138,13 @@ test("official SDK receives Feishu WS events, replies to the received ID, and si
       return response.result as T;
     }
     type Poll = Awaited<ReturnType<FeishuEvents["poll"]>>;
+    const discovery = await rpc<{ structuredContent: { chats: { chatId: string }[] } }>("tools/call", {
+      name: "search_chats", arguments: { query: "Fixture" },
+    });
+    const selected = discovery.structuredContent.chats[0].chatId;
+    assert.equal(selected, chatId);
     const poll = (cursor: string | null) => rpc<Poll>("events/poll", {
-      name: "feishu.chat.messages", arguments: { chatId }, cursor,
+      name: "feishu.chat.messages", arguments: { chatId: selected }, cursor,
     });
     const meta = (result: Poll) => result._meta["io.holon.feishu"];
     async function until(cursor: string, description: string, condition: (result: Poll) => boolean) {

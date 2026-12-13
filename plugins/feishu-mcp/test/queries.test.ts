@@ -4,9 +4,96 @@ import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough, Readable } from "node:stream";
 import { test } from "node:test";
 import { FeishuClient } from "../src/feishu";
-import { createServer } from "../src/server";
+import { createServer, runStdio } from "../src/server";
+
+test("stdio advertises read-only chat discovery and history without a message anchor", async () => {
+  const output = new PassThrough();
+  await runStdio(Readable.from(['{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n']), output);
+  const { tools } = JSON.parse(output.read().toString()).result;
+  for (const name of ["list_chats", "search_chats", "get_chat", "list_recent_messages"]) {
+    const tool = tools.find((item: { name: string }) => item.name === name);
+    assert.equal(tool.annotations.readOnlyHint, true);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.ok(!tool.inputSchema.properties.messageId);
+  }
+});
+
+test("pages joined chats and unanchored history, preserves namesakes and redacts errors", async (t) => {
+  const token = "test_only_tenant_token";
+  const calls: URL[] = [];
+  const http = createHttpServer((req, res) => {
+    const url = new URL(req.url!, "http://localhost");
+    const page = url.searchParams.get("page_token");
+    calls.push(url);
+    res.setHeader("Content-Type", "application/json");
+    const ok = (data: object) => res.end(JSON.stringify({ code: 0, data }));
+    if (req.method === "GET" && req.headers.authorization === `Bearer ${token}`) {
+      switch (url.pathname) {
+        case "/open-apis/im/v1/chats":
+          if (page === "broken") return ok({ items: [], has_more: true });
+          if (page === "next+/=") return ok({ items: [
+            { chat_id: "oc_a", name: "Team" }, { chat_id: "oc_b", name: "Team", tenant_key: token },
+          ], has_more: false });
+          return ok({ items: [{ chat_id: "oc_other", name: "Other" }], has_more: true, page_token: "next+/=" });
+        case "/open-apis/im/v1/chats/oc_b":
+          return ok({ name: "Team", description: "Second room", user_count: "4", tenant_key: token });
+        case "/open-apis/im/v1/messages":
+          if (url.searchParams.get("container_id") !== "oc_b") break;
+          if (page === "older") return ok({ items: [], has_more: false });
+          return ok({ items: [{ message_id: "om_new" }], page_token: "older", has_more: true });
+      }
+    }
+    if (url.pathname.endsWith("/messages")) res.statusCode = 403;
+    res.end(JSON.stringify({ code: 99991672, msg: token }));
+  });
+  http.listen(0, "127.0.0.1");
+  t.after(() => http.close());
+  await new Promise<void>((ready) => http.once("listening", ready));
+  const server = createServer(() => new FeishuClient({
+    FEISHU_TENANT_ACCESS_TOKEN: token, FEISHU_API_BASE: `http://127.0.0.1:${(http.address() as AddressInfo).port}`,
+  }));
+  t.after(() => server.close());
+  async function call(name: string, args: object, failure = false) {
+    const response = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+    assert.ok(response && "result" in response);
+    const wire = JSON.stringify(response.result);
+    assert.ok(!wire.includes(token));
+    const result = JSON.parse(wire);
+    assert.equal(!!result.isError, failure, wire);
+    return result.structuredContent;
+  }
+  assert.deepEqual((await call("list_chats", {})).chats, [{ chatId: "oc_other", name: "Other" }]);
+  assert.equal(calls[0].searchParams.get("page_size"), "20");
+  const search = { query: " team ", limit: 2 };
+  const first = await call("search_chats", search);
+  assert.deepEqual(first, { chats: [], hasMore: true, pageToken: "next+/=" });
+  const second = await call("search_chats", { ...search, pageToken: first.pageToken });
+  assert.deepEqual(second, { chats: [{ chatId: "oc_a", name: "Team" }, { chatId: "oc_b", name: "Team" }], hasMore: false });
+  assert.deepEqual(Object.fromEntries(calls[2].searchParams), { page_size: "2", page_token: first.pageToken });
+  const { chatId } = second.chats[1];
+  assert.deepEqual((await call("get_chat", { chatId })).chat, { chatId, name: "Team", description: "Second room", userCount: "4" });
+  const history = { chatId, limit: 1, before: "1796454000" };
+  const recent = await call("list_recent_messages", history);
+  assert.deepEqual(recent, { chatId, messages: [{ message_id: "om_new" }], hasMore: true, pageToken: "older" });
+  assert.deepEqual(Object.fromEntries(calls[4].searchParams), { container_id_type: "chat", container_id: chatId,
+    sort_type: "ByCreateTimeDesc", end_time: history.before, page_size: "1" });
+  assert.deepEqual(await call("list_recent_messages", { ...history, pageToken: recent.pageToken }),
+    { chatId, messages: [], hasMore: false });
+  await call("list_chats", { pageToken: "broken" }, true);
+  await call("get_chat", { chatId: "oc_denied" }, true);
+  await call("list_recent_messages", { chatId: "oc_denied" }, true);
+  const count = calls.length;
+  await call("search_chats", { query: " " }, true);
+  await call("get_chat", { chatId: "../chats" }, true);
+  await call("list_chats", { limit: 51 }, true);
+  await call("list_chats", { pageToken: 1 }, true);
+  await call("list_recent_messages", { chatId, before: "yesterday" }, true);
+  await call("list_recent_messages", { chatId, messageId: "om_new" }, true);
+  assert.equal(calls.length, count);
+});
 
 test("queries chat and thread context, lists messages' attachments, and saves through official SDK APIs", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "feishu-queries-"));
