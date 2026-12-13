@@ -117,12 +117,44 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   uses the original RFC Message-ID for In-Reply-To and appends it to the
   References chain (falling back to the original In-Reply-To). Missing,
   ambiguous or unsupported addresses and invalid thread IDs are rejected.
-  No caller-supplied headers, sender, SMTP settings, CC/BCC or attachments.
+  No caller-supplied headers, sender, SMTP settings, CC/BCC or raw files.
 - Both tools accept at most 64 KiB of nonblank plain text and a resulting
   subject of at most 256 characters. Each call is non-idempotent. Success
   returns `status: "accepted"` and an outbound RFC `messageId`, **not** a
   receipt from the remote mailbox. On ambiguous failure, check the destination
   before retrying. The plugin does not retry or acknowledge inbox entries.
+
+### Optional outbound attachments
+
+By default neither tool accepts attachments. To enable them, add an
+`attachments` object to `EMAIL_OUTBOUND_POLICY`. This example authorizes
+only replies to carry `sample.txt` containing exactly `hello` followed by LF:
+
+```json
+{
+  "tools": ["send_text", "reply_text"],
+  "recipients": ["peer@example.test"],
+  "attachments": {
+    "tools": ["reply_text"],
+    "directory": "/srv/mail-export",
+    "files": {"sample.txt": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
+  }
+}
+```
+
+Use a dedicated canonical absolute directory on a host with `O_NOFOLLOW`.
+Keep it and its ancestors under host control, not writable by the agent.
+Review each file and pin its lowercase SHA-256 digest (up to 100 entries).
+Every listed file may go to **any** permitted recipient via the selected
+tools. Use separate connectors if recipients need different access. Inbound
+download permissions and references do not authorize forwarding.
+
+Add `"attachments":["sample.txt"]` to an authorized call. Supply 1–4 distinct
+approved names, not paths or URLs. A name starts with an ASCII letter or digit,
+has up to 63 more letters, digits, `_` or `-`, then `.txt` or `.json`.
+Files must be nonempty UTF-8 text or valid UTF-8 JSON, at most 1 MiB each
+and 2 MiB total before encoding. Links, non-regular files, digest mismatches
+and invalid content reject the entire message before SMTP submission.
 
 ## Verification
 
@@ -158,3 +190,8 @@ In-Reply-To matching the original Message-ID and the complete References
 chain. Only then acknowledge the entry. Separately verify one new message
 via `send_text`, no SMTP submission to an unlisted address, and denial after
 revoking a tool. Retain only redacted results.
+
+Separately enable attachments for both tools. Send synthetic files via
+each tool and compare the SHA-256 of every MIME-decoded attachment at B
+with the original at A. Verify no mail arrives for a changed file, a path
+outside the directory or a revoked attachment grant.

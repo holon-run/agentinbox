@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createTransport } from "nodemailer";
 import { Gmail } from "../src/gmail";
 import { Graph } from "../src/graph";
-import { type submit } from "../src/outbound";
+import { outboundPolicy, outboundTools, type submit } from "../src/outbound";
 import { createServer } from "../src/server";
 
 const to = "peer@example.test";
@@ -127,4 +131,95 @@ test("Graph and Gmail check mailbox membership on reply lookup", async () => {
   await assert.rejects(graph.replySource("wrong"));
   const gmail = new Gmail("token", "INBOX", async () => Response.json({ id: "m", labelIds: ["TRASH"], payload: { headers } }));
   await assert.rejects(gmail.replySource("m"));
+});
+
+const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+function withFiles(directory: string, files: Record<string, string>, tools = ["send_text", "reply_text"]) {
+  return { ...env, EMAIL_OUTBOUND_POLICY: JSON.stringify({
+    ...JSON.parse(env.EMAIL_OUTBOUND_POLICY), attachments: { directory, files, tools },
+  }) };
+}
+
+test("send and reply preserve the exact approved bytes through MIME serialization", async t => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "outbound-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = { "notes.txt": Buffer.from("第一行\n第二行\r\n".repeat(10)), "data.json": Buffer.from('{"id":1}\n') };
+  const hashes: Record<string, string> = {};
+  for (const [name, data] of Object.entries(files)) {
+    hashes[name] = digest(data);
+    writeFileSync(join(dir, name), data);
+  }
+  const h = harness(withFiles(dir, hashes));
+  const attachments = Object.keys(files);
+  const mime = createTransport({ streamTransport: true, buffer: true, disableFileAccess: true, disableUrlAccess: true });
+  for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
+    const result = await h.call(name, { ...args, attachments });
+    assert.equal(result.structuredContent.status, "accepted");
+    assert.doesNotMatch(JSON.stringify(result), /notes\.txt|第一行/);
+    const letter = h.sent.at(-1)!;
+    const raw = (await mime.sendMail(letter)).message.toString();
+    assert.equal(raw.includes("In-Reply-To: <parent@example.test>"), name === "reply_text");
+    const parts = raw.split(/^--.+\r?$/m).filter(part => /Content-Disposition: attachment/i.test(part));
+    assert.equal(parts.length, 2);
+    parts.forEach((part, i) => {
+      assert.ok(part.includes(`filename=${attachments[i]}`) || part.includes(`filename="${attachments[i]}"`));
+      assert.match(part, /Content-Transfer-Encoding: base64/i);
+      assert.equal(digest(Buffer.from(part.split(/\r?\n\r?\n/)[1], "base64")), hashes[attachments[i]]);
+    });
+  }
+  assert.equal(h.sent.length, 2);
+});
+
+test("attachment grants are opt-in per tool and never disclose the host manifest", async () => {
+  const files = { "internal.txt": "a".repeat(64) };
+  const config = withFiles("/private", files, ["reply_text"]);
+  const tools = outboundTools(outboundPolicy(config));
+  assert.deepEqual(tools.map(tool => "attachments" in tool.inputSchema.properties), [false, true]);
+  assert.doesNotMatch(JSON.stringify(tools), /internal\.txt|private|a{64}/);
+  for (const policy of [env, config]) {
+    const h = harness(policy);
+    assert.equal((await h.call("send_text", { ...fresh, attachments: ["internal.txt"] })).isError, true);
+    assert.equal(h.sent.length, 0);
+  }
+  for (const invalid of [withFiles("relative", files), withFiles("/", files), withFiles("/private", files, ["other"]),
+    withFiles("/private", { "bad.txt": "no" }), withFiles("/private", { "../bad.txt": files["internal.txt"] }),
+    withFiles("/private", { "bad.exe": files["internal.txt"] })]) {
+    assert.throws(() => outboundPolicy(invalid), /Invalid host/);
+  }
+});
+
+test("reject the entire message on unauthorized, changed, linked, oversized or malformed attachments", async t => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "outbound-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const good = Buffer.from("approved");
+  const hashes: Record<string, string> = {};
+  const MiB = 1024 * 1024;
+  for (const [filename, data] of Object.entries({
+    "good.txt": good, "binary.txt": Buffer.from([255]), "bad.json": good, "nul.txt": Buffer.from([0]),
+    "large.txt": Buffer.alloc(MiB + 1, 65), "a.txt": Buffer.alloc(MiB, 65), "b.txt": Buffer.alloc(MiB, 66),
+    "changed.txt": good, "hard.txt": good, "one.txt": good, "two.txt": good, "three.txt": good, "four.txt": good,
+  })) {
+    hashes[filename] = digest(data);
+    writeFileSync(join(dir, filename), data);
+  }
+  writeFileSync(join(dir, "changed.txt"), "not approved");
+  hashes["missing.txt"] = hashes["link.txt"] = digest(good);
+  symlinkSync(join(dir, "good.txt"), join(dir, "link.txt"));
+  linkSync(join(dir, "hard.txt"), join(dir, "alias.txt"));
+  symlinkSync(dir, join(dir, "linked"));
+  const linked = harness(withFiles(join(dir, "linked"), hashes));
+  assert.equal((await linked.call("send_text", { ...fresh, attachments: ["good.txt"] })).isError, true);
+  assert.equal(linked.sent.length, 0);
+  const h = harness(withFiles(dir, hashes));
+  for (const attachments of [[], null, "good.txt", [{ path: "good.txt" }], ["../good.txt"], ["/good.txt"], ["https://example.test"],
+    ["unlisted.txt"], ["good.txt", "good.txt"], ["good.txt", "missing.txt"], ["changed.txt"], ["binary.txt"], ["nul.txt"],
+    ["link.txt"], ["hard.txt"], ["bad.json"], ["large.txt"], ["a.txt", "b.txt", "good.txt"],
+    ["good.txt", "one.txt", "two.txt", "three.txt", "four.txt"]]) {
+    for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
+      const result = await h.call(name, { ...args, attachments });
+      assert.equal(result.isError, true);
+      assert.doesNotMatch(JSON.stringify(result), /outbound-|\.txt|\.json|approved|ENOENT|ELOOP|SMTP/);
+    }
+  }
+  assert.equal(h.sent.length, 0);
 });
