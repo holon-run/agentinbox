@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createTransport } from "nodemailer";
 import { fields, goodId, type Mailbox } from "./events";
+import { attachmentGrant, attachmentSchema, loadAttachments, type Attachment } from "./outbound-attachments";
 import { InvalidParams, PluginError, record } from "./provider";
 
 const text = { type: "string", minLength: 1, maxLength: 65536 };
@@ -23,6 +24,7 @@ const tools = [
 interface Policy {
   host: string; port: number; user: string; pass: string;
   from: string; recipients: string[]; grants: string[];
+  attachments: ReturnType<typeof attachmentGrant>;
 }
 
 // Accept a conservative subset of bare addresses. Never pass a display name,
@@ -41,7 +43,7 @@ function address(value: unknown): string {
 export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
   if (!env.EMAIL_OUTBOUND_POLICY) return;
   try {
-    const { tools: grants, recipients } = fields(JSON.parse(env.EMAIL_OUTBOUND_POLICY), ["tools", "recipients"]);
+    const { tools: grants, recipients, attachments } = fields(JSON.parse(env.EMAIL_OUTBOUND_POLICY), ["tools", "recipients", "attachments"]);
     const host = env.EMAIL_SMTP_HOST;
     const port = Number(env.EMAIL_SMTP_PORT ?? 465);
     const user = env.EMAIL_SMTP_USERNAME;
@@ -49,14 +51,19 @@ export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
     if (!host || !/^[a-z0-9._:-]+$/i.test(host) || !Number.isInteger(port) || port < 1 || port > 65535 ||
         !user || !pass || !Array.isArray(grants) || !grants.length || !grants.every(g => tools.some(t => t.name === g)) ||
         !Array.isArray(recipients) || !recipients.length || recipients.length > 100) throw new Error();
-    return { host, port, user, pass, from: address(env.EMAIL_SMTP_FROM), recipients: recipients.map(address), grants };
+    return { host, port, user, pass, from: address(env.EMAIL_SMTP_FROM), recipients: recipients.map(address), grants,
+      attachments: attachmentGrant(attachments, grants) };
   } catch {
     throw new PluginError("Invalid host email outbound policy or SMTP configuration.");
   }
 }
 
 export function outboundTools(policy: Policy | undefined) {
-  return tools.filter(tool => policy?.grants.includes(tool.name));
+  return tools.filter(tool => policy?.grants.includes(tool.name)).map(tool => {
+    if (!policy?.attachments?.tools.includes(tool.name)) return tool;
+    const { inputSchema } = tool;
+    return { ...tool, inputSchema: { ...inputSchema, properties: { ...inputSchema.properties, attachments: attachmentSchema } } };
+  });
 }
 
 function subject(value: unknown): string {
@@ -95,6 +102,7 @@ function replyHeaders(headers: unknown, decodedSubject?: string) {
 interface Letter {
   from: string; to: string; subject: string; text: string; messageId: string;
   inReplyTo?: string; references?: string[];
+  attachments?: Attachment[];
 }
 
 export async function submit(policy: Policy, letter: Letter): Promise<void> {
@@ -116,7 +124,9 @@ export async function send(
   mailbox: () => Mailbox, deliver: typeof submit,
 ) {
   if (!policy?.grants.includes(name)) throw new PluginError("Email outbound tool is not authorized.");
-  const args = fields(input, name === "send_text" ? ["to", "subject", "text"] : ["messageId", "text"]);
+  const keys = name === "send_text" ? ["to", "subject", "text"] : ["messageId", "text"];
+  if (policy.attachments?.tools.includes(name)) keys.push("attachments");
+  const args = fields(input, keys);
   if (typeof args.text !== "string" || !args.text.trim() || args.text.includes("\0") || Buffer.byteLength(args.text) > 65536) {
     throw new InvalidParams("Invalid email text or byte limit exceeded.");
   }
@@ -131,11 +141,12 @@ export async function send(
     destination = { to: address(args.to), subject: subject(args.subject) };
   }
   if (!policy.recipients.includes(destination.to)) throw new PluginError("Email recipient is not authorized.");
-  const messageId = `<${randomUUID()}@${policy.from.split("@")[1]}>`;
+  const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
+  if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(policy.attachments, args.attachments);
   try {
-    await deliver(policy, { ...destination, from: policy.from, text: args.text, messageId });
+    await deliver(policy, letter);
   } catch {
     throw new PluginError("SMTP acceptance unknown. Verify delivery before retrying.");
   }
-  return { status: "accepted", messageId };
+  return { status: "accepted", messageId: letter.messageId };
 }

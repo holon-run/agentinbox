@@ -1,0 +1,75 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { open, realpath } from "node:fs/promises";
+import { isAbsolute, join, parse } from "node:path";
+import { fields } from "./events";
+import { PluginError, record } from "./provider";
+
+const filenamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(txt|json)$/;
+const MiB = 1024 * 1024;
+export const attachmentSchema = {
+  type: "array", minItems: 1, maxItems: 4, uniqueItems: true,
+  description: "Host-approved filenames only; never supply a path, URL or file contents.",
+  items: { type: "string", pattern: filenamePattern.source },
+};
+
+export function attachmentGrant(value: unknown, grants: string[]) {
+  if (value === undefined) return;
+  const { directory, tools, files } = fields(value, ["directory", "tools", "files"]);
+  const entries = Object.entries(record(files));
+  if (!constants.O_NOFOLLOW || typeof directory !== "string" || !isAbsolute(directory) ||
+      directory === parse(directory).root || !Array.isArray(tools) || !tools.length ||
+      !tools.every(tool => grants.includes(tool)) || !entries.length || entries.length > 100) throw new Error();
+  const hashes = new Map<string, string>();
+  for (const [filename, hash] of entries) {
+    if (!filenamePattern.test(filename) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new Error();
+    hashes.set(filename, hash);
+  }
+  return { directory, tools, hashes };
+}
+
+export interface Attachment {
+  filename: string; content: Buffer; contentType: string; contentTransferEncoding: "base64";
+}
+
+// Pin and bound the bytes before SMTP. Nodemailer never opens a caller-selected file.
+async function snapshot(path: string, limit: number, hash: string): Promise<Buffer> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > limit) throw new Error();
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw new Error();
+      offset += bytesRead;
+    }
+    if (createHash("sha256").update(bytes).digest("hex") !== hash) throw new Error();
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+export async function loadAttachments(grant: ReturnType<typeof attachmentGrant>, names: unknown): Promise<Attachment[]> {
+  try {
+    if (!grant || !Array.isArray(names) || !names.length || names.length > attachmentSchema.maxItems ||
+        new Set(names).size !== names.length || !names.every(name => grant.hashes.has(name)) ||
+        await realpath(grant.directory) !== grant.directory) throw new Error();
+    let remaining = 2 * MiB;
+    const result: Attachment[] = [];
+    for (const filename of names) {
+      const content = await snapshot(join(grant.directory, filename), Math.min(MiB, remaining), grant.hashes.get(filename)!);
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error();
+      const json = filename.endsWith(".json");
+      if (json) JSON.parse(text);
+      result.push({ filename, content, contentType: json ? "application/json" : "text/plain", contentTransferEncoding: "base64" });
+      remaining -= content.length;
+    }
+    return result;
+  } catch {
+    throw new PluginError("Email attachments unavailable or not authorized.");
+  }
+}
