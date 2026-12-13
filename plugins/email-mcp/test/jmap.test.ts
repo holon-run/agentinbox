@@ -88,6 +88,19 @@ function inbox(mock: ReturnType<typeof harness>) {
   mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
 }
 
+test("JMAP reply headers are retrieved only for a matching mailbox", async () => {
+  const mock = harness();
+  const api = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+  const headers = [{ name: "Message-ID", value: " <parent@example.test>" }];
+  for (const folder of ["inbox1", "other"]) {
+    mock.call("Email/get", { list: [{ id: "m", mailboxIds: { [folder]: true }, headers }], notFound: [] });
+    inbox(mock);
+  }
+  assert.deepEqual((await api.replySource("m")).headers, headers);
+  await assert.rejects(api.replySource("m"));
+  mock.done();
+});
+
 test("JMAP POST-only mailbox uses server query state and drains limited event pages without replaying the delta", async () => {
   const mock = harness();
   const create = () => new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });

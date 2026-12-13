@@ -324,6 +324,13 @@ export class Jmap implements Provider {
     return { queryState, ids };
   }
 
+  async replySource(messageId: string) {
+    const data = await this.requireEmail(messageId, ["id", "headers", "subject", "mailboxIds"]);
+    const folder = await this.mailboxId(await this.getAccount());
+    if (record(data.mailboxIds)[folder] !== true) throw malformed();
+    return { headers: data.headers, subject: optionalString(data.subject) };
+  }
+
   async inspect(messageId: string): Promise<Message> {
     return summary(await this.requireEmail(messageId, SUMMARY_PROPERTIES));
   }

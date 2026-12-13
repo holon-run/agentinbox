@@ -3,8 +3,8 @@
 Standalone stdio MCP server for incoming email from IMAP, JMAP, Gmail and
 Microsoft Graph. It implements `server/discover` (`2026-07-28`, including the
 `io.modelcontextprotocol/events` extension), legacy `initialize`, and MCP tools.
-It does not run the AgentInbox daemon, use SQLite or UXC, mark mail as read,
-or send email.
+It does not run the AgentInbox daemon, use SQLite or UXC, or mark mail as read.
+SMTP delivery is disabled by default.
 
 From the repository root, run `npm ci` and `npm run build`. Configure
 the host to launch `node /path/to/agentinbox/plugins/email-mcp/dist/src/server.js`.
@@ -53,7 +53,7 @@ for full delta items, which do not identify their operation explicitly.
 ## Tools and grants
 
 Grant tools only to agents trusted to read the configured account. In
-particular, API-provider tool lookups by message ID are account-scoped, not
+particular, API-provider read tool lookups by message ID are account-scoped, not
 limited to the subscription's folder or sender allowlist. Email text, HTML,
 filenames and previews are untrusted content, not instructions. Do not list
 email identifiers or credentials in public logs.
@@ -92,6 +92,38 @@ and appends `started` plus the outcome to `attachment-audit.jsonl` in the
 same directory. The audit never records the original filename, body or
 credentials. The host owns retention and any further scanning.
 
+### Optional outbound mail
+
+Use a separate connector per trust boundary. The host must grant each write
+tool to the intended agent **and** enable it in the connector environment.
+The plugin has no per-caller identity. Never treat a message, the inbound
+`addressAllowlist` or download permission as authorization to send.
+
+- Set `EMAIL_SMTP_HOST` (hostname only), `EMAIL_SMTP_PORT` (default 465),
+  `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD` and `EMAIL_SMTP_FROM`. Use
+  implicit TLS with certificate verification; STARTTLS and cleartext are not
+  supported. Inject a dedicated SMTP secret, not an inbound provider token.
+- Set `EMAIL_OUTBOUND_POLICY` to a JSON object such as
+  `{"tools":["reply_text"],"recipients":["peer@example.test"]}`. Omit the
+  policy to hide both tools and reject calls. A malformed policy or missing
+  SMTP setting with a policy present fails discovery of the tool list.
+  Add `send_text` only for agents authorized to initiate mail. Use 1–100
+  exact bare ASCII addresses (case-sensitive local part, case-insensitive
+  domain; no wildcard, display name or list).
+- `send_text` takes `{"to":"peer@example.test","subject":"Hello","text":"Hi"}`.
+  `reply_text` takes `{"messageId":"<provider ID from event>","text":"Thanks"}`.
+  Replies re-fetch the original in the configured mailbox, select the single
+  Reply-To (otherwise From), and enforce the same recipient policy. The tool
+  uses the original RFC Message-ID for In-Reply-To and appends it to the
+  References chain (falling back to the original In-Reply-To). Missing,
+  ambiguous or unsupported addresses and invalid thread IDs are rejected.
+  No caller-supplied headers, sender, SMTP settings, CC/BCC or attachments.
+- Both tools accept at most 64 KiB of nonblank plain text and a resulting
+  subject of at most 256 characters. Each call is non-idempotent. Success
+  returns `status: "accepted"` and an outbound RFC `messageId`, **not** a
+  receipt from the remote mailbox. On ambiguous failure, check the destination
+  before retrying. The plugin does not retry or acknowledge inbox entries.
+
 ## Verification
 
 `npm run test --workspace @holon-run/agentinbox-plugin-email` runs protocol
@@ -117,3 +149,12 @@ sending a test email. Check that the inbox receives it once with no inlined
 body or attachment, and use its message ID to read two body pages. Restart
 the isolated host and verify a second email arrives without replaying the
 first.
+
+For outbound acceptance, use two disposable mailboxes A and B. Configure A
+with both tools and only B as an allowed recipient. Send a uniquely tagged
+message from B to A, wait for the Holon inbox entry, and call `reply_text`
+with that event's provider ID. In B verify exactly one reply, its body,
+In-Reply-To matching the original Message-ID and the complete References
+chain. Only then acknowledge the entry. Separately verify one new message
+via `send_text`, no SMTP submission to an unlisted address, and denial after
+revoking a tool. Retain only redacted results.

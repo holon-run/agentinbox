@@ -23,7 +23,10 @@ test("IMAP snapshot + UID scan survive smaller poll limits without losing concur
         return ids.filter(id => id >= start && id <= end);
       },
       async fetchAll(uids: number[]) { return uids.map(uid => ({ uid, envelope: { subject: String(uid) } })); },
-      async fetchOne(uid: string) { return { uid: Number(uid), bodyStructure: { type: "text/plain", size: 6 } }; },
+      async fetchOne(uid: string, query: { headers?: string[] }) {
+        return { uid: Number(uid), bodyStructure: { type: "text/plain", size: 6 },
+          headers: query.headers?.includes("References") ? Buffer.from("References: <a@test>\r\n <b@test>\r\n\r\n") : undefined };
+      },
       async download() { return { content: Readable.from([Buffer.from("测试")]) }; },
     } as any;
   };
@@ -39,8 +42,10 @@ test("IMAP snapshot + UID scan survive smaller poll limits without losing concur
   assert.deepEqual([b, c, d].flatMap(p => p.messages.map(x => x.messageId)), ["10:11", "10:12", "10:14"]);
   assert.equal(d.hasMore, false);
   assert.equal(await api.body("10:14", "text"), "测试");
+  assert.deepEqual((await api.replySource("10:14")).headers, [{ name: "References", value: " <a@test> <b@test>" }]);
   assert.deepEqual((await api.poll(undefined, 0, 1)).messages, []);
   selected.uidValidity = 20n;
   await assert.rejects(api.poll(d.state, 2, 1), /UIDVALIDITY changed/);
   await assert.rejects(api.inspect("10:14"), /earlier mailbox generation/);
+  await assert.rejects(api.replySource("10:14"), /earlier mailbox generation/);
 });

@@ -27,6 +27,7 @@ export interface Page {
 
 export interface Provider {
   poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number): Promise<Page>;
+  replySource?(messageId: string): Promise<{ headers: unknown; subject?: string }>;
   inspect(messageId: string): Promise<Message>;
   body(messageId: string, format: "text" | "html"): Promise<string>;
   download(messageId: string, attachment: Attachment, maxBytes: number): Promise<Buffer>;

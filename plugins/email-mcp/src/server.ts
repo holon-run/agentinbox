@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import { configuredMailbox } from "./config";
 import { descriptor, NAME, pollEvents, type Mailbox } from "./events";
 import { InvalidParams, PluginError, record } from "./provider";
+import { outboundPolicy, outboundTools, send, submit } from "./outbound";
 import { attachmentPolicy, callTool, toolList } from "./tools";
 
 const VERSION = "2026-07-28";
@@ -22,6 +23,7 @@ export function createServer(
   env = process.env,
   mailboxFactory: () => Mailbox = () => configuredMailbox(env),
   now = Date.now,
+  deliver = submit,
 ) {
   let busy = false;
   // Use one operation at a time (especially for attachment downloads).
@@ -30,7 +32,7 @@ export function createServer(
     busy = true;
     try { return await work(); } finally { busy = false; }
   }
-  const secrets = [env.EMAIL_ACCESS_TOKEN, env.EMAIL_PASSWORD].filter((s): s is string => !!s);
+  const secrets = [env.EMAIL_ACCESS_TOKEN, env.EMAIL_PASSWORD, env.EMAIL_SMTP_PASSWORD].filter((s): s is string => !!s);
   const clean = (s: string) => secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), s);
 
   return async (value: unknown): Promise<Response | null> => {
@@ -72,10 +74,13 @@ export function createServer(
           return ok({ ...result, events });
         }
         case "tools/list":
-          return ok({ tools: toolList(attachmentPolicy(env)) });
+          return ok({ tools: [...toolList(attachmentPolicy(env)), ...outboundTools(outboundPolicy(env))] });
         case "tools/call":
           try {
-            const result = await exclusive(() => callTool(mailboxFactory(), params.name, params.arguments, attachmentPolicy(env), clean));
+            const name = params.name;
+            const result = await exclusive(async () => name === "send_text" || name === "reply_text"
+              ? send(outboundPolicy(env), name, params.arguments, mailboxFactory, deliver)
+              : callTool(mailboxFactory(), name, params.arguments, attachmentPolicy(env), clean));
             const text = JSON.stringify(result);
             return ok({ content: [{ type: "text", text }], structuredContent: result });
           } catch (error) {
