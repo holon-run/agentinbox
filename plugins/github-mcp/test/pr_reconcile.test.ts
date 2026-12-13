@@ -50,7 +50,7 @@ function fixture() {
   });
   return {
     state, api,
-    poll: (cursor: string | null, maxEvents?: number) => pollPrActivity(api(), args, cursor, { maxEvents }),
+    poll: (cursor: string | null, maxEvents?: number, extraArgs = {}) => pollPrActivity(api(), { ...args, ...extraArgs }, cursor, { maxEvents }),
   };
 }
 
@@ -97,6 +97,38 @@ test("#314: a comment at position 301 is recovered, history is not replayed, and
   assert.deepEqual(result.events.filter(({ data }) => data.commentId).map(({ data }) => data.commentId), [99]);
   f.state.feed = [...pushes(299), rawInline(55)];
   assert.deepEqual((await f.poll(result.cursor)).events, []);
+});
+
+test("only explicitly known comment creation IDs change wake hints, including REST recovery", async () => {
+  const f = fixture();
+  const baseline = await f.poll(null);
+  f.state.now = created;
+  const issueEvent = (id: string, commentId: number | undefined, action = "created") =>
+    repoEvent(id, {
+      type: "IssueCommentEvent", created_at: created, actor: { login: "shared" },
+      payload: {
+        action, issue: { number: 55, pull_request: {} },
+        comment: { id: commentId, body: "conversation", user: { login: "shared" } },
+      },
+    });
+  f.state.feed = [issueEvent("2", 99), issueEvent("3", 100), issueEvent("4", 99, "edited"), issueEvent("5", undefined)];
+  f.state.inline = [
+    { id: 99, body: "different comment namespace", user: { login: "shared" }, created_at: created },
+    { id: 200, body: "known review reply", user: { login: "shared" }, created_at: created },
+  ];
+  const configured = { ownIssueCommentIds: [99], ownReviewCommentIds: [200] };
+  const [normal, filtered] = await Promise.all([f.poll(baseline.cursor), f.poll(baseline.cursor, undefined, configured)]);
+  const changed: string[] = [];
+  assert.deepEqual(filtered.events.map((event) => {
+    const meta = event._meta?.["io.holon.inbox"];
+    if (meta?.wakeClass !== "record_only") return event;
+    changed.push(`${event.data.eventType}:${event.data.commentId}:${event.data.action}`);
+    return { ...event, _meta: { ...event._meta, "io.holon.inbox": { ...meta, wakeClass: "windowed" } } };
+  }), normal.events);
+  assert.deepEqual(changed.sort(), ["IssueCommentEvent:99:created", "PullRequestReviewCommentEvent:200:created"]);
+  assert.equal(filtered.cursor, normal.cursor);
+  f.state.feed.push(rawInline(55));
+  assert.deepEqual((await f.poll(filtered.cursor, undefined, configured)).events, []);
 });
 
 test("#314: a missing overlap reports uncertainty even if REST has not indexed the comment yet", async () => {

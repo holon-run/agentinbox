@@ -28,7 +28,7 @@ export const GITHUB_TOOLS: ToolDescriptor[] = [
   },
   {
     name: "add_comment",
-    description: "Comment on an issue or pull request conversation.",
+    description: "Comment on an issue or pull request conversation. Returns the new commentId when GitHub supplies it.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -42,7 +42,7 @@ export const GITHUB_TOOLS: ToolDescriptor[] = [
   },
   {
     name: "reply_to_review_comment",
-    description: "Reply to one pull request review comment thread.",
+    description: "Reply to one pull request review comment thread. Returns the new reply's commentId, not the parent ID, when GitHub supplies it.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -106,7 +106,7 @@ export async function callGithubTool(
       case "get_pull_request":
         return ok(normalizePull(api, await toolPull(api, rawInput)));
       case "add_comment":
-        return ok({ status: "sent", note: "comment created" }, await api.createIssueComment({
+        return commentResult("comment created", await api.createIssueComment({
           ...toolOwnerRepoNumber(rawInput),
           body: requiredBody(rawInput),
         }));
@@ -115,7 +115,7 @@ export async function callGithubTool(
         if (commentId === undefined || !Number.isInteger(commentId) || commentId <= 0) {
           throw invalidParams("reply_to_review_comment requires a positive integer commentId");
         }
-        return ok({ status: "sent", note: "review comment reply created" }, await api.replyToReviewComment({
+        return commentResult("review comment reply created", await api.replyToReviewComment({
           ...toolOwnerRepoNumber(rawInput),
           commentId,
           body: requiredBody(rawInput),
@@ -223,6 +223,15 @@ function requiredBody(rawInput: Record<string, unknown>): string {
     throw invalidParams("body is required");
   }
   return body;
+}
+
+function commentResult(note: string, response: Record<string, unknown>): CallToolResult {
+  const commentId = asNumber(response.id);
+  return ok({
+    status: "sent",
+    note,
+    ...(commentId !== undefined && Number.isSafeInteger(commentId) && commentId > 0 ? { commentId } : {}),
+  }, response);
 }
 
 function ok(primary: Record<string, unknown>, response?: Record<string, unknown>): CallToolResult {

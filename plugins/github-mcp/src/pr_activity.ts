@@ -33,6 +33,8 @@ export interface PrActivityArguments {
   number: number;
   eventTypes?: string[];
   pollIntervalSecs?: number;
+  ownIssueCommentIds?: ReadonlySet<number>;
+  ownReviewCommentIds?: ReadonlySet<number>;
 }
 
 interface PrActivityCursorState {
@@ -70,7 +72,30 @@ export function parsePrActivityArguments(raw: Record<string, unknown>): PrActivi
     number,
     ...(raw.eventTypes !== undefined ? { eventTypes: prEventTypes(raw.eventTypes) } : {}),
     ...(pollIntervalSecs && pollIntervalSecs > 0 ? { pollIntervalSecs } : {}),
+    ownIssueCommentIds: ownCommentIds(raw, "ownIssueCommentIds"),
+    ownReviewCommentIds: ownCommentIds(raw, "ownReviewCommentIds"),
   };
+}
+
+function ownCommentIds(raw: Record<string, unknown>, field: "ownIssueCommentIds" | "ownReviewCommentIds"): ReadonlySet<number> | undefined {
+  const ids = raw[field];
+  if (ids === undefined) return undefined;
+  if (!Array.isArray(ids) || ids.some((id) => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
+    throw invalidParams(`${field} must be an array of unique positive safe integers`, { field });
+  }
+  return new Set(ids);
+}
+
+function applyOwnCommentWakeHint(item: PluginEvent, args: PrActivityArguments): void {
+  if (item.data.action !== "created") return;
+  const ids = item.data.eventType === "IssueCommentEvent" ? args.ownIssueCommentIds
+    : item.data.eventType === "PullRequestReviewCommentEvent" ? args.ownReviewCommentIds
+    : undefined;
+  const commentId = asNumber(item.data.commentId);
+  const inbox = item._meta?.["io.holon.inbox"];
+  if (commentId !== undefined && ids?.has(commentId) && inbox) {
+    item._meta = { ...item._meta, "io.holon.inbox": { ...inbox, wakeClass: "record_only" } };
+  }
 }
 
 function prEventTypes(raw: unknown): string[] | undefined {
@@ -146,6 +171,7 @@ export async function pollPrActivity(
       hasMore = true;
       return false;
     }
+    applyOwnCommentWakeHint(item, args);
     events.push(item);
     return true;
   };

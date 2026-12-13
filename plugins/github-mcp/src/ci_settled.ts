@@ -38,6 +38,7 @@ export interface ChecksSettledArguments {
   expectedWorkflowIds?: number[];
   timeoutSecs?: number;
   pollIntervalSecs?: number;
+  terminalWakeClass?: "immediate" | "record_only";
 }
 
 interface ChecksSettledCursorState {
@@ -105,12 +106,17 @@ export function parseChecksSettledArguments(raw: Record<string, unknown>): Check
   }
   const timeoutSecs = asNumber(raw.timeoutSecs);
   const pollIntervalSecs = asNumber(raw.pollIntervalSecs);
+  const terminalWakeClass = raw.terminalWakeClass;
+  if (terminalWakeClass !== undefined && terminalWakeClass !== "immediate" && terminalWakeClass !== "record_only") {
+    throw invalidParams("terminalWakeClass must be immediate or record_only", { field: "terminalWakeClass" });
+  }
   return {
     repo,
     number,
     ...(expectedWorkflowIds ? { expectedWorkflowIds } : {}),
     ...(timeoutSecs && timeoutSecs > 0 ? { timeoutSecs } : {}),
     ...(pollIntervalSecs && pollIntervalSecs > 0 ? { pollIntervalSecs } : {}),
+    terminalWakeClass,
   };
 }
 
@@ -214,7 +220,7 @@ export async function pollChecksSettled(
     ? baselineEvent(args.repo, args.number, headSha ?? "", runs, expected, now)
     : null;
   const terminalCandidate = prState === "closed" && state.terminalFingerprint !== fingerprint
-    ? terminalEvent(args.repo, args.number, pull, summarizeEvidence(runs, expected, outcome ? outcome.phase : undefined), now)
+    ? terminalEvent(args, pull, summarizeEvidence(runs, expected, outcome?.phase), now)
     : null;
 
   const candidates: PluginEvent[] = [];
@@ -437,12 +443,12 @@ function baselineEvent(
 }
 
 function terminalEvent(
-  repoRef: string,
-  number: number,
+  args: ChecksSettledArguments,
   pull: Record<string, unknown>,
   checksSummary: string | null,
   now: Date,
 ): PluginEvent {
+  const { repo: repoRef, number, terminalWakeClass = "immediate" } = args;
   const merged = asBoolean(pull.merged) ?? false;
   const closedAt = asString(pull.closed_at) ?? asString(pull.merged_at) ?? now.toISOString();
   const summary = `PR #${number} ${merged ? "merged" : "closed"}${checksSummary ? `: ${truncateText(checksSummary, 240)}` : ""}`;
@@ -465,7 +471,7 @@ function terminalEvent(
         subject: `repo:${repoRef}:pr:${number}`,
         groupKey: `repo:${repoRef}:pr:${number}:ci`,
         summary,
-        wakeClass: "immediate",
+        wakeClass: terminalWakeClass,
         lifecycle: { terminal: true, state: "closed", result: merged ? "merged" : "closed" },
       },
     },

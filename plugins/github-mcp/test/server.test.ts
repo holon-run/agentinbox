@@ -74,6 +74,22 @@ test("events/list returns the four GitHub event descriptors with poll delivery",
   assert.deepEqual(schema.properties?.phase?.enum, ["baseline", "first_failure", "settled", "incomplete", "terminal"]);
 });
 
+test("events/poll rejects malformed per-subscription wake arguments before polling GitHub", async () => {
+  for (const [name, field, value] of [
+    ["github.pr.checks_settled", "terminalWakeClass", "windowed"],
+    ["github.pr.activity", "ownIssueCommentIds", [7, 7]],
+    ["github.pr.activity", "ownReviewCommentIds", ["7"]],
+    ["github.pr.activity", "ownReviewCommentIds", [Number.MAX_SAFE_INTEGER + 1]],
+  ] as const) {
+    const response = await handleRpcMessage({
+      jsonrpc: "2.0", method: "events/poll", id: 5,
+      params: { name, arguments: { repo: REPO, number: 55, [field]: value } },
+    }, { api: createFakeApi([]) });
+    assert.equal(response?.error?.code, -32602);
+    assert.match(response?.error?.message ?? "", new RegExp(field));
+  }
+});
+
 test("events/poll with an unknown event name fails with -32023", async () => {
   const response = await handleRpcMessage({
     jsonrpc: "2.0",
