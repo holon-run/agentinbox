@@ -39,6 +39,8 @@ interface RepoEventsCursorState {
   v: 2;
   kind: "repo.events";
   seenEventIds: string[];
+  /** Fixed creation cutoff; older cursors only have the rolling update watermark. */
+  pullsBaseline?: string;
   pullsWatermark?: string;
   seenPrOpened?: number[];
 }
@@ -79,11 +81,13 @@ export async function pollRepoEvents(
   const window = await readRepoFeedWindow(api, owner, repo, args.perPage);
 
   if (!cursorState) {
+    const pullsBaseline = newestPullsWatermark(window.map(({ raw }) => raw), api.now());
     const state: RepoEventsCursorState = {
       v: 2,
       kind: "repo.events",
       seenEventIds: window.map(({ id }) => id),
-      pullsWatermark: newestPullsWatermark(window.map(({ raw }) => raw), api.now()),
+      pullsBaseline,
+      pullsWatermark: pullsBaseline,
       seenPrOpened: [],
     };
     return { events: [], cursor: encodeState(state), hasMore: false, nextPollMs };
@@ -175,6 +179,7 @@ function decodeCursorState(rawCursor: string | null | undefined): RepoEventsCurs
     v: 2,
     kind: "repo.events",
     seenEventIds: decodeSeenFeedIds(record),
+    pullsBaseline: asString(record.pullsBaseline),
     pullsWatermark: asString(record.pullsWatermark),
     seenPrOpened: Array.isArray(record.seenPrOpened) ? record.seenPrOpened : undefined,
   };
@@ -476,6 +481,11 @@ async function compensateMissingPrOpened(
   if (!(options.eventTypes ?? DEFAULT_REPO_EVENT_TYPES).includes("PullRequestEvent")) {
     return { events: [], hasMore: false };
   }
+  // Never infer activation from a legacy watermark: it may have advanced
+  // past the creation of a PR that is only now visible in /pulls.
+  const baselineSecond = state.pullsBaseline === undefined
+    ? undefined
+    : Math.floor(Date.parse(state.pullsBaseline) / 1000);
   const events: PluginEvent[] = [];
   let remaining = Math.max(0, options.budget);
   let truncated = false;
@@ -514,6 +524,14 @@ async function compensateMissingPrOpened(
         continue;
       }
       const createdAt = asString(pull.created_at);
+      if (baselineSecond !== undefined) {
+        // GitHub timestamps have second precision. Require positive evidence
+        // of a later creation, irrespective of the PR's current state.
+        const createdSecond = Math.floor(Date.parse(createdAt ?? "") / 1000);
+        if (!(createdSecond > baselineSecond)) {
+          continue;
+        }
+      }
       if (createdAt && options.maxAgeMs !== undefined && isOlderThan(createdAt, options.maxAgeMs, options.now)) {
         // A stale opening is intentionally filtered, like a feed event past
         // maxAgeMs: skip without delivery.
