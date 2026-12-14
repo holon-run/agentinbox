@@ -7,7 +7,8 @@
  *   (learned from the repo run history, carried in the cursor);
  * - completion barrier: all expected runs terminal and reporting a
  *   conclusion; an unknown expected set may only claim completion when every
- *   observed run is terminal and successful (observed-set-only);
+ *   observed run is terminal and successful (observed-set-only). A stable
+ *   green subset missing only historical workflows uses that same scope;
  * - emission policy (intermediate-state noise reduction): pending or
  *   unchanged intermediate states emit nothing. The plugin emits only
  *   converged outcomes - first actionable failure, settled result, hard
@@ -26,6 +27,7 @@ import { asBoolean, asNumber, asRecord, asString, asNumberArray, shortSha, trunc
 export const PR_CHECKS_SETTLED_EVENT_NAME = "github.pr.checks_settled";
 
 const DEFAULT_CHECKS_POLL_INTERVAL_SECS = 30;
+const OBSERVED_SUCCESS_GRACE_MS = 30_000;
 const DEFAULT_SETTLE_TIMEOUT_SECS = 3600;
 const ACTIONABLE_CI_FAILURES = new Set(["failure", "timed_out", "action_required", "startup_failure"]);
 const MAX_OBSERVED_WORKFLOWS_PER_EVENT = 20;
@@ -53,6 +55,7 @@ interface ChecksSettledCursorState {
   terminalFingerprint?: string;
   selected?: Record<string, SelectedRunIdentity>;
   observedWorkflowsByEvent?: Record<string, number[]>;
+  observedSuccess?: { fingerprint: string; sinceMs: number };
 }
 
 /** Selected run identity per workflow evidence key, for generation tracking. */
@@ -158,6 +161,7 @@ export async function pollChecksSettled(
   // attempt can notify again, and the settle timer restarts from the new
   // evidence instead of inheriting the previous attempt's timeout. Ported
   // from the daemon's generation tracking (`src/sources/github_ci.ts`).
+  const sameHead = headSha && state.headSha === headSha;
   const advancedEvidence = advancedRunEvidence(state.selected, runs);
   if ((headSha && state.headSha !== headSha) || advancedEvidence.length > 0) {
     if (headSha) {
@@ -175,7 +179,13 @@ export async function pollChecksSettled(
         .sort()[0]
       : undefined;
   }
-  state.selected = selectedRunIdentity(runs);
+  // A run seen on this head is not a history-only expectation, even if a
+  // later listing temporarily omits it.
+  const selected = selectedRunIdentity(runs);
+  state.selected = sameHead && !args.expectedWorkflowIds ? { ...state.selected, ...selected } : selected;
+  // An entire trigger can disappear from this poll, so the inferred set
+  // alone cannot tell us whether the current listing covers this head.
+  const missingObserved = Object.keys(state.selected).filter((key) => !selected[key]);
 
   if (!state.startedAt) {
     state.startedAt = runs
@@ -194,14 +204,15 @@ export async function pollChecksSettled(
     state.observedWorkflowsByEvent = learnObservedWorkflows(repoRuns, state.observedWorkflowsByEvent);
   }
 
-  const expected = resolveExpectedWorkflowIds(args.expectedWorkflowIds, runs, state.observedWorkflowsByEvent);
   const now = api.now();
+  const expected = settlementBarrier(args.expectedWorkflowIds, runs, state, now.getTime(), missingObserved);
 
   const fingerprint = `${prState}:${prMerged}:${asString(pull.closed_at) ?? ""}:${asString(pull.merged_at) ?? ""}`;
 
   const outcome = evaluateSettlement({
     runs,
     expected,
+    missingObserved,
     state,
     nowMs: now.getTime(),
     timeoutMs,
@@ -252,6 +263,33 @@ export async function pollChecksSettled(
   return { events: events.map((event) => ({ ...event, ...keys })), cursor: encodeState(state), hasMore, nextPollMs };
 }
 
+/**
+ * Same-trigger history can include path-filtered workflows from other PRs.
+ * Give delayed runs a chance to appear before falling back to the existing
+ * unknown-set contract. Measure from observation, not the age of the run.
+ */
+function settlementBarrier(
+  explicit: number[] | undefined,
+  runs: RunEvidence[],
+  state: ChecksSettledCursorState,
+  nowMs: number,
+  missingObserved: string[],
+): number[] | undefined {
+  const expected = resolveExpectedWorkflowIds(explicit, runs, state.observedWorkflowsByEvent);
+  const previous = state.observedSuccess;
+  state.observedSuccess = undefined;
+  if (explicit || !expected || missingObserved.length || !runs.length || !runs.every((run) => run.conclusion === "success")) {
+    return expected;
+  }
+  const missing = expected.filter((id) => !runs.some((run) => run.workflowId === id));
+  if (!missing.length) {
+    return expected;
+  }
+  const fingerprint = evidenceFingerprint(runs);
+  state.observedSuccess = previous?.fingerprint === fingerprint ? previous : { fingerprint, sinceMs: nowMs };
+  return nowMs - state.observedSuccess.sinceMs >= OBSERVED_SUCCESS_GRACE_MS ? undefined : expected;
+}
+
 interface SettlementOutcome {
   phase: "first_failure" | "settled" | "incomplete";
   reason: string;
@@ -267,11 +305,12 @@ interface SettlementOutcome {
 export function evaluateSettlement(input: {
   runs: RunEvidence[];
   expected: number[] | undefined;
+  missingObserved?: string[];
   state: Pick<ChecksSettledCursorState, "firstFingerprint" | "finalFingerprint" | "incompleteFingerprint" | "notifiedFailures" | "startedAt">;
   nowMs: number;
   timeoutMs: number;
 }): SettlementOutcome | null {
-  const { runs, expected, state, nowMs, timeoutMs } = input;
+  const { runs, expected, missingObserved = [], state, nowMs, timeoutMs } = input;
   if (runs.length === 0) {
     return null;
   }
@@ -282,9 +321,9 @@ export function evaluateSettlement(input: {
   // An unknown expected set cannot certify completeness: only an
   // all-terminal, all-success observed set may claim observed-set-only
   // completion (#292).
-  const complete = expected !== undefined
-    ? Boolean(missing && missing.length === 0 && pending === 0)
-    : runs.length > 0 && pending === 0 && runs.every((run) => run.conclusion === "success");
+  const complete = missingObserved.length === 0 && pending === 0 && (missing !== undefined
+    ? missing.length === 0
+    : runs.every((run) => run.conclusion === "success"));
   const failures = runs.filter((run) => ACTIONABLE_CI_FAILURES.has(run.conclusion ?? ""));
   const newFailure = failures.some((run) => !state.notifiedFailures?.includes(failureEvidenceKey(run)));
   const fingerprint = evidenceFingerprint(runs);
@@ -331,11 +370,13 @@ export function evaluateSettlement(input: {
       reason: `hard timeout on ${shortSha(runs[0].headSha)}`,
       summary: summarizeRuns(
         runs,
-        missing && missing.length > 0
-          ? `incomplete: missing workflows: ${missing.join(", ")}`
-          : pending > 0
-            ? "timed out with pending runs"
-            : "final (observed set only)",
+        missingObserved.length > 0
+          ? `incomplete: previously observed runs missing: ${missingObserved.join(", ")}`
+          : missing && missing.length > 0
+            ? `incomplete: missing workflows: ${missing.join(", ")}`
+            : pending > 0
+              ? "timed out with pending runs"
+              : "final (observed set only)",
         outcomeTarget(runs),
       ),
       fingerprint,

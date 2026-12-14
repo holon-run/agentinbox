@@ -164,7 +164,7 @@ export const EVENT_PLANES: EventPlane[] = [
             type: "array",
             items: { type: "integer", minimum: 1 },
             description:
-              "Unique positive workflow IDs defining the completion barrier. Omitted: the barrier is derived from workflows observed per trigger event.",
+              "Unique positive workflow IDs defining a hard completion barrier. Omitted: learn by trigger event; if only historical IDs are missing, stable success for 30s settles the observed set only.",
           },
           timeoutSecs: { type: "integer", minimum: 1, description: "Hard timeout for incomplete runs, default 3600." },
           terminalWakeClass: {
