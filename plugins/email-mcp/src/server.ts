@@ -73,8 +73,14 @@ export function createServer(
           const events = JSON.parse(JSON.stringify(result.events, (_key, v) => typeof v === "string" ? clean(v) : v));
           return ok({ ...result, events });
         }
-        case "tools/list":
-          return ok({ tools: [...toolList(attachmentPolicy(env)), ...outboundTools(outboundPolicy(env))] });
+        case "tools/list": {
+          // Invalid outbound settings hide writes only. Direct calls report the bad field.
+          let policy;
+          try { policy = outboundPolicy(env); } catch (error) {
+            if (!(error instanceof PluginError)) throw error;
+          }
+          return ok({ tools: [...toolList(attachmentPolicy(env)), ...outboundTools(policy)] });
+        }
         case "tools/call":
           try {
             const name = params.name;

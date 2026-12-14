@@ -23,7 +23,7 @@ const tools = [
 
 interface Policy {
   host: string; port: number; user: string; pass: string;
-  from: string; recipients: string[]; grants: string[];
+  from: string; recipients: string[] | "*"; grants: string[];
   attachments: ReturnType<typeof attachmentGrant>;
 }
 
@@ -40,22 +40,56 @@ function address(value: unknown): string {
   throw new InvalidParams("Invalid email address.");
 }
 
-export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
-  if (!env.EMAIL_OUTBOUND_POLICY) return;
-  try {
-    const { tools: grants, recipients, attachments } = fields(JSON.parse(env.EMAIL_OUTBOUND_POLICY), ["tools", "recipients", "attachments"]);
-    const host = env.EMAIL_SMTP_HOST;
-    const port = Number(env.EMAIL_SMTP_PORT ?? 465);
-    const user = env.EMAIL_SMTP_USERNAME;
-    const pass = env.EMAIL_SMTP_PASSWORD;
-    if (!host || !/^[a-z0-9._:-]+$/i.test(host) || !Number.isInteger(port) || port < 1 || port > 65535 ||
-        !user || !pass || !Array.isArray(grants) || !grants.length || !grants.every(g => tools.some(t => t.name === g)) ||
-        !Array.isArray(recipients) || !recipients.length || recipients.length > 100) throw new Error();
-    return { host, port, user, pass, from: address(env.EMAIL_SMTP_FROM), recipients: recipients.map(address), grants,
-      attachments: attachmentGrant(attachments, grants) };
-  } catch {
-    throw new PluginError("Invalid host email outbound policy or SMTP configuration.");
+function setting<T>(name: string, parse: () => T): T {
+  // JSON and address parser errors can contain private configuration values.
+  try { return parse(); } catch { throw new PluginError(`Invalid host setting: ${name}.`); }
+}
+
+function allowlist(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > 100) throw new Error();
+  return value.map(address);
+}
+
+function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipients" | "attachments"> | undefined {
+  const { EMAIL_OUTBOUND_ENABLED: enabled, EMAIL_OUTBOUND_POLICY: legacy,
+    EMAIL_OUTBOUND_RECIPIENTS: recipients, EMAIL_OUTBOUND_ATTACHMENTS: attachments } = env;
+  if (enabled === "false") return;
+  if (legacy !== undefined) {
+    // Never silently replace a legacy tool subset or allowlist with broader defaults.
+    if (enabled !== undefined || recipients !== undefined || attachments !== undefined) {
+      throw new PluginError("Remove EMAIL_OUTBOUND_POLICY before using new outbound settings.");
+    }
+    if (!legacy) return;
+    return setting("EMAIL_OUTBOUND_POLICY", () => {
+      const policy = fields(JSON.parse(legacy), ["tools", "recipients", "attachments"]);
+      const grants = policy.tools;
+      if (!Array.isArray(grants) || !grants.length || !grants.every(g => tools.some(t => t.name === g))) throw new Error();
+      return { grants, recipients: allowlist(policy.recipients), attachments: attachmentGrant(policy.attachments, grants) };
+    });
   }
+  if (enabled === undefined) return;
+  if (enabled !== "true") throw new PluginError("EMAIL_OUTBOUND_ENABLED must be true or false.");
+  const grants = tools.map(tool => tool.name);
+  return {
+    grants,
+    recipients: recipients === undefined || recipients === "*" ? "*"
+      : setting("EMAIL_OUTBOUND_RECIPIENTS", () => allowlist(JSON.parse(recipients))),
+    attachments: attachments === undefined ? undefined
+      : setting("EMAIL_OUTBOUND_ATTACHMENTS", () => attachmentGrant(JSON.parse(attachments), grants)),
+  };
+}
+
+export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
+  const auth = authorization(env);
+  if (!auth) return;
+  const { EMAIL_SMTP_HOST: host, EMAIL_SMTP_USERNAME: user, EMAIL_SMTP_PASSWORD: pass } = env;
+  const port = Number(env.EMAIL_SMTP_PORT ?? 465);
+  if (!host || !/^[a-z0-9._:-]+$/i.test(host)) throw new PluginError("Missing or invalid EMAIL_SMTP_HOST.");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PluginError("Invalid EMAIL_SMTP_PORT.");
+  if (!user) throw new PluginError("Missing EMAIL_SMTP_USERNAME.");
+  if (!pass) throw new PluginError("Missing EMAIL_SMTP_PASSWORD.");
+  const from = setting("EMAIL_SMTP_FROM", () => address(env.EMAIL_SMTP_FROM));
+  return { ...auth, host, port, user, pass, from };
 }
 
 export function outboundTools(policy: Policy | undefined) {
@@ -140,7 +174,9 @@ export async function send(
   } else {
     destination = { to: address(args.to), subject: subject(args.subject) };
   }
-  if (!policy.recipients.includes(destination.to)) throw new PluginError("Email recipient is not authorized.");
+  if (policy.recipients !== "*" && !policy.recipients.includes(destination.to)) {
+    throw new PluginError("Email recipient is not authorized.");
+  }
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
   if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(policy.attachments, args.attachments);
   try {

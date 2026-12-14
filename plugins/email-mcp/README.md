@@ -103,13 +103,16 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD` and `EMAIL_SMTP_FROM`. Use
   implicit TLS with certificate verification; STARTTLS and cleartext are not
   supported. Inject a dedicated SMTP secret, not an inbound provider token.
-- Set `EMAIL_OUTBOUND_POLICY` to a JSON object such as
-  `{"tools":["reply_text"],"recipients":["peer@example.test"]}`. Omit the
-  policy to hide both tools and reject calls. A malformed policy or missing
-  SMTP setting with a policy present fails discovery of the tool list.
-  Add `send_text` only for agents authorized to initiate mail. Use 1–100
-  exact bare ASCII addresses (case-sensitive local part, case-insensitive
-  domain; no wildcard, display name or list).
+- Set `EMAIL_OUTBOUND_ENABLED=true` to expose both write tools. Otherwise
+  sending is off by default. Restrict individual tools via host grants
+  (`granted_tools`); a wildcard grant includes **both** writes.
+- **Once enabled, omitting `EMAIL_OUTBOUND_RECIPIENTS` or setting it to
+  the literal `*` allows any valid recipient**, including a Reply-To chosen
+  by an inbound sender. To restrict delivery, set a JSON array such as
+  `["peer@example.test"]` (1–100 exact bare ASCII addresses, case-sensitive
+  local part, case-insensitive domain). Empty values, `[]` and `["*"]` are invalid.
+- Invalid outbound or SMTP settings hide the write tools without affecting
+  read tools. A direct write call reports the offending field, not its value.
 - `send_text` takes `{"to":"peer@example.test","subject":"Hello","text":"Hi"}`.
   `reply_text` takes `{"messageId":"<provider ID from event>","text":"Thanks"}`.
   Replies re-fetch the original in the configured mailbox, select the single
@@ -124,21 +127,27 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   receipt from the remote mailbox. On ambiguous failure, check the destination
   before retrying. The plugin does not retry or acknowledge inbox entries.
 
+**Migration:** `EMAIL_OUTBOUND_POLICY` is deprecated (removal target: plugin
+v1.0.0). Used alone it retains its original tool, recipient and attachment
+restrictions. For example, to replace
+`{"tools":["reply_text"],"recipients":["peer@example.test"]}`, first limit
+host write grants to `reply_text`, then replace the policy with
+`EMAIL_OUTBOUND_ENABLED=true` and `EMAIL_OUTBOUND_RECIPIENTS=["peer@example.test"]`
+together. Move any `attachments` object to `EMAIL_OUTBOUND_ATTACHMENTS`.
+Mixing old and new settings blocks writes; explicit `EMAIL_OUTBOUND_ENABLED=false`
+always disables both writes, even with a legacy policy.
+
 ### Optional outbound attachments
 
-By default neither tool accepts attachments. To enable them, add an
-`attachments` object to `EMAIL_OUTBOUND_POLICY`. This example authorizes
+By default neither tool accepts attachments. To enable them, set
+`EMAIL_OUTBOUND_ATTACHMENTS` to a JSON object. This example authorizes
 only replies to carry `sample.txt` containing exactly `hello` followed by LF:
 
 ```json
 {
-  "tools": ["send_text", "reply_text"],
-  "recipients": ["peer@example.test"],
-  "attachments": {
-    "tools": ["reply_text"],
-    "directory": "/srv/mail-export",
-    "files": {"sample.txt": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
-  }
+  "tools": ["reply_text"],
+  "directory": "/srv/mail-export",
+  "files": {"sample.txt": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
 }
 ```
 
