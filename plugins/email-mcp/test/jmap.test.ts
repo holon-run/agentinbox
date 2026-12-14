@@ -301,6 +301,29 @@ test("JMAP auto switches on cannotCalculateChanges only, remembering successful 
   mock.done();
 });
 
+test("JMAP auto keeps baseline IDs at their query positions across in-window and deeper additions", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+  const options = { syncMode: "auto", pollingWindow: 3 } as const;
+  inbox(mock);
+  mock.call("Email/query", { ids: ["a", "b", "c"], queryState: "q0", position: 0, canCalculateChanges: true });
+  const start = await provider.poll(undefined, 0, 3, options);
+  inbox(mock);
+  mock.call("Email/queryChanges", { oldQueryState: "q0", newQueryState: "q1", removed: [],
+    added: [{ id: "y", index: 3 }, { id: "x", index: 2 }] });
+  mock.call("Email/get", { list: [message("x"), message("y")], notFound: [] });
+  const delta = await provider.poll(start.state, 0, 3, options);
+  assert.deepEqual(delta.messages.map(m => m.messageId), ["x", "y"]);
+  inbox(mock);
+  mock.call("Email/queryChanges", { type: "cannotCalculateChanges" }, undefined, "error");
+  mock.call("Email/query", { ids: ["a", "b", "x"], queryState: "q2", position: 0 });
+  // Only y disappeared. There must be no Email/get for the old baseline message b.
+  const fallback = await provider.poll(delta.state, 0, 3, options);
+  assert.deepEqual(fallback.messages, []);
+  assert.equal(fallback.syncMode, "polling_fallback");
+  mock.done();
+});
+
 test("JMAP changes stays strict and polling never requests queryChanges, even if supported", async () => {
   const mock = harness();
   const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });

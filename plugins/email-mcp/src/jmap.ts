@@ -313,7 +313,19 @@ export class Jmap implements Provider {
         // Preserve reinsertions for the host's stable event-ID dedup.
         ids = added.sort((a, b) => a.index - b.index).map((item) => item.id);
         if (new Set(ids).size !== ids.length) throw malformed();
-        if (syncMode === "auto" && (seen || ids.length)) seen = remember(ids, seen, pollingWindow);
+        if (syncMode === "auto" && seen) {
+          // Maintain a contiguous query prefix, not a history of recent deliveries.
+          // Apply removals first, then insert at ascending final result positions.
+          const dropped = new Set(removed.map(fingerprint));
+          const prefix = seen.filter(key => !dropped.has(key));
+          for (const entry of added) {
+            // Deletions can expose an unknown tail. Never bridge that gap with
+            // a deeper addition or evict a known baseline ID for it.
+            if (entry.index >= pollingWindow || entry.index > prefix.length) break;
+            prefix.splice(entry.index, 0, fingerprint(entry.id));
+          }
+          seen = prefix.slice(0, pollingWindow);
+        }
       } else {
         polling = true;
         const head = await this.snapshot(account, query, pollingWindow, false);
