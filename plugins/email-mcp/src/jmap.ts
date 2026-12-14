@@ -12,6 +12,7 @@ const MAX_QUERY_STATE_LENGTH = 4_096;
 const MAX_CURSOR_STATE_BYTES = 32 * 1024;
 const SORT = [{ property: "receivedAt", isAscending: false }];
 const SUMMARY_PROPERTIES = ["id", "threadId", "from", "to", "cc", "subject", "receivedAt", "preview", "attachments"];
+const REPLY_HEADERS = ["Message-ID", "References", "In-Reply-To", "From", "Reply-To", "Subject"];
 
 interface Account {
   api: URL;
@@ -53,9 +54,9 @@ function array(value: unknown): unknown[] {
   return value;
 }
 
-// RFC 8620 §1.2: JMAP IDs are nonempty base64url-alphabet strings, up to 255 bytes.
+// Also accept Mailflare's URI-unreserved "~" separator in otherwise RFC 8620 IDs.
 function isId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{1,255}$/.test(value);
+  return typeof value === "string" && /^[A-Za-z0-9_~-]{1,255}$/.test(value);
 }
 
 function id(value: unknown): string {
@@ -401,10 +402,18 @@ export class Jmap implements Provider {
   }
 
   async replySource(messageId: string) {
-    const data = await this.requireEmail(messageId, ["id", "headers", "subject", "mailboxIds"]);
+    const data = await this.requireEmail(messageId, [
+      "id", "headers", "subject", "mailboxIds", ...REPLY_HEADERS.map(name => `header:${name}`),
+    ]);
     const folder = await this.mailboxId(await this.getAccount());
     if (record(data.mailboxIds)[folder] !== true) throw malformed();
-    return { headers: data.headers, subject: optionalString(data.subject) };
+    // Some servers expose only named raw fields. Never replace a present header
+    // list: outbound validation must still see duplicates and malformed values.
+    const headers = data.headers ?? REPLY_HEADERS.flatMap(name => {
+      const value = data[`header:${name}`];
+      return value == null ? [] : [{ name, value }];
+    });
+    return { headers, subject: optionalString(data.subject) };
   }
 
   async inspect(messageId: string): Promise<Message> {
