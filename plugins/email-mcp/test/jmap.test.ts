@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Jmap } from "../src/jmap";
+import { pollEvents } from "../src/events";
 import type { Json } from "../src/provider";
 
 const SESSION = "https://mail.example.test/.well-known/jmap";
@@ -107,7 +108,7 @@ test("JMAP POST-only mailbox uses server query state and drains limited event pa
   let provider = create();
   inbox(mock);
   mock.call("Email/query", { ids: [], position: 0, queryState: "q0", canCalculateChanges: true }, (args) => {
-    assert.equal(args.limit, 0);
+    assert.equal(args.limit, 25);
     assert.deepEqual(args.filter, { inMailbox: "inbox1" });
     assert.deepEqual(args.sort, [{ property: "receivedAt", isAscending: false }]);
   });
@@ -176,7 +177,7 @@ test("JMAP discovers the primary mail account; the initial snapshot observes que
   });
   mock.call("Email/get", { list: [message("newest")], notFound: [] }, (args) => assert.deepEqual(args.ids, ["newest"]));
   mock.call("Email/get", { list: [message("newer")], notFound: [] }, (args) => assert.deepEqual(args.ids, ["newer"]));
-  const first = await provider.poll(undefined, 3, 2);
+  const first = await provider.poll(undefined, 3, 2, { syncMode: "auto", pollingWindow: 3 });
   assert.deepEqual(first.messages.map((item) => item.messageId), ["newest", "newer"]);
   assert.equal(first.hasMore, true);
   archive();
@@ -199,7 +200,7 @@ test("JMAP rejects malformed, wrong-mailbox, expired and oversized delta cursors
   await assert.rejects(() => other.poll(state, 0, 1), /Invalid JMAP cursor/);
 
   for (const [type, message] of [
-    ["cannotCalculateChanges", /invalid or expired/],
+    ["invalidArguments", /invalid or expired/],
     ["tooManyChanges", /change limit exceeded/],
   ] as const) {
     inbox(mock);
@@ -219,6 +220,111 @@ test("JMAP rejects malformed, wrong-mailbox, expired and oversized delta cursors
     added: Array.from({ length: 140 }, (_, index) => ({ id: `${index}-${"a".repeat(250)}`, index })),
   });
   await assert.rejects(() => provider.poll(state, 0, 1), /cursor exceeds the size limit/);
+  mock.done();
+});
+
+test("JMAP auto snapshots a window without backfill and drains new arrivals across restarts", async () => {
+  const mock = harness();
+  const poll = (cursor?: string, extra: Json = {}) => pollEvents({
+    kind: "jmap", mailbox: "INBOX", scope: "mail",
+    provider: new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher }),
+  }, { arguments: { provider: "jmap", initialFetchLimit: 0, pollingWindow: 3, ...extra }, cursor, maxEvents: 1 });
+  const head = (queryState: string, ids: string[]) => {
+    inbox(mock);
+    mock.call("Email/query", { ids, queryState, position: 0, canCalculateChanges: false }, args => {
+      assert.equal(args.limit, 3);
+      assert.deepEqual(args.filter, { inMailbox: "inbox1" });
+      assert.deepEqual(args.sort, [{ property: "receivedAt", isAscending: false }]);
+    });
+  };
+  await assert.rejects(poll(undefined, { syncMode: "invalid" }), /syncMode/);
+  await assert.rejects(poll(undefined, { pollingWindow: 101 }));
+  head("q0", ["old", "older", "oldest"]);
+  const baseline = await poll();
+  assert.deepEqual(baseline.events, []);
+  head("q1", ["newest", "new", "old"]);
+  mock.call("Email/get", { list: [message("newest")], notFound: [] });
+  const first = await poll(baseline.cursor!);
+  assert.equal(first.hasMore, true);
+  inbox(mock);
+  mock.call("Email/get", { list: [message("new")], notFound: [] });
+  const second = await poll(first.cursor!);
+  assert.equal(second.hasMore, false);
+  assert.deepEqual([...first.events, ...second.events].map(e => [e.data.messageId, (e.data as Json).sync_mode]),
+    [["newest", "polling_fallback"], ["new", "polling_fallback"]]);
+  assert.equal(JSON.parse(Buffer.from(second.cursor!, "base64url").toString()).state.seen.length, 3);
+  head("q1", ["newest", "new", "old"]);
+  const same = await poll(second.cursor!);
+  assert.deepEqual(same.events, []);
+  assert.equal(same.cursor, second.cursor);
+  head("q2", ["new", "old", "older"]);
+  const deletion = await poll(same.cursor!);
+  assert.deepEqual(deletion.events, []);
+  head("q3", ["new", "tied", "old"]);
+  mock.call("Email/get", { list: [message("tied")], notFound: [] });
+  const inserted = await poll(deletion.cursor!);
+  assert.deepEqual(inserted.events.map(e => e.data.messageId), ["tied"]);
+  head("q4", ["x", "y", "z"]);
+  mock.call("Email/get", { list: [message("x")], notFound: [] });
+  const burst = await poll(inserted.cursor!);
+  assert.deepEqual(burst.events.map(e => e.data.messageId), ["x"]);
+  assert.equal(burst.hasMore, true);
+  mock.done();
+});
+
+test("JMAP auto switches on cannotCalculateChanges only, remembering successful delta IDs", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+  inbox(mock);
+  mock.call("Email/query", { ids: ["a"], queryState: "q0", position: 0, canCalculateChanges: true });
+  const start = await provider.poll(undefined, 0, 1);
+  inbox(mock);
+  mock.call("Email/queryChanges", { oldQueryState: "q0", newQueryState: "q1", removed: [], added: [{ id: "b", index: 0 }] });
+  mock.call("Email/get", { list: [message("b")], notFound: [] });
+  const changes = await provider.poll(start.state, 0, 1);
+  assert.equal(changes.syncMode, undefined);
+  inbox(mock);
+  mock.call("Email/queryChanges", { type: "cannotCalculateChanges" }, undefined, "error");
+  mock.call("Email/query", { ids: ["c", "b", "a"], queryState: "q2", position: 0 });
+  mock.call("Email/get", { list: [message("c")], notFound: [] });
+  const fallback = await provider.poll(changes.state, 0, 1);
+  assert.equal(fallback.syncMode, "polling_fallback");
+  assert.deepEqual(fallback.messages.map(m => m.messageId), ["c"]);
+  assert.equal(fallback.hasMore, false);
+  await assert.rejects(provider.poll({ ...fallback.state, seen: ["bad"] }, 0, 1), /Invalid JMAP cursor/);
+  await assert.rejects(provider.poll(fallback.state, 0, 1, { syncMode: "changes", pollingWindow: 25 }), /Invalid JMAP cursor/);
+  inbox(mock);
+  mock.call("Email/queryChanges", { type: "cannotCalculateChanges" }, undefined, "error");
+  mock.call("Email/query", { ids: ["c", "b", "a"], queryState: "q2", position: 0 });
+  const legacy = { ...changes.state, seen: undefined, polling: undefined };
+  assert.deepEqual((await provider.poll(legacy, 0, 1)).messages, []);
+  mock.done();
+});
+
+test("JMAP changes stays strict and polling never requests queryChanges, even if supported", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+  const strict = { syncMode: "changes", pollingWindow: 2 } as const;
+  inbox(mock);
+  mock.call("Email/query", { ids: [], position: 0, queryState: "q", canCalculateChanges: false });
+  await assert.rejects(provider.poll(undefined, 0, 1, strict), /does not support incremental queries/);
+  inbox(mock);
+  mock.call("Email/query", { ids: [], position: 0, queryState: "q", canCalculateChanges: true },
+    args => assert.equal(args.limit, 0));
+  const baseline = await provider.poll(undefined, 0, 1, strict);
+  inbox(mock);
+  mock.call("Email/queryChanges", { type: "cannotCalculateChanges" }, undefined, "error");
+  await assert.rejects(provider.poll(baseline.state, 0, 1, strict), /invalid or expired/);
+  const forced = { syncMode: "polling", pollingWindow: 2 } as const;
+  inbox(mock);
+  mock.call("Email/query", { ids: ["a", "b"], position: 0, queryState: "q", canCalculateChanges: true });
+  mock.call("Email/get", { list: [message("a")], notFound: [] });
+  const first = await provider.poll(undefined, 1, 2, forced);
+  assert.equal(first.syncMode, "polling_fallback");
+  assert.deepEqual(first.messages.map(m => m.messageId), ["a"]);
+  inbox(mock);
+  mock.call("Email/query", { ids: ["a", "b"], position: 0, queryState: "q2", canCalculateChanges: true });
+  assert.deepEqual((await provider.poll(first.state, 1, 2, forced)).messages, []);
   mock.done();
 });
 

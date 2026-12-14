@@ -42,13 +42,41 @@ let the host deduplicate replay. The host must persist the opaque poll cursor
 and follow `hasMore` even when a page emits no events. For example, Graph walks
 delta pages to establish a baseline even with `initialFetchLimit: 0`.
 
-An invalid or expired upstream cursor fails explicitly rather than silently
-starting over. Reset the subscription deliberately after accounting for the
+Except for the JMAP fallback below, an invalid or expired upstream cursor fails
+explicitly. Reset the subscription deliberately after accounting for the
 gap and possible duplicate events during backfill. These cursors are not
 interchangeable with those of the legacy daemon. Mail moved into the monitored
 folder can be reported; a message deleted before it can be inspected may no
 longer be available. Graph relies on the server's `changeType=created` filter
 for full delta items, which do not identify their operation explicitly.
+
+### JMAP synchronization
+
+Set `syncMode` on the subscription:
+
+- `auto` (default) prefers `Email/queryChanges`. If `Email/query` does not
+  advertise `canCalculateChanges: true` or `Email/queryChanges` returns
+  `cannotCalculateChanges`, the cursor switches to polling and stays there.
+  Other errors, including `tooManyChanges`, still fail the poll.
+- `changes` requires incremental queries. Start a fresh subscription to
+  switch a polling cursor back to incremental sync.
+- `polling` always uses `Email/query`. Both forced and fallback polling mark
+  events with `data.sync_mode: "polling_fallback"`.
+
+`pollingWindow` (1–100, default 25) limits the newest IDs checked per poll
+and the ID fingerprints retained in the cursor. In `auto` and `polling`, the
+first query reads up to the larger of that window and `initialFetchLimit`,
+but only the latter controls backfill. Set `initialFetchLimit: 0` for a
+baseline without events. A legacy cursor with no saved IDs establishes a
+fresh baseline without backfill on fallback.
+
+Polling is best effort, not a change log. When `queryState` changes, it
+reports unseen IDs before the last known ID in descending `receivedAt` order.
+This avoids replaying older mail exposed by deletions, but can miss late
+arrivals after that boundary, bursts larger than the window, or messages
+removed between polls. If no IDs overlap, the entire new window is treated
+as arrivals and can include old mail. Use `changes` if such gaps or replays
+are unacceptable.
 
 ## Tools and grants
 

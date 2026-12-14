@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  type Attachment, type Json, type Message, type Page, type Provider,
+  type Attachment, type JmapSync, type Json, type Message, type Page, type Provider,
   PluginError, record, requestBytes, requestJson, secureUrl,
 } from "./provider";
 
@@ -25,6 +25,19 @@ interface Cursor {
   scope: string;
   queryState: string;
   pendingIds: string[];
+  polling?: boolean;
+  seen?: string[];
+}
+
+class CannotCalculateChanges extends PluginError {}
+
+// Bound the cost of retaining long IDs alongside unconsumed Email/get work.
+function fingerprint(key: string): string {
+  return createHash("sha256").update(key).digest("base64url").slice(0, 22);
+}
+
+function remember(ids: string[], previous: string[] | undefined, limit: number): string[] {
+  return [...new Set([...ids.map(fingerprint), ...(previous ?? [])])].slice(0, limit);
 }
 
 interface Part {
@@ -187,7 +200,10 @@ export class Jmap implements Provider {
     const result = record(entry[1]);
     if (entry[0] === "error") {
       if (method === "Email/queryChanges") {
-        if (result.type === "cannotCalculateChanges" || result.type === "invalidArguments") {
+        if (result.type === "cannotCalculateChanges") {
+          throw new CannotCalculateChanges("JMAP cursor is invalid or expired; reset the subscription explicitly.");
+        }
+        if (result.type === "invalidArguments") {
           throw new PluginError("JMAP cursor is invalid or expired; reset the subscription explicitly.");
         }
         if (result.type === "tooManyChanges") {
@@ -244,13 +260,16 @@ export class Jmap implements Provider {
     return item;
   }
 
-  async poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number): Promise<Page> {
+  async poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number,
+    { syncMode, pollingWindow }: JmapSync = { syncMode: "auto", pollingWindow: 25 }): Promise<Page> {
     if (!Number.isSafeInteger(maxEvents) || maxEvents <= 0 ||
+        !Number.isSafeInteger(pollingWindow) || pollingWindow < 1 || pollingWindow > 100 ||
         !Number.isSafeInteger(initialFetchLimit) || initialFetchLimit < 0 || initialFetchLimit > 100) {
       throw new PluginError("Invalid JMAP poll limits.");
     }
     // Validate the cursor's shape before dispatching requests, and its binding before use.
     const cursor = state === undefined ? undefined : this.readCursor(state);
+    if (cursor?.polling && syncMode === "changes") throw invalidCursor();
     const account = await this.getAccount();
     const mailboxId = await this.mailboxId(account);
     const scope = createHash("sha256").update(JSON.stringify([
@@ -260,36 +279,74 @@ export class Jmap implements Provider {
     const query = { filter: { inMailbox: mailboxId }, sort: SORT };
     let queryState: string;
     let ids: string[];
+    let polling = cursor?.polling;
+    let seen = cursor?.seen;
     if (!cursor) {
-      ({ queryState, ids } = await this.initialQuery(account, query, initialFetchLimit));
+      // Even with backfill disabled, auto needs an anchor if queryChanges later fails.
+      const strict = syncMode === "changes";
+      const limit = strict ? initialFetchLimit : Math.max(initialFetchLimit, pollingWindow);
+      const snapshot = await this.snapshot(account, query, limit, strict);
+      queryState = snapshot.queryState;
+      ids = snapshot.ids.slice(0, initialFetchLimit);
+      polling = syncMode === "polling" || !snapshot.incremental;
+      if (!strict) seen = remember(snapshot.ids, undefined, pollingWindow);
     } else if (cursor.pendingIds.length) {
       ({ queryState, pendingIds: ids } = cursor);
     } else {
-      const delta = await this.call(account, "Email/queryChanges", {
-        ...query, sinceQueryState: cursor.queryState, maxChanges: MAX_CHANGES,
-      });
-      if (delta.oldQueryState !== cursor.queryState || !isQueryState(delta.newQueryState)) throw invalidCursor();
-      queryState = delta.newQueryState;
-      const removed = array(delta.removed).map(id);
-      const added = array(delta.added).map(record).map((entry) => ({ id: id(entry.id), index: uint(entry.index) }));
-      if (removed.length + added.length > MAX_CHANGES ||
-          (queryState === cursor.queryState && (removed.length || added.length))) throw malformed();
-      // inMailbox is mutable. A removal+addition can be a reinsertion, not proof of
-      // a newly received message. Preserve additions for the host's stable event-ID dedup.
-      ids = added.sort((a, b) => a.index - b.index).map((item) => item.id);
-      if (new Set(ids).size !== ids.length) throw malformed();
+      let delta: Json | undefined;
+      if (!polling && syncMode !== "polling") {
+        try {
+          delta = await this.call(account, "Email/queryChanges", {
+            ...query, sinceQueryState: cursor.queryState, maxChanges: MAX_CHANGES,
+          });
+        } catch (error) {
+          if (syncMode !== "auto" || !(error instanceof CannotCalculateChanges)) throw error;
+        }
+      }
+      if (delta) {
+        if (delta.oldQueryState !== cursor.queryState || !isQueryState(delta.newQueryState)) throw invalidCursor();
+        queryState = delta.newQueryState;
+        const removed = array(delta.removed).map(id);
+        const added = array(delta.added).map(record).map((entry) => ({ id: id(entry.id), index: uint(entry.index) }));
+        if (removed.length + added.length > MAX_CHANGES ||
+            (queryState === cursor.queryState && (removed.length || added.length))) throw malformed();
+        // Preserve reinsertions for the host's stable event-ID dedup.
+        ids = added.sort((a, b) => a.index - b.index).map((item) => item.id);
+        if (new Set(ids).size !== ids.length) throw malformed();
+        if (syncMode === "auto" && (seen || ids.length)) seen = remember(ids, seen, pollingWindow);
+      } else {
+        polling = true;
+        const head = await this.snapshot(account, query, pollingWindow, false);
+        queryState = head.queryState;
+        ids = [];
+        // A legacy cursor without an anchor must establish a baseline, not replay
+        // the mailbox. Include insertions between known IDs (e.g. tied dates),
+        // but ignore a newly exposed tail after deletions.
+        if (seen && queryState !== cursor.queryState) {
+          const known = new Set(seen);
+          let boundary = head.ids.length;
+          for (let i = head.ids.length - 1; i >= 0; i--) {
+            if (known.has(fingerprint(head.ids[i]))) {
+              boundary = i;
+              break;
+            }
+          }
+          ids = head.ids.slice(0, boundary).filter(key => !known.has(fingerprint(key)));
+        }
+        seen = remember(head.ids, seen, pollingWindow);
+      }
     }
 
     // RFC 8620 queryChanges does not offer server-side partial pages. Keep the
     // unconsumed additions alongside newQueryState and drain them before querying again.
     // Email/get can mark messages deleted in the meantime as notFound.
     const pendingIds = ids.slice(maxEvents);
-    const next = { version: 1, scope, queryState, pendingIds };
+    const next = { version: 1, scope, queryState, pendingIds, polling, seen };
     if (Buffer.byteLength(JSON.stringify(next)) > MAX_CURSOR_STATE_BYTES) {
       throw new PluginError("JMAP cursor exceeds the size limit; reset the subscription explicitly.");
     }
     const messages = (await this.emails(account, ids.slice(0, maxEvents), SUMMARY_PROPERTIES)).map(summary);
-    return { messages, state: next, hasMore: pendingIds.length > 0 };
+    return { messages, state: next, hasMore: pendingIds.length > 0, syncMode: polling ? "polling_fallback" : undefined };
   }
 
   private readCursor(state: Json): Cursor {
@@ -298,18 +355,25 @@ export class Jmap implements Provider {
         !Array.isArray(state.pendingIds) || state.pendingIds.length > MAX_CHANGES ||
         Array.from(state.pendingIds).some((item) => !isId(item)) ||
         new Set(state.pendingIds).size !== state.pendingIds.length) throw invalidCursor();
-    return { version: 1, scope: state.scope, queryState: state.queryState, pendingIds: state.pendingIds };
+    const { polling, seen } = state;
+    if ((polling !== undefined && typeof polling !== "boolean") || (polling && !seen) ||
+        (seen !== undefined && (!Array.isArray(seen) || seen.length > 100 ||
+          seen.some(key => typeof key !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(key)) ||
+          new Set(seen).size !== seen.length))) throw invalidCursor();
+    return { version: 1, scope: state.scope, queryState: state.queryState, pendingIds: state.pendingIds, polling, seen };
   }
 
-  private async initialQuery(account: Account, query: Json, limit: number): Promise<{ queryState: string; ids: string[] }> {
+  private async snapshot(account: Account, query: Json, limit: number, strict: boolean) {
     const ids: string[] = [];
+    let incremental = true;
     let queryState: string | undefined;
     do {
       const requested = limit - ids.length;
       const result = await this.call(account, "Email/query", { ...query, limit: requested, position: ids.length });
-      if (result.canCalculateChanges !== true) throw new PluginError("JMAP mailbox does not support incremental queries.");
+      incremental &&= result.canCalculateChanges === true;
+      if (strict && !incremental) throw new PluginError("JMAP mailbox does not support incremental queries.");
       if (!isQueryState(result.queryState) || (queryState !== undefined && queryState !== result.queryState)) {
-        throw new PluginError("JMAP query changed during initial polling; retry the poll.");
+        throw new PluginError("JMAP query changed during polling; retry the poll.");
       }
       queryState = result.queryState;
       const position = uint(result.position);
@@ -321,7 +385,7 @@ export class Jmap implements Provider {
       if (new Set(ids).size !== ids.length) throw malformed();
       if (responseIds.length < effectiveLimit) break;
     } while (ids.length < limit);
-    return { queryState, ids };
+    return { queryState, ids, incremental };
   }
 
   async replySource(messageId: string) {

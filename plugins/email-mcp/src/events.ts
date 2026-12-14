@@ -23,6 +23,8 @@ export const descriptor = {
       endpoint: { type: "string", description: "Optional JMAP endpoint; must equal the host's configured URL." },
       mailbox: { type: "string", default: "INBOX", description: "If supplied, must equal the host's configured mailbox." },
       initialFetchLimit: { type: "integer", minimum: 0, maximum: 100, default: 25 },
+      syncMode: { enum: ["auto", "changes", "polling"], description: "JMAP only. Default auto falls back to bounded polling." },
+      pollingWindow: { type: "integer", minimum: 1, maximum: 100, description: "JMAP only. Head and seen-ID window (default 25)." },
       addressAllowlist: { type: "array", maxItems: 100, items: { type: "string" }, description: "Exact sender email addresses." },
       pollIntervalSecs: { type: "integer", minimum: 1, maximum: 3600, default: 60 },
     },
@@ -31,6 +33,7 @@ export const descriptor = {
     type: "object", required: ["messageId"],
     properties: {
       messageId: { type: "string" }, threadId: { type: "string" }, from: { type: "string" },
+      sync_mode: { enum: ["polling_fallback"] },
       to: { type: "array", items: { type: "string" } }, cc: { type: "array", items: { type: "string" } },
       subject: { type: "string" }, date: { type: "string" }, snippet: { type: "string" },
       attachments: { type: "array", items: {
@@ -112,6 +115,14 @@ export async function pollEvents(box: Mailbox, params: Json, now = Date.now()) {
     throw new InvalidParams("Subscription must match the host-configured email provider, mailbox and endpoint.");
   }
   const initial = int(args.initialFetchLimit, 25, 0, 100);
+  if (box.kind !== "jmap" && (args.syncMode !== undefined || args.pollingWindow !== undefined)) {
+    throw new InvalidParams("syncMode and pollingWindow require JMAP.");
+  }
+  const syncMode = args.syncMode === undefined ? "auto" : args.syncMode;
+  if (syncMode !== "auto" && syncMode !== "changes" && syncMode !== "polling") {
+    throw new InvalidParams("Invalid JMAP syncMode.");
+  }
+  const pollingWindow = int(args.pollingWindow, 25, 1, 100);
   const nextPollMs = int(args.pollIntervalSecs, 60, 1, 3600) * 1000;
   const maxEvents = Math.min(int(params.maxEvents, 100, 0, Number.MAX_SAFE_INTEGER), 100);
   const maxAgeMs = int(params.maxAgeMs, Number.MAX_SAFE_INTEGER, 0, Number.MAX_SAFE_INTEGER);
@@ -124,7 +135,8 @@ export async function pollEvents(box: Mailbox, params: Json, now = Date.now()) {
   const scope = digest(JSON.stringify([box.scope, allow]));
   const previous = checkpoint(params.cursor, scope);
   if (maxEvents === 0) return { resultType: "complete", events: [], cursor: typeof params.cursor === "string" ? params.cursor : null, hasMore: false, nextPollMs };
-  const page = await box.provider.poll(previous, initial, maxEvents);
+  const page = await box.provider.poll(previous, initial, maxEvents,
+    box.kind === "jmap" ? { syncMode, pollingWindow } : undefined);
   if (page.messages.length > maxEvents) throw new PluginError("Email provider exceeded the poll event limit.");
   const cursor = Buffer.from(JSON.stringify({ v: 1, scope, state: page.state })).toString("base64url");
   if (cursor.length > CURSOR_LIMIT || (page.hasMore && cursor === params.cursor && !page.messages.length)) {
@@ -141,7 +153,7 @@ export async function pollEvents(box: Mailbox, params: Json, now = Date.now()) {
     return [{
       name: NAME, eventId: `email:${box.kind}:${digest(JSON.stringify([box.scope, data.messageId]))}`,
       timestamp: data.date ?? new Date(now).toISOString(),
-      data,
+      data: page.syncMode ? { ...data, sync_mode: page.syncMode } : data,
       _meta: { "io.holon.inbox": {
         subject: data.subject || "New email",
         groupKey: `email:${digest(JSON.stringify([box.scope, data.threadId ?? data.messageId]))}`,
