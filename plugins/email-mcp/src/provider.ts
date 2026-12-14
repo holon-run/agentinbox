@@ -23,10 +23,16 @@ export interface Page {
   messages: Message[];
   state: Json;
   hasMore?: boolean;
+  syncMode?: "polling_fallback";
+}
+
+export interface JmapSync {
+  syncMode: "auto" | "changes" | "polling";
+  pollingWindow: number;
 }
 
 export interface Provider {
-  poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number): Promise<Page>;
+  poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number, sync?: JmapSync): Promise<Page>;
   replySource?(messageId: string): Promise<{ headers: unknown; subject?: string }>;
   inspect(messageId: string): Promise<Message>;
   body(messageId: string, format: "text" | "html"): Promise<string>;
