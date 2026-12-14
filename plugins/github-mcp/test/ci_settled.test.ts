@@ -236,6 +236,106 @@ test("poll: all green with derived expected set emits one settled event", async 
   assert.deepEqual(third.events, []);
 });
 
+// #338: two workflows only run on paths changed by other PRs.
+const history = [77, 78, 79, 80].map((workflow_id) => workflowRun({ workflow_id, id: 9000 + workflow_id }));
+const green = history.slice(0, 2);
+
+function pollHistory(
+  cursor: string | null,
+  seconds: number,
+  runs = green,
+  args: Record<string, unknown> = {},
+  pull = pullRequest(),
+) {
+  const api = createFakeApi([
+    pullRoute(pull), runsRoute(runs), repoRunsRoute(history),
+  ], () => new Date(Date.parse("2026-12-02T10:06:00Z") + seconds * 1000));
+  return pollChecksSettled(api, { repo: REPO, number: 55, ...args }, cursor, {});
+}
+
+test("poll: a stable green subset of historical workflows settles once before merge", async () => {
+  const baseline = await pollHistory(null, 0, [green[0], { ...green[1], status: "in_progress", conclusion: null }]);
+  assert.equal(baseline.events[0].data.phase, "baseline");
+  assert.deepEqual(baseline.events[0].data.expectedWorkflowIds, [77, 78, 79, 80]);
+  const first = await pollHistory(baseline.cursor, 60);
+  assert.deepEqual(first.events, []);
+  const early = await pollHistory(first.cursor, 89);
+  assert.deepEqual(early.events, []);
+  const settled = await pollHistory(early.cursor, 90, [...green].reverse());
+  assert.equal(settled.events.length, 1);
+  const [event] = settled.events;
+  assert.equal(event.data.phase, "settled");
+  assert.equal(event.data.complete, true);
+  assert.equal(event.data.expectedSetKnown, false);
+  assert.equal(event.data.expectedWorkflowIds, null);
+  assert.deepEqual(event.data.counts, { total: 2, passed: 2, failed: 0, pending: 0 });
+  assert.match(String(event.data.reason), /all observed runs/);
+  assert.match(String(event.data.summary), /observed set only/);
+  assert.equal(event._meta?.["io.holon.inbox"]?.wakeClass, "immediate");
+  const repeat = await pollHistory(settled.cursor, 4000);
+  assert.deepEqual(repeat.events, []);
+  const merged = await pollHistory(repeat.cursor, 4030, green, {}, pullRequest({ state: "closed", merged: true }));
+  assert.deepEqual(merged.events.map((e) => e.data.phase), ["terminal"]);
+  assert.equal(merged.events[0]._meta?.["io.holon.inbox"]?.lifecycle?.terminal, true);
+});
+
+test("poll: explicit missing IDs still block stable green runs and time out once", async () => {
+  const args = { expectedWorkflowIds: [77, 78, 79, 80] };
+  const first = await pollHistory(null, 0, green, args);
+  const second = await pollHistory(first.cursor, 60, green, args);
+  assert.deepEqual(second.events, []);
+  const timeout = await pollHistory(second.cursor, 4000, green, args);
+  assert.equal(timeout.events[0].data.phase, "incomplete");
+  assert.match(String(timeout.events[0].data.summary), /missing workflows: 79, 80/);
+  assert.deepEqual((await pollHistory(timeout.cursor, 4100, green, args)).events, []);
+});
+
+test("poll: late pending evidence blocks fallback even if temporarily absent; full coverage settles immediately", async () => {
+  const first = await pollHistory(null, 0);
+  assert.equal(first.events[0].data.phase, "baseline");
+  const pending = [...green, { ...history[2], status: "queued", conclusion: null }];
+  const late = await pollHistory(first.cursor, 30, pending);
+  assert.deepEqual(late.events, []);
+  const partial = await pollHistory(late.cursor, 60);
+  assert.deepEqual(partial.events, []);
+  const repeat = await pollHistory(partial.cursor, 90);
+  assert.deepEqual(repeat.events, []);
+  const full = await pollHistory(repeat.cursor, 120, history);
+  assert.equal(full.events[0].data.phase, "settled");
+  assert.equal(full.events[0].data.expectedSetKnown, true);
+  assert.deepEqual(full.events[0].data.expectedWorkflowIds, [77, 78, 79, 80]);
+});
+
+test("poll: late failure after observed success notifies; each retry needs fresh stable evidence", async () => {
+  const first = await pollHistory(null, 0);
+  const settled = await pollHistory(first.cursor, 30);
+  const failed = [...green, { ...history[2], conclusion: "failure" }];
+  const failure = await pollHistory(settled.cursor, 60, failed);
+  assert.equal(failure.events[0].data.phase, "first_failure");
+  const repeat = await pollHistory(failure.cursor, 90, failed);
+  assert.deepEqual(repeat.events, []);
+  const retry = await pollHistory(repeat.cursor, 120, [...green, { ...history[2], run_attempt: 2 }]);
+  assert.deepEqual(retry.events, []);
+  const retried = [...green, { ...history[2], run_attempt: 3 }];
+  const next = await pollHistory(retry.cursor, 150, retried);
+  assert.deepEqual(next.events, []);
+  const recovered = await pollHistory(next.cursor, 180, retried);
+  assert.equal(recovered.events[0].data.phase, "settled");
+  assert.equal(recovered.events[0].data.expectedSetKnown, false);
+  assert.notEqual(recovered.events[0].eventId, settled.events[0].eventId);
+});
+
+test("poll: an incomplete inferred set with non-successful runs cannot fall back", async () => {
+  for (const conclusion of ["skipped", "cancelled", "neutral", null]) {
+    const runs = [green[0], { ...green[1], conclusion }];
+    const first = await pollHistory(null, 0, runs);
+    const second = await pollHistory(first.cursor, 60, runs);
+    assert.deepEqual(second.events, []);
+    const timeout = await pollHistory(second.cursor, 4000, runs);
+    assert.equal(timeout.events[0].data.phase, "incomplete");
+  }
+});
+
 test("poll: failure emits first_failure event with failed workflow details", async () => {
   const cursor = Buffer.from(
     JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),

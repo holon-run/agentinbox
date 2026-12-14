@@ -216,6 +216,22 @@ debounce wakeups, `groupKey` for digest grouping, and `lifecycle.terminal` to
 retire task-scoped subscriptions. These are hints: the plugin has no opinion
 on wake scheduling or agent routing.
 
+### PR checks and conditional workflows
+
+For `github.pr.checks_settled`, explicit `expectedWorkflowIds` are a hard
+barrier. Without them, the plugin learns workflow IDs by trigger event.
+History can include path-filtered workflows that never start on this PR.
+If only historical IDs are missing, the plugin waits for the same nonempty,
+all-success run evidence across polls at least 30 seconds apart. A new run,
+attempt, or head restarts that wait. A workflow already seen on this head
+does not become optional if it disappears from a later listing.
+
+The resulting `settled` event reports **observed set only** (`complete: true`,
+`expectedSetKnown: false`, `expectedWorkflowIds: null`). It counts only runs
+actually observed, not missing IDs. This does not certify required checks or
+mergeability. Late runs can still report failures or a new result. When all
+expected workflows are present, normal completion needs no grace period.
+
 ### Per-subscription PR wake hints
 
 When subscribing to **both** `github.pr.activity` and `github.pr.checks_settled`
