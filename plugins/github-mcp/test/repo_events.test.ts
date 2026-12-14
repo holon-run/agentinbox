@@ -121,6 +121,26 @@ test("review comment events map to the review_comments family and carry commentI
   assert.equal(meta.wakeClass, "windowed");
 });
 
+test("#334: only PullRequestEvent.merged implies a merge when the flag is missing", () => {
+  for (const [type, action, flags, expected] of [
+    ["PullRequestEvent", "merged", {}, true],
+    ["PullRequestEvent", "merged", { merged: false }, false],
+    ["PullRequestEvent", "closed", {}, false],
+    ["PullRequestEvent", "closed", { merged: false }, false],
+    ["PullRequestEvent", "closed", { merged: true }, true],
+    ["PullRequestReviewEvent", "merged", {}, false],
+  ] as const) {
+    const item = normalizeRepoEventItem(REPO, repoEvent("23362235323", {
+      type,
+      payload: { action, pull_request: { number: 5340, ...flags } },
+    }), {});
+    assert.ok(item);
+    assert.equal(item.eventId, `github:${REPO}:event:23362235323`);
+    assert.equal(item.data.action, action);
+    assert.equal(item.data.merged, expected, `${type}.${action} ${JSON.stringify(flags)}`);
+  }
+});
+
 test("PullRequestEvent.closed is immediate and lifecycle-terminal", async () => {
   const cursor = Buffer.from(
     JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "300", pullsWatermark: "2026-12-02T11:00:00Z" }),
