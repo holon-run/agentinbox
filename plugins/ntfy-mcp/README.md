@@ -50,7 +50,7 @@ Subscribe with these `arguments`:
 | Argument | Behavior |
 | --- | --- |
 | `topic` | Required. Must be one of `NTFY_TOPICS`. |
-| `initialFetchLimit` | Number of recent cached notifications replayed on a new subscription, default `10` (max `100`, and never more than the poll's `maxEvents`). `0` starts at the topic tip without replay. The first poll reads the topic cache once; the server caps a replay at 10 MB and sets `X-Messages-Truncated` when older messages were dropped. A truncated first replay only produces an advisory gap when the retained window is smaller than `initialFetchLimit`; the newest requested notifications are always complete. |
+| `initialFetchLimit` | Number of recent cached notifications replayed on a new subscription, default `10` (max `100`, and never more than the poll's `maxEvents`). `0` starts at the topic tip without replay. The first poll reads the topic cache once; the server caps a replay at 10 MB and sets `X-Messages-Truncated` when older messages were dropped. A truncated first replay only produces an advisory gap when the retained window is smaller than the number of notifications the poll is asked to replay (`min(initialFetchLimit, maxEvents)`); the requested baseline is always delivered, and the advisory never takes the place of a notification inside it. |
 | `minPriority` | Optional 1-5 minimum effective priority; ntfy's default priority is 3. Filtered messages still advance the cursor. |
 | `pollIntervalSecs` | Cadence hint, default `30` (1-3600). `nextPollMs` is `0` while a backlog is being drained. |
 

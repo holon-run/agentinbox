@@ -160,9 +160,11 @@ export async function pollNtfyEvents(
     const messages = ordered.filter((entry) => entry.message.event === "message").map((entry) => entry.message);
     const baselineLimit = Math.min(initialFetchLimit, maxEvents);
     const baseline = messages.slice(Math.max(0, messages.length - baselineLimit));
-    // A truncated cache replay only hides something the caller asked for when the
-    // retained window is smaller than the requested baseline.
-    const initialGap = replay.truncated && baselineLimit > 0 && messages.length < initialFetchLimit;
+    // The replay window this poll is asked to consume is capped by maxEvents, so
+    // a truncated cache only hides something requested when the retained window
+    // is smaller than that window. Never let the advisory consume the budget of
+    // a notification that is still inside the requested baseline.
+    const initialGap = replay.truncated && baselineLimit > 0 && messages.length < baselineLimit;
     const budget = Math.max(0, maxEvents - (initialGap ? 1 : 0));
     const deliverable = baseline.filter((message) => withinFilters(message, minPriority, maxAgeMs, now));
     const delivered = budget > 0 ? deliverable.slice(-budget).map((message) => messageEvent(message, scope)) : [];

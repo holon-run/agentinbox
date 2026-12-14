@@ -331,14 +331,35 @@ test("a truncated first poll reports a gap only when the baseline is incomplete"
 
   const capped = await pollNtfyEvents(incomplete.api, config(), { arguments: { topic: "alerts", initialFetchLimit: 10 }, maxEvents: 2 }, NOW);
   assert.equal(capped.events.length, 2);
-  assert.equal(capped.events[0].data.possibleGap, true);
-  assert.equal(capped.events[1].data.messageId, "bb");
+  assert.equal(capped.events.some((event) => event.data.possibleGap === true), false);
+  assert.deepEqual(capped.events.map((event) => event.data.messageId), ["aa", "bb"]);
+  assert.deepEqual(decode(capped.cursor).anchor, { id: "bb", time: 101 });
 
   const complete = transport([
     { match: (url) => sinceOf(url) === "all", respond: () => replay([message("aa", TIP), message("bb", TIP)], { truncated: true }) },
   ]);
   const second = await pollNtfyEvents(complete.api, config(), { arguments: { topic: "alerts", initialFetchLimit: 2 } }, NOW);
   assert.deepEqual(second.events.map((event) => event.data.messageId), ["aa", "bb"]);
+});
+
+test("a truncated first poll with maxEvents 1 delivers the newest baseline before any advisory", async () => {
+  const fake = transport([
+    { match: (url) => sinceOf(url) === "all", respond: () => replay([message("aa", 100), message("bb", 101)], { truncated: true }) },
+    { match: () => true, respond: () => replay([message("aa", 100), message("bb", 101)], { truncated: true }) },
+  ]);
+  const first = await pollNtfyEvents(fake.api, config(), { arguments: { topic: "alerts", initialFetchLimit: 10 }, maxEvents: 1 }, NOW);
+  assert.deepEqual(first.events.map((event) => event.data.messageId), ["bb"]);
+  assert.equal(first.events.some((event) => event.data.possibleGap === true), false);
+  assert.deepEqual(decode(first.cursor).anchor, { id: "bb", time: 101 });
+  assert.equal(first.hasMore, false);
+
+  const second = await pollNtfyEvents(fake.api, config(), { arguments: { topic: "alerts", initialFetchLimit: 10 }, cursor: first.cursor, maxEvents: 1 }, NOW);
+  assert.deepEqual(second.events.map((event) => event.data.reason), ["replay_truncated"]);
+  assert.equal(second.events.some((event) => event.data.messageId === "bb"), false);
+
+  const third = await pollNtfyEvents(fake.api, config(), { arguments: { topic: "alerts", initialFetchLimit: 10 }, cursor: second.cursor, maxEvents: 1 }, NOW);
+  assert.deepEqual(third.events, []);
+  assert.equal(third.cursor, second.cursor);
 });
 
 test("the descriptor payload schema validates message and gap payloads exclusively", async () => {
