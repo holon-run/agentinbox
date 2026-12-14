@@ -478,6 +478,24 @@ test("IssueCommentEvent on a PR conversation classifies as PR activity", () => {
   assert.equal(meta!.subject, "repo:example/playground:pr:87");
   assert.equal(meta!.groupKey, "repo:example/playground:pr:87:comments");
   assert.equal(meta!.wakeClass, "windowed");
+  assert.equal(meta!.summary, "alice created a comment on PR #87: pr title");
+});
+
+test("#336: comment and review actions describe their object, not the parent lifecycle", () => {
+  const issue = { number: 42, title: "sample" };
+  const pull_request = { number: 55 };
+  for (const [type, payload, expected] of [
+    ["IssueCommentEvent", { action: "edited", issue }, "alice edited a comment on issue #42: sample"],
+    ["IssueCommentEvent", { action: "deleted", issue }, "alice deleted a comment on issue #42: sample"],
+    ["PullRequestReviewCommentEvent", { action: "deleted", pull_request }, "alice deleted an inline comment on PR #55"],
+    ["PullRequestReviewEvent", { action: "dismissed", pull_request }, "alice dismissed a review on PR #55"],
+    ["PullRequestReviewCommentEvent", { action: "created" }, "alice created an inline comment"],
+    ["IssuesEvent", { action: "edited", issue }, "alice edited issue #42: sample"],
+    ["PullRequestEvent", { action: "opened", pull_request }, "alice opened PR #55"],
+  ] as const) {
+    const item = normalizeRepoEventItem(REPO, repoEvent("1", { type, payload }), {});
+    assert.equal(item?._meta?.["io.holon.inbox"]?.summary, expected);
+  }
 });
 
 test("maxAgeMs filters stale events", async () => {

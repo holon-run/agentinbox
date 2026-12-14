@@ -392,7 +392,7 @@ function repoEventInboxMeta(
       : `repo:${repoRef}:issue:${number}`
     : `repo:${repoRef}`;
   const meta: HolonInboxMeta = { subject };
-  const summary = buildEventSummary(author, action, isPullRequest, number, title);
+  const summary = buildEventSummary(author, eventType, action, isPullRequest, number, title);
   if (summary) {
     meta.summary = summary;
   }
@@ -422,6 +422,7 @@ function repoEventInboxMeta(
 
 function buildEventSummary(
   author: string | null,
+  eventType: string,
   action: string,
   isPullRequest: boolean,
   number: number | undefined,
@@ -432,7 +433,17 @@ function buildEventSummary(
     parts.push(author);
   }
   parts.push(action);
+  const actionObject = eventType === "IssueCommentEvent" ? "a comment"
+    : eventType === "PullRequestReviewCommentEvent" ? "an inline comment"
+    : eventType === "PullRequestReviewEvent" ? "a review"
+    : null;
+  if (actionObject) {
+    parts.push(actionObject);
+  }
   if (number !== undefined) {
+    if (actionObject) {
+      parts.push("on");
+    }
     parts.push(isPullRequest ? `PR #${number}` : `issue #${number}`);
   }
   const summary = parts.join(" ");

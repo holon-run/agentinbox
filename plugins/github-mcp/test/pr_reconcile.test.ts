@@ -70,6 +70,23 @@ function pushes(count: number) {
     repoEvent(String(1000 + n), { type: "PushEvent", created_at: created, payload: {} }));
 }
 
+test("#336: REST recovery distinguishes conversation, review and inline comment summaries", async () => {
+  const f = fixture();
+  const baseline = await f.poll(null);
+  f.state.now = created;
+  f.state.comments = [{ id: 7691945324, user: { login: "jolestar" }, created_at: created }];
+  f.state.reviews = [{ id: 8, state: "APPROVED", submitted_at: created }];
+  f.state.inline = [{ id: 9, created_at: created }];
+  const { events } = await f.poll(baseline.cursor);
+  assert.deepEqual(events.map((event) => event._meta?.["io.holon.inbox"]?.summary), [
+    "jolestar created a comment on PR #55",
+    "submitted a review on PR #55",
+    "created an inline comment on PR #55",
+  ]);
+  assert.equal(events[0].data.commentId, 7691945324);
+  assert.equal(events[0]._meta?.["io.holon.inbox"]?.groupKey, `repo:${REPO}:pr:55:comments`);
+});
+
 test("#314: a raw review comment at position 300 is delivered and not duplicated by REST", async () => {
   const f = fixture();
   const baseline = await f.poll(null);
