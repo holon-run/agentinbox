@@ -57,24 +57,37 @@ export const descriptor: EventDescriptor = {
     properties: inputProperties,
   },
   payloadSchema: {
-    type: "object",
-    required: ["messageId", "topic", "time"],
-    properties: {
-      messageId: { type: "string" },
-      topic: { type: "string" },
-      time: { type: "string" },
-      title: { type: "string" },
-      message: { type: "string" },
-      priority: { type: "integer" },
-      tags: { type: "array", items: { type: "string" } },
-      click: { type: "string" },
-      icon: { type: "string" },
-      contentType: { type: "string" },
-      encoding: { type: "string" },
-      attachment: { type: "object" },
-      possibleGap: { type: "boolean" },
-      reason: { type: "string" },
-    },
+    oneOf: [
+      {
+        type: "object",
+        required: ["messageId", "topic", "time"],
+        additionalProperties: false,
+        properties: {
+          messageId: { type: "string", minLength: 1 },
+          topic: { type: "string", minLength: 1 },
+          time: { type: "string", minLength: 1 },
+          title: { type: "string" },
+          message: { type: "string" },
+          priority: { type: "integer" },
+          tags: { type: "array", items: { type: "string" } },
+          click: { type: "string" },
+          icon: { type: "string" },
+          contentType: { type: "string" },
+          encoding: { type: "string" },
+          attachment: { type: "object" },
+        },
+      },
+      {
+        type: "object",
+        required: ["topic", "possibleGap", "reason"],
+        additionalProperties: false,
+        properties: {
+          topic: { type: "string", minLength: 1 },
+          possibleGap: { const: true },
+          reason: { type: "string", minLength: 1 },
+        },
+      },
+    ],
   },
 };
 
@@ -88,6 +101,7 @@ interface CursorState {
   scope: string;
   anchor: Anchor;
   seen: Array<[string, number]>;
+  gap?: string;
 }
 
 export interface PollOptions {
@@ -142,53 +156,98 @@ export async function pollNtfyEvents(
     .sort((a, b) => a.message.time - b.message.time || a.index - b.index);
 
   if (initial) {
-    const state: CursorState = {
-      v: 1,
-      scope,
-      anchor: ordered.length ? anchorOf(ordered[ordered.length - 1].message) : { id: null, time: Math.floor(now / 1000) },
-      seen: [],
-    };
+    const anchor = ordered.length ? anchorOf(ordered[ordered.length - 1].message) : { id: null, time: Math.floor(now / 1000) };
     const messages = ordered.filter((entry) => entry.message.event === "message").map((entry) => entry.message);
     const baselineLimit = Math.min(initialFetchLimit, maxEvents);
     const baseline = messages.slice(Math.max(0, messages.length - baselineLimit));
-    const events = baseline.flatMap((message) => {
-      if (!withinFilters(message, minPriority, maxAgeMs, now)) return [];
-      return [messageEvent(message, scope)];
-    });
-    state.seen = newestSeen([...ordered.map((entry) => entry.message)]);
+    // A truncated cache replay only hides something the caller asked for when the
+    // retained window is smaller than the requested baseline.
+    const initialGap = replay.truncated && baselineLimit > 0 && messages.length < initialFetchLimit;
+    const budget = Math.max(0, maxEvents - (initialGap ? 1 : 0));
+    const deliverable = baseline.filter((message) => withinFilters(message, minPriority, maxAgeMs, now));
+    const delivered = budget > 0 ? deliverable.slice(-budget).map((message) => messageEvent(message, scope)) : [];
+    const events: PluginEvent[] = [
+      ...(initialGap ? [gapEvent(topic, scope, "initial_replay_truncated", anchor, now)] : []),
+      ...delivered,
+    ].slice(0, maxEvents);
+    const state: CursorState = {
+      v: 1,
+      scope,
+      anchor,
+      seen: newestSeen(ordered.map((entry) => entry.message)),
+    };
     return { events, cursor: encodeCursor(state), hasMore: false, nextPollMs };
   }
 
-  const state = previous;
+  const state: CursorState = {
+    v: 1,
+    scope,
+    anchor: { ...previous.anchor },
+    seen: previous.seen.map(([id, time]) => [id, time] as [string, number]),
+    ...(previous.gap !== undefined ? { gap: previous.gap } : {}),
+  };
   const seen = new Map<string, number>(state.seen);
   const events: PluginEvent[] = [];
+  let advanced = false;
+
+  // Resume strictly after the last consumed record by locating the anchor in the
+  // replay. `since=<id>` is a request hint, not a contract every server honors,
+  // so same-second pagination must not depend on the size of the `seen` ring.
+  const anchorIndex = state.anchor.id === null
+    ? -1
+    : ordered.findIndex((entry) => entry.message.id === state.anchor.id);
   const gapReason = replay.truncated
     ? "replay_truncated"
-    : ordered.some((entry) => entry.message.time < state.anchor.time)
+    : state.anchor.id !== null && anchorIndex < 0 && ordered.some((entry) => entry.message.time < state.anchor.time)
       ? "anchor_expired"
       : undefined;
-  if (gapReason) events.push(gapEvent(topic, scope, gapReason, state.anchor, now));
 
-  let emitted = 0;
+  if (gapReason === undefined) {
+    if (state.gap !== undefined) {
+      delete state.gap;
+      advanced = true;
+    }
+  } else if (state.gap !== gapReason) {
+    // Advisory gaps share the maxEvents budget and are reported once per
+    // contiguous episode; the cursor remembers the reason already surfaced.
+    events.push(gapEvent(topic, scope, gapReason, state.anchor, now));
+    state.gap = gapReason;
+    advanced = true;
+  }
+
+  let emitted = events.length;
   let cut = false;
-  for (let index = 0; index < ordered.length; index += 1) {
-    const message = ordered[index].message;
-    if (message.time < state.anchor.time) continue;
-    if (message.time === state.anchor.time && seen.has(message.id)) continue;
+  const start = anchorIndex >= 0
+    ? anchorIndex + 1
+    : ordered.findIndex(
+        (entry) => entry.message.time > state.anchor.time || (entry.message.time === state.anchor.time && !seen.has(entry.message.id)),
+      );
+  for (let index = start < 0 ? ordered.length : start; index < ordered.length; index += 1) {
     if (emitted >= maxEvents) {
       cut = true;
       break;
     }
+    const message = ordered[index].message;
+    if (message.time < state.anchor.time) continue;
+    if (message.time === state.anchor.time && seen.has(message.id)) continue;
     markSeen(seen, message);
     state.anchor = anchorOf(message);
+    advanced = true;
     if (message.event !== "message") continue;
     if (!withinFilters(message, minPriority, maxAgeMs, now)) continue;
     events.push(messageEvent(message, scope));
     emitted += 1;
   }
 
-  const progressed = state.anchor !== previous.anchor || events.length > 0 || seen.size !== previous.seen.length;
-  const cursor = progressed ? encodeCursor({ ...state, seen: [...seen.entries()] }) : options.cursor ?? null;
+  const cursor = advanced
+    ? encodeCursor({
+        v: 1,
+        scope,
+        anchor: state.anchor,
+        seen: [...seen.entries()],
+        ...(state.gap !== undefined ? { gap: state.gap } : {}),
+      })
+    : options.cursor ?? null;
   return { events, cursor, hasMore: cut, nextPollMs: cut ? 0 : nextPollMs };
 }
 
@@ -294,6 +353,8 @@ function decodeCursor(raw: string | null | undefined, scope: string): CursorStat
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
     const record = value as Record<string, unknown>;
     const anchor = record.anchor as Record<string, unknown> | undefined;
+    const gap = record.gap;
+    if (gap !== undefined && (typeof gap !== "string" || gap.length < 1 || gap.length > 32)) throw new Error();
     if (record.v !== 1 || record.scope !== scope || !anchor ||
         !(anchor.id === null || (typeof anchor.id === "string" && anchor.id.length <= 128 && !/[\p{Cc}]/u.test(anchor.id))) ||
         typeof anchor.time !== "number" || !Number.isSafeInteger(anchor.time) || anchor.time < 0 ||
@@ -308,6 +369,7 @@ function decodeCursor(raw: string | null | undefined, scope: string): CursorStat
       scope,
       anchor: { id: anchor.id as string | null, time: anchor.time as number },
       seen: record.seen as Array<[string, number]>,
+      ...(typeof gap === "string" ? { gap } : {}),
     };
   } catch {
     throw new PluginRpcError(JsonRpcError.InvalidParams, "ntfy cursor is invalid or belongs to a different instance or topic.");

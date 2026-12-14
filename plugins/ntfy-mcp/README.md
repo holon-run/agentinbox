@@ -50,7 +50,7 @@ Subscribe with these `arguments`:
 | Argument | Behavior |
 | --- | --- |
 | `topic` | Required. Must be one of `NTFY_TOPICS`. |
-| `initialFetchLimit` | Number of recent cached notifications replayed on a new subscription, default `10` (max `100`, and never more than the poll's `maxEvents`). `0` starts at the topic tip without replay. The first poll reads the topic cache once; the server caps a replay at 10 MB and sets `X-Messages-Truncated` when older messages were dropped. |
+| `initialFetchLimit` | Number of recent cached notifications replayed on a new subscription, default `10` (max `100`, and never more than the poll's `maxEvents`). `0` starts at the topic tip without replay. The first poll reads the topic cache once; the server caps a replay at 10 MB and sets `X-Messages-Truncated` when older messages were dropped. A truncated first replay only produces an advisory gap when the retained window is smaller than `initialFetchLimit`; the newest requested notifications are always complete. |
 | `minPriority` | Optional 1-5 minimum effective priority; ntfy's default priority is 3. Filtered messages still advance the cursor. |
 | `pollIntervalSecs` | Cadence hint, default `30` (1-3600). `nextPollMs` is `0` while a backlog is being drained. |
 
@@ -61,21 +61,36 @@ cannot be replayed against another topic or server.
 ### Duplicates, gaps, and retention limits
 
 ntfy resolves `since=<message-id>` by that message's second-resolution
-timestamp, so a poll can replay messages from the same second. The plugin keeps
-a bounded recent-ID ring in the cursor and does not deliver those again. If a
-same-second burst exceeds the ring, the host's own event deduplication ledger
-still drops the repeated `eventId`.
+timestamp, so a poll can replay messages from the same second. The plugin
+resumes by locating the last consumed message ID inside the replay and
+continuing strictly after it, so the cursor advances through a same-second
+backlog of any size without relying on the size of a dedupe ring. A bounded
+recent-ID ring stays in the cursor as a secondary guard for the case where the
+anchor itself is no longer part of the replay (for example after cache
+eviction), and the host's event deduplication ledger still drops repeated
+`eventId` values.
 
 With `initialFetchLimit: 0` (`since=latest`), the server returns only the tip,
 so an immediately preceding notification from the same second can surface once
 on the next poll. It was never delivered before, so the host accepts it as new.
 
-When a replay is truncated (`X-Messages-Truncated: 1`) or the response contains
-messages older than the current anchor, the poll emits an advisory
-`ntfy.message.received` event with `data.possibleGap: true` and
-`data.reason` (`replay_truncated` or `anchor_expired`). Its wake hint is
-`record_only`; it reports possible loss but never proves that a specific message
-was lost.
+When a replay is truncated (`X-Messages-Truncated: 1`) or the anchor is missing
+from the replay while older messages are still returned, the poll emits an
+advisory `ntfy.message.received` event with `data.possibleGap: true` and
+`data.reason` (`replay_truncated`, `anchor_expired`, or
+`initial_replay_truncated`). Its wake hint is `record_only`; it reports possible
+loss but never proves that a specific message was lost. The advisory counts
+against the poll's `maxEvents` budget and is reported once per contiguous
+episode: the cursor remembers the surfaced reason, so a page that only has room
+for the advisory is followed by pages that deliver the backlog rather than
+repeating the advisory. The marker clears on the next complete replay.
+
+The advisory payload is not a notification: it carries `topic`,
+`possibleGap: true`, and `reason`, while a normal message carries `messageId`,
+`topic`, and `time`. The advertised `payloadSchema` is a `oneOf` over those two
+shapes, and both variants are exclusive (`additionalProperties: false`), so a
+consumer validating against the descriptor accepts exactly the documented
+outputs.
 
 Delivery is at-least-once within the server's message-cache retention. ntfy's
 default cache window is hours, not days; an agent that stays offline longer
