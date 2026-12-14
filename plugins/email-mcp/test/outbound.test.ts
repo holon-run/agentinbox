@@ -14,9 +14,13 @@ import { createServer } from "../src/server";
 const to = "peer@example.test";
 const fresh = { to, subject: "hello", text: "测试" };
 const reply = { messageId: "providerId", text: "received" };
-const env = {
+const smtp = {
   EMAIL_SMTP_HOST: "smtp.example.test", EMAIL_SMTP_USERNAME: "test", EMAIL_SMTP_PASSWORD: "synthetic-password",
   EMAIL_SMTP_FROM: "sender@example.test",
+};
+const enabled = { ...smtp, EMAIL_OUTBOUND_ENABLED: "true" };
+const env = {
+  ...smtp,
   EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text", "reply_text"], recipients: [to] }),
 };
 const headers = [
@@ -30,7 +34,9 @@ function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = fal
   let lookups = 0;
   const provider = new Gmail("token", "INBOX", async url => {
     lookups++;
-    return Response.json({ id: "providerId", labelIds: ["INBOX"], payload: { headers: original } });
+    return Response.json({ id: "providerId", labelIds: ["INBOX"], payload: {
+      headers: original, mimeType: "text/plain", body: { size: 2, data: "SGk" },
+    } });
   });
   const handle = createServer(config, () => ({ kind: "gmail", scope: "test", mailbox: "INBOX", provider }),
     Date.now, async (_, letter) => {
@@ -40,8 +46,66 @@ function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = fal
   const call = async (name: string, args: unknown) => (await handle({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
   }))?.result as any;
-  return { sent, call, lookups: () => lookups };
+  const list = async () => {
+    const result = (await handle({ jsonrpc: "2.0", id: 2, method: "tools/list" }))?.result as { tools: { name: string }[] };
+    return result.tools.map(tool => tool.name);
+  };
+  return { sent, call, list, lookups: () => lookups };
 }
+
+test("outbound needs explicit enablement, and false overrides legacy policy", async () => {
+  for (const config of [smtp, { ...smtp, EMAIL_OUTBOUND_RECIPIENTS: "*" }, { ...env, EMAIL_OUTBOUND_ENABLED: "false" }]) {
+    const h = harness(config);
+    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment"]);
+    assert.equal((await h.call("send_text", fresh)).isError, true);
+    assert.equal((await h.call("reply_text", reply)).isError, true);
+    assert.equal(h.sent.length + h.lookups(), 0);
+  }
+});
+
+test("unrestricted recipients still require a single valid destination and separate attachment grants", async () => {
+  for (const config of [enabled, { ...enabled, EMAIL_OUTBOUND_RECIPIENTS: "*" }]) {
+    const h = harness(config);
+    assert.deepEqual((await h.list()).slice(-2), ["send_text", "reply_text"]);
+    const other = "new@example.test";
+    await h.call("send_text", { ...fresh, to: other });
+    await h.call("reply_text", reply);
+    assert.equal((await h.call("send_text", { ...fresh, to: `${to},${other}` })).isError, true);
+    assert.equal((await h.call("send_text", { ...fresh, attachments: ["file.txt"] })).isError, true);
+    assert.deepEqual(h.sent.map(letter => letter.to), [other, to]);
+  }
+});
+
+test("exact recipients apply to both new mail and the resolved reply address", async () => {
+  const h = harness({ ...enabled, EMAIL_OUTBOUND_RECIPIENTS: '["a@b.c"]' });
+  await h.call("send_text", { ...fresh, to: "a@B.C" });
+  for (const result of [await h.call("send_text", { ...fresh, to: "A@b.c" }), await h.call("reply_text", reply)]) {
+    assert.equal(result.isError, true);
+    assert.equal(result.content[0].text, "Email recipient is not authorized.");
+  }
+  assert.deepEqual(h.sent.map(letter => letter.to), ["a@b.c"]);
+});
+
+test("invalid outbound settings preserve read discovery and execution, and report only field names", async () => {
+  const invalid: [string, string | undefined][] = [
+    ["EMAIL_SMTP_HOST", undefined], ["EMAIL_SMTP_PORT", "65536"], ["EMAIL_SMTP_USERNAME", ""],
+    ["EMAIL_SMTP_PASSWORD", undefined], ["EMAIL_SMTP_FROM", "private"], ["EMAIL_OUTBOUND_ENABLED", "yes"],
+    ["EMAIL_OUTBOUND_RECIPIENTS", ""], ["EMAIL_OUTBOUND_RECIPIENTS", "[]"], ["EMAIL_OUTBOUND_RECIPIENTS", '["*"]'],
+    ["EMAIL_OUTBOUND_RECIPIENTS", '["private"]'], ["EMAIL_OUTBOUND_ATTACHMENTS", "{private"],
+    ["EMAIL_OUTBOUND_POLICY", env.EMAIL_OUTBOUND_POLICY],
+  ];
+  for (const [field, value] of invalid) {
+    const h = harness({ ...enabled, [field]: value });
+    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment"]);
+    const result = await h.call("reply_text", reply);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, new RegExp(field));
+    assert.doesNotMatch(JSON.stringify(result), /private|example\.test|synthetic-password/);
+    assert.equal(h.sent.length + h.lookups(), 0);
+    assert.equal((await h.call("read_message_body", { messageId: reply.messageId })).structuredContent.text, "Hi");
+  }
+  assert.deepEqual(await harness({ ...smtp, EMAIL_OUTBOUND_POLICY: "{" }).list(), ["read_message_body", "inspect_attachment"]);
+});
 
 test("stdio lists only granted writes and rejects unlisted calls without leaking host details", () => {
   const config = { ...env, EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: [to] }) };
@@ -174,6 +238,8 @@ test("attachment grants are opt-in per tool and never disclose the host manifest
   const files = { "internal.txt": "a".repeat(64) };
   const config = withFiles("/private", files, ["reply_text"]);
   const tools = outboundTools(outboundPolicy(config));
+  const migrated = { ...enabled, EMAIL_OUTBOUND_ATTACHMENTS: JSON.stringify(JSON.parse(config.EMAIL_OUTBOUND_POLICY).attachments) };
+  assert.deepEqual(outboundTools(outboundPolicy(migrated)), tools);
   assert.deepEqual(tools.map(tool => "attachments" in tool.inputSchema.properties), [false, true]);
   assert.doesNotMatch(JSON.stringify(tools), /internal\.txt|private|a{64}/);
   for (const policy of [env, config]) {
