@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Jmap } from "../src/jmap";
 import { pollEvents } from "../src/events";
+import { outboundPolicy, send, type submit } from "../src/outbound";
 import type { Json } from "../src/provider";
 
 const SESSION = "https://mail.example.test/.well-known/jmap";
@@ -63,10 +64,10 @@ function harness() {
         return Response.json({ methodResponses: [[responseMethod, { accountId: ACCOUNT, ...result }, callId]] });
       });
     },
-    bytes(body: string) {
+    bytes(body: string, blobId = "blob1") {
       steps.push((url, init) => {
         assert.equal(init.method, "GET");
-        assert.equal(url.href, "https://mail.example.test/download/acct1/blob1/attachment?type=application%2Foctet-stream");
+        assert.equal(url.href, `https://mail.example.test/download/acct1/${blobId}/attachment?type=application%2Foctet-stream`);
         return new Response(body);
       });
     },
@@ -99,6 +100,77 @@ test("JMAP reply headers are retrieved only for a matching mailbox", async () =>
   }
   assert.deepEqual((await api.replySource("m")).headers, headers);
   await assert.rejects(api.replySource("m"));
+  mock.done();
+});
+
+test("JMAP named headers preserve reply threading and outbound validation when headers is absent", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+  const policy = outboundPolicy({
+    EMAIL_SMTP_HOST: "smtp.example.test", EMAIL_SMTP_USERNAME: "me", EMAIL_SMTP_PASSWORD: "synthetic",
+    EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
+  });
+  const sent: Parameters<typeof submit>[1][] = [];
+  const reply = (overrides: Json) => {
+    const raw = {
+      "header:Message-ID": " <parent@example.test>", "header:References": null,
+      "header:In-Reply-To": " <root@example.test>", "header:Subject": " Topic",
+      "header:From": " other@example.test", "header:Reply-To": " peer@example.test",
+    };
+    const item = { id: "m~1", mailboxIds: { inbox1: true }, ...raw, ...overrides };
+    mock.call("Email/get", { list: [item], notFound: [] }, args => {
+      for (const key of Object.keys(raw)) assert.ok((args.properties as string[]).includes(key));
+    });
+    inbox(mock);
+    return send(policy, "reply_text", { messageId: item.id, text: "Thanks" },
+      () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider }),
+      async (_, letter) => { sent.push(letter); });
+  };
+  await reply({});
+  assert.equal(sent[0].to, "peer@example.test");
+  assert.equal(sent[0].subject, "Re: Topic");
+  assert.equal(sent[0].inReplyTo, "<parent@example.test>");
+  assert.deepEqual(sent[0].references, ["<root@example.test>", "<parent@example.test>"]);
+  await reply({ "header:Reply-To": null, "header:From": " peer@example.test", "header:References": " <ref@example.test>" });
+  assert.deepEqual(sent[1].references, ["<ref@example.test>", "<parent@example.test>"]);
+  await assert.rejects(reply({ "header:Reply-To": null }), /recipient is not authorized/);
+  await assert.rejects(reply({ "header:Reply-To": ["peer@example.test"] }));
+  await assert.rejects(reply({ "header:Message-ID": null }));
+  await assert.rejects(reply({ "header:Subject": "Topic\r\nCc: other@example.test" }));
+  await assert.rejects(reply({ headers: [{ name: "From", value: "invalid" }] }));
+  await assert.rejects(reply({ mailboxIds: { other: true } }));
+  assert.equal(sent.length, 2);
+  mock.done();
+});
+
+test("JMAP shared inboxes accept explicit tilde IDs; POST-only delivery needs no download URL", async () => {
+  const mock = harness();
+  const options = { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher };
+  const folder = "mbx_1~inbox";
+  const boxes = () => mock.call("Mailbox/get", { list: [folder, "mbx_2~inbox"].map(id => ({ id, role: "inbox" })) });
+  boxes();
+  await assert.rejects(new Jmap(TOKEN, "INBOX", options).poll(undefined, 1, 1), /ambiguous/);
+  const api = new Jmap(TOKEN, folder, options);
+  const blobId = "att~att_x";
+  const item = { ...message("msg~1"), attachments: [{ ...ATTACHMENT, blobId }] };
+  boxes();
+  mock.call("Email/query", { ids: [item.id], position: 0, queryState: "q", canCalculateChanges: false },
+    args => assert.deepEqual(args.filter, { inMailbox: folder }));
+  const get = () => mock.call("Email/get", { list: [item], notFound: [] });
+  get();
+  const page = await api.poll(undefined, 1, 1);
+  assert.equal(page.messages[0].messageId, item.id);
+  const [attachment] = page.messages[0].attachments!;
+  assert.equal(attachment.size, 3);
+  await assert.rejects(api.download(item.id, attachment, 3), /URL is not configured/);
+  const configured = new Jmap(TOKEN, folder, { ...options, downloadUrl: DOWNLOAD });
+  get();
+  mock.bytes("abc", blobId);
+  assert.deepEqual(await configured.download(item.id, attachment, 3), Buffer.from("abc"));
+  for (const bad of ["a~/b", "a~%2f", "a~ b", "a~?b", "a~#b", "~".repeat(256)]) {
+    await assert.rejects(api.inspect(bad), /Invalid JMAP message ID/);
+  }
   mock.done();
 });
 

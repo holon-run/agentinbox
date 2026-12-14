@@ -52,6 +52,12 @@ for full delta items, which do not identify their operation explicitly.
 
 ### JMAP synchronization
 
+If several mailboxes have the `inbox` role, set `EMAIL_MAILBOX` to the exact
+mailbox ID (for example `mbx_user~inbox`). `INBOX` will not pick one at
+random. IDs may include `~` in addition to the base64url alphabet.
+In POST-only mode, omitting `EMAIL_JMAP_DOWNLOAD_URL` disables attachment
+downloads but does not prevent delivery of messages with attachment metadata.
+
 Set `syncMode` on the subscription:
 
 - `auto` (default) prefers `Email/queryChanges`. If `Email/query` does not
@@ -148,6 +154,10 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   uses the original RFC Message-ID for In-Reply-To and appends it to the
   References chain (falling back to the original In-Reply-To). Missing,
   ambiguous or unsupported addresses and invalid thread IDs are rejected.
+  When JMAP omits `headers`, replies use individual `header:<Name>` values
+  from the same message. A server that hides Reply-To or collapses duplicate
+  fields limits what can be checked: a missing Reply-To falls back to From.
+  Use a recipient allowlist if that distinction matters.
   No caller-supplied headers, sender, SMTP settings, CC/BCC or raw files.
 - Both tools accept at most 64 KiB of nonblank plain text and a resulting
   subject of at most 256 characters. Each call is non-idempotent. Success
