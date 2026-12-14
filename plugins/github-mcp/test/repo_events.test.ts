@@ -351,6 +351,54 @@ function compPull(number: number, updatedAt: string): Record<string, unknown> {
   };
 }
 
+test("#340: later updates cannot turn pre-baseline PRs into new openings", async () => {
+  const feed = { match: (url: string) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([]) };
+  const args = { repo: REPO };
+  const start = createFakeApi([feed], () => new Date("2026-12-14T09:00:48.250Z"));
+  const baseline = await pollRepoEvents(start, args, null, {});
+  const updated = "2026-12-14T09:02:13Z";
+  const pulls = [
+    { ...compPull(333, updated), created_at: "2026-12-14T07:17:40Z", state: "closed", merged_at: "2026-12-14T08:36:47Z" },
+    { ...compPull(334, updated), created_at: "2026-12-14T09:00:47Z" },
+    { ...compPull(335, updated), created_at: "2026-12-14T09:00:48Z" },
+    { ...compPull(336, updated), created_at: "2026-12-14T09:00:48.900Z" },
+    { ...compPull(337, updated), created_at: undefined },
+    { ...compPull(338, updated), created_at: "invalid" },
+  ];
+  const api = createFakeApi([feed, pullsRoute(pulls)], () => new Date("2026-12-14T09:03:20Z"));
+  const result = await pollRepoEvents(api, args, baseline.cursor, { maxEvents: 1 });
+  assert.deepEqual(result.events.map((event) => event.data.number), []);
+  assert.equal(result.hasMore, false);
+  assert.equal(decodeCursorJson(result.cursor).pullsWatermark, updated);
+  assert.deepEqual(decodeCursorJson(result.cursor).seenPrOpened, []);
+});
+
+test("#340: compensate quick closes and delayed merges once, even across a watermark advance", async () => {
+  const args = { repo: REPO };
+  const feed = { match: (url: string) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([]) };
+  const baseline = await pollRepoEvents(createFakeApi([feed]), args, null, {});
+  const closed = { ...compPull(91, "2026-12-02T12:01:00Z"), state: "closed", created_at: "2026-12-02T12:00:01Z" };
+  const pollApi = (pulls: Record<string, unknown>[]) =>
+    createFakeApi([feed, pullsRoute(pulls)], () => new Date("2026-12-02T12:05:00Z"));
+  const first = await pollRepoEvents(pollApi([closed]), args, baseline.cursor, {});
+  assert.deepEqual(first.events.map((event) => event.data.number), [91]);
+  assert.equal(decodeCursorJson(first.cursor).pullsWatermark, "2026-12-02T12:01:00Z");
+
+  // Created before the rolling watermark, but after activation. First visible after merge.
+  const merged = {
+    ...compPull(92, "2026-12-02T12:02:00Z"), state: "closed",
+    created_at: "2026-12-02T12:00:02Z", merged_at: "2026-12-02T12:01:59Z",
+  };
+  const old = compPull(90, "2026-12-02T12:03:00Z");
+  const next = pollApi([old, merged, closed]);
+  const second = await pollRepoEvents(next, args, first.cursor, { maxEvents: 1 });
+  assert.deepEqual(second.events.map((event) => event.data.number), [92]);
+  assert.equal(second.hasMore, false);
+  assert.equal(decodeCursorJson(second.cursor).pullsWatermark, old.updated_at);
+  const repeated = pollApi([{ ...merged, updated_at: "2026-12-02T12:04:00Z" }]);
+  assert.deepEqual((await pollRepoEvents(repeated, args, second.cursor, {})).events, []);
+});
+
 test("#221: a budget-exhausted compensation scan keeps the watermark and resumes next poll", async () => {
   const cursor = Buffer.from(
     JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "820", pullsWatermark: "2026-12-02T11:00:00Z" }),

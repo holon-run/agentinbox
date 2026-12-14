@@ -57,6 +57,14 @@ A new subscription snapshots the visible window without replaying it.
 Upgrading a v1 cursor can replay still-visible events with their original
 `eventId`; the host should retain its deduplication ledger.
 
+For new `github.repo.events` subscriptions, `/pulls` compensation records
+the initial scan watermark (the later of poll time and newest feed timestamp)
+as a fixed baseline. Only PRs with a valid `created_at` after the baseline
+second qualify, even if already closed or merged. `updated_at` determines
+which PRs to scan, not when they opened. This does not filter the events
+feed. Older cursors lack the original baseline and keep their previous
+compensation behavior until a fresh baseline is established.
+
 `github.pr.activity` v3 also checkpoints a baseline time, PR-specific REST
 pagination, and delivered comment/review keys. It checks conversation comments,
 submitted reviews and inline review comments on the first follow-up poll,
