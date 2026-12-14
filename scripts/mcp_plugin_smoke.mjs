@@ -6,8 +6,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const [plugin, archive, ...rest] = process.argv.slice(2);
-assert.ok(/^(email|feishu|github|telegram)$/.test(plugin) && archive && !rest.length,
-  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|telegram> <tarball>");
+assert.ok(/^(email|feishu|github|ntfy|telegram)$/.test(plugin) && archive && !rest.length,
+  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|ntfy|telegram> <tarball>");
 const tarball = resolve(archive);
 const name = `@holon-run/agentinbox-plugin-${plugin}`;
 const bin = `agentinbox-${plugin}-mcp`;
@@ -20,7 +20,13 @@ try {
     "Set TMPDIR to a directory outside the checkout for the smoke install");
 
   // Don't inherit provider credentials, npm config, NODE_PATH, or NODE_OPTIONS.
-  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: cwd };
+  // The ntfy plugin exposes its publish tool only under an explicit host policy,
+  // and handshake smoke tests must never contact a real server.
+  const pluginEnv = plugin === "ntfy"
+    ? { NTFY_BASE_URL: "https://ntfy.invalid", NTFY_TOPICS: "smoke",
+        NTFY_PUBLISH_POLICY: '{"tools":["publish_message"],"topics":["smoke"]}' }
+    : {};
+  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: cwd, ...pluginEnv };
   writeFileSync(join(cwd, "package.json"), '{"name":"mcp-smoke","private":true}\n');
   const install = spawnSync("npm", [
     "install", "--engine-strict", "--omit=dev", "--no-audit", "--no-fund",

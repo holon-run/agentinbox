@@ -11,8 +11,9 @@ not from the daemon version. The current packages require Node.js
 | `plugins/email-mcp` | `@holon-run/agentinbox-plugin-email` | `agentinbox-email-mcp` | No publish workflow |
 | `plugins/feishu-mcp` | `@holon-run/agentinbox-plugin-feishu` | `agentinbox-feishu-mcp` | No publish workflow |
 | `plugins/telegram-mcp` | `@holon-run/agentinbox-plugin-telegram` | `agentinbox-telegram-mcp` | No publish workflow |
+| `plugins/ntfy-mcp` | `@holon-run/agentinbox-plugin-ntfy` | `agentinbox-ntfy-mcp` | No publish workflow |
 
-CI packs and smoke-tests all four plugins. This does not publish them. Root
+CI packs and smoke-tests all five plugins. This does not publish them. Root
 `v*` tags still release only the AgentInbox daemon.
 
 ## Source, stable, and prerelease
