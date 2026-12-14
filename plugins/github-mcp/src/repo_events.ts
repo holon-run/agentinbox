@@ -362,7 +362,7 @@ export function normalizeRepoEventItem(
     labels,
     mentions,
     ...(reviewState ? { reviewState } : {}),
-    merged: asBoolean(pullRequest.merged) ?? false,
+    merged: asBoolean(pullRequest.merged) ?? (eventType === "PullRequestEvent" && action === "merged"),
     ...(asNumber(comment.id) ? { commentId: asNumber(comment.id) } : {}),
     ...(asNumber(review.id) ? { reviewId: asNumber(review.id) } : {}),
   };
