@@ -224,7 +224,8 @@ History can include path-filtered workflows that never start on this PR.
 If only historical IDs are missing, the plugin waits for the same nonempty,
 all-success run evidence across polls at least 30 seconds apart. A new run,
 attempt, or head restarts that wait. A workflow already seen on this head
-does not become optional if it disappears from a later listing.
+does not become optional if it disappears from a later listing, even when
+its entire trigger event is absent or the expected set is unknown.
 
 The resulting `settled` event reports **observed set only** (`complete: true`,
 `expectedSetKnown: false`, `expectedWorkflowIds: null`). It counts only runs

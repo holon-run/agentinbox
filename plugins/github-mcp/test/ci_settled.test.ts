@@ -246,9 +246,10 @@ function pollHistory(
   runs = green,
   args: Record<string, unknown> = {},
   pull = pullRequest(),
+  repoRuns = history,
 ) {
   const api = createFakeApi([
-    pullRoute(pull), runsRoute(runs), repoRunsRoute(history),
+    pullRoute(pull), runsRoute(runs), repoRunsRoute(repoRuns),
   ], () => new Date(Date.parse("2026-12-02T10:06:00Z") + seconds * 1000));
   return pollChecksSettled(api, { repo: REPO, number: 55, ...args }, cursor, {});
 }
@@ -304,6 +305,45 @@ test("poll: late pending evidence blocks fallback even if temporarily absent; fu
   assert.equal(full.events[0].data.phase, "settled");
   assert.equal(full.events[0].data.expectedSetKnown, true);
   assert.deepEqual(full.events[0].data.expectedWorkflowIds, [77, 78, 79, 80]);
+});
+
+const pushRun = workflowRun({ workflow_id: 81, id: 9081, event: "push" });
+const queuedPush = { ...pushRun, status: "queued", conclusion: null };
+
+for (const [label, repoRuns] of [
+  ["partial", [...history, pushRun]],
+  ["fully covered", [...green, pushRun]],
+  ["unknown", []],
+] as const) {
+  test(`poll: missing trigger blocks ${label} inference until its queued run returns`, async () => {
+    const first = await pollHistory(null, 0, [...green, queuedPush], {}, pullRequest(), [...repoRuns]);
+    assert.equal(first.events[0].data.phase, "baseline");
+    const partial = await pollHistory(first.cursor, 30, green, {}, pullRequest(), [...repoRuns]);
+    assert.equal(partial.events.length, 0);
+    const repeat = await pollHistory(partial.cursor, 60, green, {}, pullRequest(), [...repoRuns]);
+    assert.equal(repeat.events.length, 0);
+    const failed = [...green, { ...pushRun, conclusion: "failure" }];
+    const returned = await pollHistory(repeat.cursor, 90, failed, {}, pullRequest(), [...repoRuns]);
+    assert.equal(returned.events[0].data.phase, "first_failure");
+  });
+}
+
+test("poll: a missing trigger times out as incomplete without claiming a known expected set", async () => {
+  const first = await pollHistory(null, 0, [...green, queuedPush], {}, pullRequest(), []);
+  const timeout = await pollHistory(first.cursor, 4000, green, {}, pullRequest(), []);
+  const [event] = timeout.events;
+  assert.equal(event.data.phase, "incomplete");
+  assert.equal(event.data.complete, false);
+  assert.equal(event.data.expectedSetKnown, false);
+  assert.match(String(event.data.summary), /previously observed runs missing: workflow:81/);
+});
+
+test("poll: explicit IDs do not inherit an extra trigger from a previous listing", async () => {
+  const args = { expectedWorkflowIds: [77, 78] };
+  const first = await pollHistory(null, 0, [...green, queuedPush], args);
+  const second = await pollHistory(first.cursor, 30, green, args);
+  assert.equal(second.events[0].data.phase, "settled");
+  assert.equal(second.events[0].data.expectedSetKnown, true);
 });
 
 test("poll: late failure after observed success notifies; each retry needs fresh stable evidence", async () => {

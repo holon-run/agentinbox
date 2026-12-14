@@ -183,6 +183,9 @@ export async function pollChecksSettled(
   // later listing temporarily omits it.
   const selected = selectedRunIdentity(runs);
   state.selected = sameHead && !args.expectedWorkflowIds ? { ...state.selected, ...selected } : selected;
+  // An entire trigger can disappear from this poll, so the inferred set
+  // alone cannot tell us whether the current listing covers this head.
+  const missingObserved = Object.keys(state.selected).filter((key) => !selected[key]);
 
   if (!state.startedAt) {
     state.startedAt = runs
@@ -202,13 +205,14 @@ export async function pollChecksSettled(
   }
 
   const now = api.now();
-  const expected = settlementBarrier(args.expectedWorkflowIds, runs, state, now.getTime());
+  const expected = settlementBarrier(args.expectedWorkflowIds, runs, state, now.getTime(), missingObserved);
 
   const fingerprint = `${prState}:${prMerged}:${asString(pull.closed_at) ?? ""}:${asString(pull.merged_at) ?? ""}`;
 
   const outcome = evaluateSettlement({
     runs,
     expected,
+    missingObserved,
     state,
     nowMs: now.getTime(),
     timeoutMs,
@@ -269,15 +273,16 @@ function settlementBarrier(
   runs: RunEvidence[],
   state: ChecksSettledCursorState,
   nowMs: number,
+  missingObserved: string[],
 ): number[] | undefined {
   const expected = resolveExpectedWorkflowIds(explicit, runs, state.observedWorkflowsByEvent);
   const previous = state.observedSuccess;
   state.observedSuccess = undefined;
-  if (explicit || !expected || !runs.length || !runs.every((run) => run.conclusion === "success")) {
+  if (explicit || !expected || missingObserved.length || !runs.length || !runs.every((run) => run.conclusion === "success")) {
     return expected;
   }
   const missing = expected.filter((id) => !runs.some((run) => run.workflowId === id));
-  if (!missing.length || missing.some((id) => state.selected?.[`workflow:${id}`])) {
+  if (!missing.length) {
     return expected;
   }
   const fingerprint = evidenceFingerprint(runs);
@@ -300,11 +305,12 @@ interface SettlementOutcome {
 export function evaluateSettlement(input: {
   runs: RunEvidence[];
   expected: number[] | undefined;
+  missingObserved?: string[];
   state: Pick<ChecksSettledCursorState, "firstFingerprint" | "finalFingerprint" | "incompleteFingerprint" | "notifiedFailures" | "startedAt">;
   nowMs: number;
   timeoutMs: number;
 }): SettlementOutcome | null {
-  const { runs, expected, state, nowMs, timeoutMs } = input;
+  const { runs, expected, missingObserved = [], state, nowMs, timeoutMs } = input;
   if (runs.length === 0) {
     return null;
   }
@@ -315,9 +321,9 @@ export function evaluateSettlement(input: {
   // An unknown expected set cannot certify completeness: only an
   // all-terminal, all-success observed set may claim observed-set-only
   // completion (#292).
-  const complete = expected !== undefined
-    ? Boolean(missing && missing.length === 0 && pending === 0)
-    : runs.length > 0 && pending === 0 && runs.every((run) => run.conclusion === "success");
+  const complete = missingObserved.length === 0 && pending === 0 && (missing !== undefined
+    ? missing.length === 0
+    : runs.every((run) => run.conclusion === "success"));
   const failures = runs.filter((run) => ACTIONABLE_CI_FAILURES.has(run.conclusion ?? ""));
   const newFailure = failures.some((run) => !state.notifiedFailures?.includes(failureEvidenceKey(run)));
   const fingerprint = evidenceFingerprint(runs);
@@ -364,11 +370,13 @@ export function evaluateSettlement(input: {
       reason: `hard timeout on ${shortSha(runs[0].headSha)}`,
       summary: summarizeRuns(
         runs,
-        missing && missing.length > 0
-          ? `incomplete: missing workflows: ${missing.join(", ")}`
-          : pending > 0
-            ? "timed out with pending runs"
-            : "final (observed set only)",
+        missingObserved.length > 0
+          ? `incomplete: previously observed runs missing: ${missingObserved.join(", ")}`
+          : missing && missing.length > 0
+            ? `incomplete: missing workflows: ${missing.join(", ")}`
+            : pending > 0
+              ? "timed out with pending runs"
+              : "final (observed set only)",
         outcomeTarget(runs),
       ),
       fingerprint,
