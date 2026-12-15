@@ -632,7 +632,10 @@ export class Jmap implements Provider {
       throw error;
     }
     if (undoStatus === "final") return submissionId;
-    if (undoStatus !== undefined && undoStatus !== "pending") throw new PluginError("JMAP submission failed.");
+    if (undoStatus === "canceled") throw new PluginError("JMAP submission failed.");
+    // A conforming server only reports pending/final/canceled; any other value
+    // cannot prove the send failed either, so it stays unproven like a missing one.
+    if (undoStatus !== undefined && undoStatus !== "pending") throw unknownOutcome();
     // A server that returns no undoStatus, or reports a pending send, is confirmed
     // only by a later read; servers that drop finished submissions stay unproven.
     let item: Json | undefined;

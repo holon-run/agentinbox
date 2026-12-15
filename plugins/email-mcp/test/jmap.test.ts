@@ -708,6 +708,20 @@ test("JMAP submission treats a created submission without an id as unproven", as
   mock.done();
 });
 
+test("JMAP submission treats an unrecognized created undoStatus as unproven", async () => {
+  // A conforming server only reports pending/final/canceled. Any other value
+  // cannot prove the send failed, so it must stay unproven like a missing one;
+  // a canceled submission is still a settled negative outcome.
+  for (const scenario of ["bogus", "canceled"] as const) {
+    const mock = harness();
+    newMailExchange(mock);
+    mock.call("EmailSubmission/set", { created: { s: { id: "sub1", undoStatus: scenario } }, notCreated: {} },
+      undefined, "EmailSubmission/set", true);
+    await assert.rejects(sendNewMail(mock), scenario === "canceled" ? /JMAP submission failed/ : /submission outcome is unknown/);
+    mock.done();
+  }
+});
+
 test("JMAP submission lookup keeps a lost response unproven", async () => {
   // The submission call itself succeeded but reported no status; every
   // confirming-read failure leaves the send unproven and unsafe to repeat.
