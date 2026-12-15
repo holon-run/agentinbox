@@ -22,9 +22,18 @@ const tools = [
 ];
 
 interface Policy {
-  host: string; port: number; user: string; pass: string;
+  kind: "smtp" | "jmap";
   from: string; recipients: string[] | "*"; grants: string[];
   attachments: ReturnType<typeof attachmentGrant>;
+  // SMTP-only transport settings; a JMAP policy submits through the mailbox provider.
+  host?: string; port?: number; user?: string; pass?: string;
+}
+
+// JMAP submission is the default when the mailbox itself is a JMAP account, because
+// that server already holds the sending identity and no separate SMTP secret exists.
+function transport(env: NodeJS.ProcessEnv): "smtp" | "jmap" {
+  if (env.EMAIL_PROVIDER !== "jmap" || env.EMAIL_SMTP_HOST !== undefined) return "smtp";
+  return "jmap";
 }
 
 // Accept a conservative subset of bare addresses. Never pass a display name,
@@ -82,6 +91,10 @@ function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipie
 export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
   const auth = authorization(env);
   if (!auth) return;
+  if (transport(env) !== "smtp") {
+    const from = setting("EMAIL_SMTP_FROM", () => address(env.EMAIL_SMTP_FROM));
+    return { ...auth, kind: "jmap", from };
+  }
   const { EMAIL_SMTP_HOST: host, EMAIL_SMTP_USERNAME: user, EMAIL_SMTP_PASSWORD: pass } = env;
   const port = Number(env.EMAIL_SMTP_PORT ?? 465);
   if (!host || !/^[a-z0-9._:-]+$/i.test(host)) throw new PluginError("Missing or invalid EMAIL_SMTP_HOST.");
@@ -89,7 +102,7 @@ export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
   if (!user) throw new PluginError("Missing EMAIL_SMTP_USERNAME.");
   if (!pass) throw new PluginError("Missing EMAIL_SMTP_PASSWORD.");
   const from = setting("EMAIL_SMTP_FROM", () => address(env.EMAIL_SMTP_FROM));
-  return { ...auth, host, port, user, pass, from };
+  return { ...auth, kind: "smtp", host, port, user, pass, from };
 }
 
 export function outboundTools(policy: Policy | undefined) {
@@ -164,13 +177,31 @@ export async function send(
   if (typeof args.text !== "string" || !args.text.trim() || args.text.includes("\0") || Buffer.byteLength(args.text) > 65536) {
     throw new InvalidParams("Invalid email text or byte limit exceeded.");
   }
+  // Attachments are refused up front on JMAP: the plugin composes those drafts itself,
+  // so accepting the parameter would silently send plain text only.
+  if (Object.hasOwn(args, "attachments") && policy.kind === "jmap") {
+    throw new PluginError("Attachments are unavailable for this mailbox transport.");
+  }
   let destination;
+  let draftId;
+  let provider;
   if (name === "reply_text") {
     if (!goodId(args.messageId)) throw new InvalidParams("Invalid original message ID.");
-    const provider = mailbox().provider;
-    if (!provider.replySource) throw new PluginError("Email replies unavailable.");
-    const source = await provider.replySource(args.messageId);
-    destination = replyHeaders(source.headers, source.subject);
+    provider = mailbox().provider;
+    if (policy.kind === "jmap") {
+      if (!provider.submissionSource || !provider.submit) throw new PluginError("Email replies unavailable.");
+      // The reply target comes from the original, but the draft must already carry
+      // it: a server may submit the stored draft and refuse one without a recipient.
+      const original = await provider.replySource?.(args.messageId);
+      if (!original) throw new PluginError("Email replies unavailable.");
+      destination = replyHeaders(original.headers, original.subject);
+      const source = await provider.submissionSource(args.messageId, policy.from, destination.to);
+      draftId = source.draftId;
+    } else {
+      if (!provider.replySource) throw new PluginError("Email replies unavailable.");
+      const source = await provider.replySource(args.messageId);
+      destination = replyHeaders(source.headers, source.subject);
+    }
   } else {
     destination = { to: address(args.to), subject: subject(args.subject) };
   }
@@ -180,9 +211,22 @@ export async function send(
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
   if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(policy.attachments, args.attachments);
   try {
-    await deliver(policy, letter);
-  } catch {
-    throw new PluginError("SMTP acceptance unknown. Verify delivery before retrying.");
+    // The mailbox server builds the MIME message for JMAP, so no RFC Message-ID exists here.
+    if (policy.kind === "jmap") {
+      const p = mailbox().provider;
+      const submitDraft = p.submit;
+      if (!p.submissionDraft || !submitDraft) throw new PluginError("Email sending unavailable.");
+      if (!draftId) draftId = await p.submissionDraft({ from: letter.from, to: letter.to, subject: letter.subject, text: letter.text });
+      const submissionId = await submitDraft.call(p, draftId, letter.from);
+      // A server-composed message has no plugin-chosen RFC Message-ID to report.
+      return { status: "accepted", submissionId };
+    }
+    await deliver(policy as Policy & { kind: "smtp" }, letter);
+  } catch (error) {
+    // A local plugin refusal is a definite failure; only a transport exception
+    // leaves delivery unproven, so keep the two apart.
+    if (error instanceof PluginError) throw error;
+    throw new PluginError("Email acceptance unknown. Verify delivery before retrying.");
   }
   return { status: "accepted", messageId: letter.messageId };
 }
