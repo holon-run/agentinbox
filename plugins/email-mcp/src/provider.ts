@@ -49,6 +49,10 @@ export class PluginError extends Error {
   constructor(message: string, readonly status?: number) { super(message); }
 }
 export class InvalidParams extends PluginError {}
+// The request may have reached the provider, or the response may not prove what
+// the provider did with it. A state-changing caller must keep the outcome open
+// instead of reporting a definite failure that invites a duplicate retry.
+export class UnprovenRequestError extends PluginError {}
 
 export function record(value: unknown): Json {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -73,24 +77,27 @@ export async function requestBytes(url: URL, init: RequestInit, maxBytes: number
     const res = await fetcher(url, { ...init, redirect: "error", signal: AbortSignal.timeout(25_000) });
     if (!res.ok) {
       await res.body?.cancel();
+      // A gateway or server error may follow a request the provider already
+      // applied; only a 4xx is a definite refusal.
+      if (res.status >= 500) throw new UnprovenRequestError(`Email provider returned HTTP ${res.status}.`, res.status);
       throw new PluginError(`Email provider returned HTTP ${res.status}.`, res.status);
     }
     if (Number(res.headers.get("content-length")) > maxBytes) {
       await res.body?.cancel();
-      throw new PluginError("Email provider response exceeds the byte limit.");
+      throw new UnprovenRequestError("Email provider response exceeds the byte limit.");
     }
     if (!res.body) return Buffer.alloc(0);
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of res.body) {
       total += chunk.byteLength;
-      if (total > maxBytes) throw new PluginError("Email provider response exceeds the byte limit.");
+      if (total > maxBytes) throw new UnprovenRequestError("Email provider response exceeds the byte limit.");
       chunks.push(Buffer.from(chunk));
     }
     return Buffer.concat(chunks, total);
   } catch (error) {
     if (error instanceof PluginError) throw error;
-    throw new PluginError("Email provider request failed.");
+    throw new UnprovenRequestError("Email provider request failed.");
   }
 }
 
@@ -99,6 +106,6 @@ export async function requestJson(url: URL, init: RequestInit, fetcher = fetch):
   try {
     return record(JSON.parse(bytes.toString("utf8")));
   } catch {
-    throw new PluginError("Email provider returned an invalid JSON object.");
+    throw new UnprovenRequestError("Email provider returned an invalid JSON object.");
   }
 }

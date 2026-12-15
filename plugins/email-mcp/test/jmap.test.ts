@@ -20,6 +20,8 @@ function harness() {
   // requestJson deliberately hides exceptions thrown by the transport. Retain
   // assertion diagnostics outside it so a failed assertion cannot pass a test.
   let assertion: unknown;
+  // A scripted transport failure is the test's expectation, not a bad assertion.
+  let scriptedFailure = false;
   const fetcher: typeof fetch = async (input, init) => {
     try {
       const step = steps.shift();
@@ -30,7 +32,8 @@ function harness() {
       assert.equal(init.redirect, "error");
       return step(input, init);
     } catch (error) {
-      assertion ??= error;
+      if (scriptedFailure) scriptedFailure = false;
+      else assertion ??= error;
       throw error;
     }
   };
@@ -64,6 +67,27 @@ function harness() {
         assert.equal(args.accountId, ACCOUNT);
         argsCheck?.(args);
         return Response.json({ methodResponses: [[responseMethod, { accountId: ACCOUNT, ...result }, callId]] });
+      });
+    },
+    // Script an HTTP response that carries no JMAP result, e.g. a gateway error
+    // after the provider already applied the request.
+    httpError(method: string, status: number) {
+      steps.push((url, init) => {
+        assert.equal(init.method, "POST");
+        assert.equal(url.href, ENDPOINT);
+        assert.equal(JSON.parse(String(init.body)).methodCalls[0][0], method);
+        return new Response("upstream failure", { status });
+      });
+    },
+    // Script a transport failure that happens after the request may have left
+    // the client; requestJson hides it, so the caller must classify it.
+    networkError(method: string) {
+      steps.push((url, init) => {
+        assert.equal(init.method, "POST");
+        assert.equal(url.href, ENDPOINT);
+        assert.equal(JSON.parse(String(init.body)).methodCalls[0][0], method);
+        scriptedFailure = true;
+        throw new TypeError("fetch failed");
       });
     },
     bytes(body: string, blobId = "blob1") {
@@ -615,6 +639,102 @@ test("JMAP new mail creates one plain text draft and submits it once", async () 
     async () => { throw new Error("SMTP must not run"); });
   assert.deepEqual(result, { status: "accepted", submissionId: "sub1" });
   mock.done();
+});
+
+// A `send_text` run resolves the drafts mailbox, stores the draft and resolves
+// the identity before submitting; only the submission exchange varies per case.
+function newMailExchange(mock: ReturnType<typeof harness>) {
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  mock.call("Mailbox/get", { list: [
+    { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
+  ] }, undefined, "Mailbox/get", true);
+  mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, undefined, "Email/set", true);
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+}
+
+function sendNewMail(mock: ReturnType<typeof harness>) {
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
+  const policy = outboundPolicy({
+    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
+  });
+  assert.equal(policy?.kind, "jmap");
+  return send(policy, "send_text", { to: "peer@example.test", subject: "Hello", text: "Hi there" },
+    () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider }),
+    async () => { throw new Error("SMTP must not run"); });
+}
+
+test("JMAP submission reports an unproven outcome when its response is lost", async () => {
+  // A gateway 5xx, a dropped connection or an unusable response all leave the
+  // request in flight: the client must check Sent instead of retrying.
+  for (const scenario of ["http", "network", "malformed"] as const) {
+    const mock = harness();
+    newMailExchange(mock);
+    if (scenario === "http") mock.httpError("EmailSubmission/set", 502);
+    else if (scenario === "network") mock.networkError("EmailSubmission/set");
+    else mock.call("EmailSubmission/set", { created: {}, notCreated: {} }, undefined, "EmailSubmission/set", true);
+    await assert.rejects(sendNewMail(mock), /submission outcome is unknown/);
+    mock.done();
+  }
+});
+
+test("JMAP submission keeps method errors and draft failures definite", async () => {
+  // A method-level rejection is a proven refusal; nothing was delivered.
+  const rejected = harness();
+  newMailExchange(rejected);
+  rejected.call("EmailSubmission/set", { type: "invalidArguments" }, undefined, "error", true);
+  await assert.rejects(sendNewMail(rejected), /JMAP method failed/);
+  rejected.done();
+
+  // Draft creation happens before submission, so a transport failure there is a
+  // definite failure that may be retried (at most a stray draft remains).
+  const draft = harness();
+  draft.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  draft.call("Mailbox/get", { list: [
+    { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
+  ] }, undefined, "Mailbox/get", true);
+  draft.httpError("Email/set", 502);
+  await assert.rejects(sendNewMail(draft), /HTTP 502/);
+  draft.done();
+});
+
+test("JMAP submission treats a created submission without an id as unproven", async () => {
+  // The response says a submission was created but gives no id to verify it;
+  // that still cannot prove the send failed, so it must stay unproven.
+  const mock = harness();
+  newMailExchange(mock);
+  mock.call("EmailSubmission/set", { created: { s: {} }, notCreated: {} }, undefined, "EmailSubmission/set", true);
+  await assert.rejects(sendNewMail(mock), /submission outcome is unknown/);
+  mock.done();
+});
+
+test("JMAP submission treats an unrecognized created undoStatus as unproven", async () => {
+  // A conforming server only reports pending/final/canceled. Any other value
+  // cannot prove the send failed, so it must stay unproven like a missing one;
+  // a canceled submission is still a settled negative outcome.
+  for (const scenario of ["bogus", "canceled"] as const) {
+    const mock = harness();
+    newMailExchange(mock);
+    mock.call("EmailSubmission/set", { created: { s: { id: "sub1", undoStatus: scenario } }, notCreated: {} },
+      undefined, "EmailSubmission/set", true);
+    await assert.rejects(sendNewMail(mock), scenario === "canceled" ? /JMAP submission failed/ : /submission outcome is unknown/);
+    mock.done();
+  }
+});
+
+test("JMAP submission lookup keeps a lost response unproven", async () => {
+  // The submission call itself succeeded but reported no status; every
+  // confirming-read failure leaves the send unproven and unsafe to repeat.
+  for (const scenario of ["gateway", "rate", "method"] as const) {
+    const mock = harness();
+    newMailExchange(mock);
+    mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
+    if (scenario === "gateway") mock.httpError("EmailSubmission/get", 502);
+    else if (scenario === "rate") mock.httpError("EmailSubmission/get", 429);
+    else mock.call("EmailSubmission/get", { type: "serverFail" }, undefined, "error", true);
+    await assert.rejects(sendNewMail(mock), /submission outcome is unknown/);
+    mock.done();
+  }
 });
 
 test("JMAP outbound requires EMAIL_JMAP_SUBMIT", () => {

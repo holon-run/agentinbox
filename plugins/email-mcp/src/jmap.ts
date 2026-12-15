@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   type Attachment, type JmapSync, type Json, type Message, type Page, type Provider,
-  PluginError, record, requestBytes, requestJson, secureUrl,
+  PluginError, UnprovenRequestError, record, requestBytes, requestJson, secureUrl,
 } from "./provider";
 
 const CORE = "urn:ietf:params:jmap:core";
@@ -50,8 +50,17 @@ interface Part {
   attachment: Attachment;
 }
 
-const malformed = () => new PluginError("JMAP returned an invalid response.");
+// A response that does not parse cannot prove what the server did, so the
+// shared response-shape failure keeps the outcome open rather than definite.
+const malformed = () => new UnprovenRequestError("JMAP returned an invalid response.");
 const invalidCursor = () => new PluginError("Invalid JMAP cursor for this mailbox.");
+
+// A submission response decides whether a message left the mailbox; a shape
+// surprise there stays unproven instead of turning into a definite failure.
+function submissionObject(value: unknown): Json {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed();
+  return value as Json;
+}
 
 function array(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw malformed();
@@ -596,29 +605,55 @@ export class Jmap implements Provider {
   // a final undoStatus can be verified, and anything else stays unproven.
   async submit(messageId: string, sender?: string): Promise<string> {
     const account = await this.getAccount();
-    const result = await this.call(account, "EmailSubmission/set", {
-      create: { s: { emailId: messageId, identityId: await this.sendIdentity(account, sender) } },
-      onSuccessDestroyOriginal: true,
-    });
-    const created = record(record(result.created).s);
-    if (Object.keys(record(result.notCreated)).length || !created.id) throw new PluginError("JMAP submission failed.");
-    const submissionId = id(created.id);
-    if (created.undoStatus === "final") return submissionId;
-    if (created.undoStatus !== undefined && created.undoStatus !== "pending") throw new PluginError("JMAP submission failed.");
+    // The identity lookup happens before the submission exists, so a failure
+    // here is still definite and retrying cannot duplicate a delivery.
+    const identityId = await this.sendIdentity(account, sender);
+    // Once `EmailSubmission/set` leaves the client, a timeout, TLS reset, gateway
+    // error or unparsable response cannot prove whether the server accepted it.
+    // Keep that outcome open instead of reporting a definite failure whose retry
+    // would create a second delivery.
+    const unknownOutcome = () => new PluginError("JMAP submission outcome is unknown; check the Sent mailbox.");
+    let submissionId: string;
+    let undoStatus: unknown;
+    try {
+      const result = await this.call(account, "EmailSubmission/set", {
+        create: { s: { emailId: messageId, identityId } },
+        onSuccessDestroyOriginal: true,
+      });
+      const created = submissionObject(submissionObject(result.created).s);
+      // An explicit notCreated entry is a proven refusal; a created object that
+      // carries no id still cannot prove the submission was not delivered.
+      if (Object.keys(submissionObject(result.notCreated)).length) throw new PluginError("JMAP submission failed.");
+      if (!created.id) throw unknownOutcome();
+      submissionId = id(created.id);
+      undoStatus = created.undoStatus;
+    } catch (error) {
+      if (error instanceof UnprovenRequestError) throw unknownOutcome();
+      throw error;
+    }
+    if (undoStatus === "final") return submissionId;
+    if (undoStatus === "canceled") throw new PluginError("JMAP submission failed.");
+    // A conforming server only reports pending/final/canceled; any other value
+    // cannot prove the send failed either, so it stays unproven like a missing one.
+    if (undoStatus !== undefined && undoStatus !== "pending") throw unknownOutcome();
     // A server that returns no undoStatus, or reports a pending send, is confirmed
     // only by a later read; servers that drop finished submissions stay unproven.
-    const stored = await this.call(account, "EmailSubmission/get", {
-      ids: [submissionId], properties: ["id", "undoStatus"],
-    });
-    const [item] = array(stored.list).map(record);
-    if (item === undefined || item.id !== submissionId) {
-      throw new PluginError("JMAP submission outcome is unknown; check the Sent mailbox.");
+    let item: Json | undefined;
+    try {
+      const stored = await this.call(account, "EmailSubmission/get", {
+        ids: [submissionId], properties: ["id", "undoStatus"],
+      });
+      [item] = array(stored.list).map(submissionObject);
+    } catch {
+      // The submission already exists at this point, so no confirmation-read
+      // failure (gateway error, method-level error, oversized response) can
+      // prove it was not delivered.
+      throw unknownOutcome();
     }
+    if (item === undefined || item.id !== submissionId) throw unknownOutcome();
     // `canceled` is a settled negative outcome; only `final` proves the send.
     if (item.undoStatus === "canceled") throw new PluginError("JMAP submission failed.");
-    if (item.undoStatus !== "final") {
-      throw new PluginError("JMAP submission outcome is unknown; check the Sent mailbox.");
-    }
+    if (item.undoStatus !== "final") throw unknownOutcome();
     return submissionId;
   }
 
