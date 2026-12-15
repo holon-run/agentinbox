@@ -6,6 +6,10 @@ import {
 
 const CORE = "urn:ietf:params:jmap:core";
 const MAIL = "urn:ietf:params:jmap:mail";
+const SUBMISSION = "urn:ietf:params:jmap:submission";
+// `from` is deliberately absent: the reply draft always uses the host sender.
+// Threading headers are derived separately from the original message.
+const COMPOSE_KEYS = ["cc", "bcc", "replyTo", "subject", "sentAt"];
 const MAX_CHANGES = 1_000;
 const MAX_QUERY_STATE_LENGTH = 4_096;
 // Leave space for the common event cursor envelope and base64url expansion.
@@ -55,8 +59,11 @@ function array(value: unknown): unknown[] {
 }
 
 // Also accept Mailflare's URI-unreserved "~" separator in otherwise RFC 8620 IDs.
+// JMAP Ids are opaque server-chosen strings; a shared mail server may build them
+// from an address (an identity like `mbx_x~user@example.com`), so `@` and `.` must
+// stay valid. Only whitespace, control characters and JSON delimiters are refused.
 function isId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_~-]{1,255}$/.test(value);
+  return typeof value === "string" && value.length <= 255 && !/[\s"\\/?#%]/.test(value) && !/[\u0000-\u001f]/.test(value);
 }
 
 function id(value: unknown): string {
@@ -80,6 +87,46 @@ function addresses(value: unknown): string[] | undefined {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+// Plain text is the only outbound body the plugin composes, so requiring a single
+// text/* or message/* part rejects HTML-only and multipart bodies by construction.
+// Transport JSON is untrusted: read every field defensively instead of relying on
+// a narrowed helper type that assumes the server respects the requested shape.
+// Rebuild every field from untyped transport JSON: a mis-tagged body must never be
+// copied into an outbound draft, and a truncated or multi-part body cannot be one.
+function textPart(message: Json): boolean {
+  const type = message.type;
+  if (typeof type !== "string") return false;
+  if (message.isEncodingProblem === true || message.isTruncated === true) return false;
+  if (message.parts !== undefined) return false;
+  if (message.disposition === "attachment") return false;
+  const kind = type.toLowerCase().trim();
+  return kind !== "text/html" && (kind.startsWith("text/") || kind.startsWith("message/"));
+}
+
+// Some servers expose only named raw fields. Never replace a present header
+// list: outbound validation must still see duplicates and malformed values.
+// Reply threading values, taken from the same defensive header fields as the
+// routing headers; anything malformed is dropped rather than guessed.
+function replyThreadHeaders(data: Json): { inReplyTo: string[]; references: string[] } {
+  const headers = replyThread(data);
+  if (!Array.isArray(headers)) return { inReplyTo: [], references: [] };
+  // `References` is a space-separated list inside one header, so it must be split
+  // before validating message IDs; only well-formed `<id>` tokens are kept.
+  const value = (name: string) => headers
+    .map(record)
+    .filter(entry => typeof entry.name === "string" && entry.name.toLowerCase() === name && typeof entry.value === "string")
+    .flatMap(entry => String(entry.value).trim().split(/\s+/))
+    .filter(entry => /^<[^<>\s]+>$/.test(entry));
+  return { inReplyTo: value("in-reply-to"), references: value("references") };
+}
+
+function replyThread(data: Json): unknown {
+  return data.headers ?? REPLY_HEADERS.flatMap((name) => {
+    const value = data[`header:${name}`];
+    return value == null ? [] : [{ name, value }];
+  });
 }
 
 function parts(message: Json): Part[] {
@@ -145,15 +192,20 @@ function downloadTarget(template: string, origin: string, accountId: string, blo
 export class Jmap implements Provider {
   private readonly endpoint: URL;
   private readonly headers: { authorization: string };
+  // A mailbox without submission support keeps the legacy two-capability request.
+  private readonly canSubmit: boolean;
   private accountPromise?: Promise<Account>;
 
   constructor(
     token: string,
     private readonly mailbox: string,
-    private readonly options: { endpoint: string; accountId?: string; downloadUrl?: string; fetcher?: typeof fetch },
+    private readonly options: {
+      endpoint: string; accountId?: string; downloadUrl?: string; fetcher?: typeof fetch; submit?: boolean;
+    },
   ) {
     this.endpoint = secureUrl(options.endpoint);
     this.headers = { authorization: `Bearer ${token}` };
+    this.canSubmit = options.submit === true;
     if (options.accountId !== undefined && !isId(options.accountId)) {
       throw new PluginError("Invalid configured JMAP account ID.");
     }
@@ -193,11 +245,17 @@ export class Jmap implements Provider {
     const response = await requestJson(account.api, {
       method: "POST",
       headers: { ...this.headers, "content-type": "application/json" },
-      body: JSON.stringify({ using: [CORE, MAIL], methodCalls: [[method, { ...args, accountId: account.id }, "a"]] }),
+      body: JSON.stringify({
+        using: this.canSubmit ? [CORE, MAIL, SUBMISSION] : [CORE, MAIL],
+        methodCalls: [[method, { ...args, accountId: account.id }, "a"]],
+      }),
     }, this.options.fetcher);
     const responses = array(response.methodResponses);
     const entry = array(responses[0]);
-    if (responses.length !== 1 || entry.length !== 3 || entry[2] !== "a") throw malformed();
+    // A server may append its own calls after the one sent (Mailflare adds an
+    // `Email/set` that destroys the submitted draft), so require a well-formed
+    // first response for this call tag rather than exactly one response.
+    if (!responses.length || entry.length !== 3 || entry[2] !== "a") throw malformed();
     const result = record(entry[1]);
     if (entry[0] === "error") {
       if (method === "Email/queryChanges") {
@@ -217,13 +275,19 @@ export class Jmap implements Provider {
     return result;
   }
 
+  // A mailbox may be named by an ID, by a display name, or by an address that is
+  // wrapped in display text (`jolestar <jolestar@holon.run>`), so a configured
+  // address resolves against the address embedded in the name as a fallback.
   private async mailboxId(account: Account): Promise<string> {
     const result = await this.call(account, "Mailbox/get", { ids: null, properties: ["id", "name", "role"] });
     const mailboxes = array(result.list).map(record);
+    const wanted = this.mailbox.toLowerCase();
     const matches = this.mailbox.toUpperCase() === "INBOX"
       ? mailboxes.filter((item) => item.role === "inbox")
-      : mailboxes.filter((item) => item.id === this.mailbox);
-    if (!matches.length) matches.push(...mailboxes.filter((item) => item.name === this.mailbox));
+      : mailboxes.filter((item) => id(item.id) === this.mailbox || optionalString(item.name)?.toLowerCase() === wanted);
+    if (!matches.length) {
+      matches.push(...mailboxes.filter((item) => optionalString(item.name)?.toLowerCase().includes(`<${wanted}>`)));
+    }
     if (matches.length !== 1) throw new PluginError("JMAP mailbox is unavailable or ambiguous.");
     return id(matches[0].id);
   }
@@ -405,15 +469,152 @@ export class Jmap implements Provider {
     const data = await this.requireEmail(messageId, [
       "id", "headers", "subject", "mailboxIds", ...REPLY_HEADERS.map(name => `header:${name}`),
     ]);
-    const folder = await this.mailboxId(await this.getAccount());
-    if (record(data.mailboxIds)[folder] !== true) throw malformed();
-    // Some servers expose only named raw fields. Never replace a present header
-    // list: outbound validation must still see duplicates and malformed values.
-    const headers = data.headers ?? REPLY_HEADERS.flatMap(name => {
-      const value = data[`header:${name}`];
-      return value == null ? [] : [{ name, value }];
+    // A message may sit anywhere inside the configured mailbox: a configured
+    // account root holds its folders as children, while a configured sub-mailbox
+    // (INBOX, Sent) is itself the folder. Either way only that mailbox qualifies.
+    const account = await this.getAccount();
+    const mailboxes = record(data.mailboxIds);
+    if (!(await this.folderIds(account)).some(folder => mailboxes[folder] === true)) throw malformed();
+    return { headers: replyThread(data), subject: optionalString(data.subject) };
+  }
+
+  // The configured mailbox plus any mailboxes nested inside it, by ID.
+  private async folderIds(account: Account): Promise<string[]> {
+    const home = await this.mailboxId(account);
+    const result = await this.call(account, "Mailbox/get", { ids: null, properties: ["id", "parentId"] });
+    const owned = array(result.list).map(record).filter(item => item.parentId === home).map(item => id(item.id));
+    return [home, ...owned];
+  }
+
+  // A JMAP account can hold several mailboxes that each expose drafts and sent
+  // roles (a shared Mailflare account does), so a role alone is ambiguous. Restrict
+  // the search to this provider's configured mailbox and only fall back to a
+  // unique account-wide role when that mailbox exposes none.
+  private async sendMailbox(account: Account): Promise<string> {
+    const home = await this.mailboxId(account);
+    const result = await this.call(account, "Mailbox/get", { ids: null, properties: ["id", "role", "parentId"] });
+    const mailboxes = array(result.list).map(record);
+    const owned = mailboxes.filter(item => item.parentId === home);
+    for (const role of ["drafts", "sent"]) {
+      const scoped = owned.filter(item => item.role === role);
+      const matches = scoped.length ? scoped : mailboxes.filter(item => item.role === role);
+      if (matches.length > 1) throw new PluginError("JMAP mailbox is unavailable or ambiguous.");
+      if (matches.length === 1) return id(matches[0].id);
+    }
+    throw new PluginError("JMAP account has no drafts or sent mailbox.");
+  }
+
+  // A shared account exposes one identity per address; sending from the wrong one
+  // would spoof another mailbox, so prefer the identity matching the sender.
+  private async sendIdentity(account: Account, sender?: string): Promise<string> {
+    const result = await this.call(account, "Identity/get", { ids: null });
+    const identities = array(result.list).map(record).filter(item => item.maySubmit !== false);
+    const defaultId = optionalString(result.primaryIdentityId);
+    const wanted = sender?.toLowerCase();
+    const selected = (wanted === undefined ? undefined : identities.find(item => optionalString(item.email)?.toLowerCase() === wanted))
+      ?? identities.find(item => item.id === defaultId) ?? identities[0];
+    if (!selected) throw new PluginError("JMAP account has no submission identity.");
+    return id(selected.id);
+  }
+
+  // The server composes the MIME message from a draft, so the plugin copies only
+  // routing fields and a plain text body. A returned draftId means the mailbox
+  // still holds that draft; outbound retry paths can destroy it instead of
+  // duplicating the message, and it never appears in the user's Sent folder as a
+  // duplicate copy.
+  async submissionSource(messageId: string, from: string, to: string): Promise<{ headers: unknown; subject?: string; draftId: string }> {
+    // Body values are only materialized when the call asks for them; without this
+    // option the server returns an empty `bodyValues` map and no text can be copied.
+    const data = await this.requireEmail(messageId, ["id", "headers", "subject", "mailboxIds", "bodyStructure",
+      "bodyValues", ...REPLY_HEADERS.map(name => `header:${name}`)], { fetchTextBodyValues: true });
+    // Copying an original into a draft is a write path, so it must stay inside the
+    // mailbox this provider is configured for. The caller already resolved that
+    // mailbox for the reply target, so reuse it instead of re-reading the folders.
+    const account = await this.getAccount();
+    const mailboxes = record(data.mailboxIds);
+    if (!(await this.folderIds(account)).some(folder => mailboxes[folder] === true)) throw malformed();
+    // A server may refuse a draft without an explicit `from` (Mailflare reports
+    // `invalidProperties: ["from"]`), so the host-configured sender is always set;
+    // the original message's own From is never copied into the reply.
+    // The resolved reply target is set explicitly: a server may send the draft it
+    // already holds instead of the routing fields, and it requires a recipient.
+    const compose: Json = { from: [{ email: from }], to: [{ email: to }] };
+    for (const key of COMPOSE_KEYS) {
+      const value = data[key];
+      if (value !== undefined && value !== null) compose[key] = value;
+    }
+    // Threading is carried by the reply headers, not by any keyword: a server that
+    // accepts them on a draft keeps the reply in the original's conversation, and
+    // a server that ignores them simply sends an unthreaded message.
+    const thread = replyThreadHeaders(data);
+    if (thread.inReplyTo.length) compose.inReplyTo = thread.inReplyTo;
+    if (thread.references.length) compose.references = thread.references;
+    const structure = record(data.bodyStructure);
+    if (!textPart(structure)) throw new PluginError("Original email body is not plain text.");
+    const partId = optionalString(structure.partId);
+    const values = record(data.bodyValues);
+    const value = partId === undefined ? undefined : record(values[partId]).value;
+    if (typeof value !== "string") throw new PluginError("Original email body is unavailable.");
+    compose.bodyValues = { b1: { value } };
+    compose.textBody = [{ partId: "b1", type: optionalString(structure.type) ?? "text/plain" }];
+    compose.htmlBody = [];
+    const drafts = await this.sendMailbox(account);
+    compose.mailboxIds = { [drafts]: true };
+    // The drafts mailbox's role already marks the message; a server that keeps an
+    // explicit `$draft` keyword may refuse to submit a draft it re-evaluates.
+    compose.keywords = { $seen: true };
+    const draft = await this.call(account, "Email/set", { create: { d: compose } });
+    const created = record(record(draft.created).d);
+    if (Object.keys(record(draft.notCreated)).length || !created.id) throw new PluginError("JMAP draft creation failed.");
+    return { headers: replyThread(data), subject: optionalString(data.subject), draftId: id(created.id) };
+  }
+
+  // New mail has no original to copy, so the plugin supplies only routing fields and
+  // the plain text body; the server still owns MIME composition and the RFC Message-ID.
+  async submissionDraft(letter: { from: string; to: string; subject: string; text: string }): Promise<string> {
+    const account = await this.getAccount();
+    const compose: Json = {
+      from: [{ email: letter.from }],
+      to: [{ email: letter.to }],
+      subject: letter.subject,
+      bodyValues: { b1: { value: letter.text } },
+      textBody: [{ partId: "b1", type: "text/plain" }],
+      htmlBody: [],
+      mailboxIds: { [await this.sendMailbox(account)]: true },
+      keywords: { $seen: true },
+    };
+    const draft = await this.call(account, "Email/set", { create: { d: compose } });
+    const created = record(record(draft.created).d);
+    if (Object.keys(record(draft.notCreated)).length || !created.id) throw new PluginError("JMAP draft creation failed.");
+    return id(created.id);
+  }
+
+  // The outbound RFC Message-ID is chosen by the server, so it stays unknown here.
+  // `onSuccessDestroyOriginal` destroys the draft, so the server may report the
+  // submission's own replacement email rather than the draft it replaced; matching
+  // the draft ID would then reject a real submission. Only existence, identity and
+  // a settled undoStatus can be verified, and anything else stays unproven.
+  async submit(messageId: string, sender?: string): Promise<string> {
+    const account = await this.getAccount();
+    const result = await this.call(account, "EmailSubmission/set", {
+      create: { s: { emailId: messageId, identityId: await this.sendIdentity(account, sender) } },
+      onSuccessDestroyOriginal: true,
     });
-    return { headers, subject: optionalString(data.subject) };
+    const created = record(record(result.created).s);
+    if (Object.keys(record(result.notCreated)).length || !created.id) throw new PluginError("JMAP submission failed.");
+    const submissionId = id(created.id);
+    if (created.undoStatus === "final") return submissionId;
+    if (created.undoStatus !== undefined && created.undoStatus !== "pending") throw new PluginError("JMAP submission failed.");
+    // A server that returns no undoStatus, or reports a pending send, is confirmed
+    // only by a later read; servers that drop finished submissions stay unproven.
+    const stored = await this.call(account, "EmailSubmission/get", {
+      ids: [submissionId], properties: ["id", "undoStatus"],
+    });
+    const [item] = array(stored.list).map(record);
+    if (item === undefined || item.id !== submissionId || item.undoStatus === "pending") {
+      throw new PluginError("JMAP submission outcome is unknown; check the Sent mailbox.");
+    }
+    return submissionId;
   }
 
   async inspect(messageId: string): Promise<Message> {
