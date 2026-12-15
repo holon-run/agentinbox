@@ -593,7 +593,7 @@ export class Jmap implements Provider {
   // `onSuccessDestroyOriginal` destroys the draft, so the server may report the
   // submission's own replacement email rather than the draft it replaced; matching
   // the draft ID would then reject a real submission. Only existence, identity and
-  // a settled undoStatus can be verified, and anything else stays unproven.
+  // a final undoStatus can be verified, and anything else stays unproven.
   async submit(messageId: string, sender?: string): Promise<string> {
     const account = await this.getAccount();
     const result = await this.call(account, "EmailSubmission/set", {
@@ -611,7 +611,12 @@ export class Jmap implements Provider {
       ids: [submissionId], properties: ["id", "undoStatus"],
     });
     const [item] = array(stored.list).map(record);
-    if (item === undefined || item.id !== submissionId || item.undoStatus === "pending") {
+    if (item === undefined || item.id !== submissionId) {
+      throw new PluginError("JMAP submission outcome is unknown; check the Sent mailbox.");
+    }
+    // `canceled` is a settled negative outcome; only `final` proves the send.
+    if (item.undoStatus === "canceled") throw new PluginError("JMAP submission failed.");
+    if (item.undoStatus !== "final") {
       throw new PluginError("JMAP submission outcome is unknown; check the Sent mailbox.");
     }
     return submissionId;

@@ -120,7 +120,7 @@ test("JMAP submission refuses attachments on a JMAP mailbox even when the grant 
   const mock = harness();
   const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({
       tools: ["reply_text"], recipients: ["peer@example.test"],
       attachments: { directory: "/tmp/attachments", tools: ["reply_text"], files: { "notes.txt": "0".repeat(64) } },
@@ -508,7 +508,7 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
     ],
   };
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
@@ -569,13 +569,20 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
     // reason is reported instead of a generic transport message.
     await assert.rejects(unverified.result, /submission outcome is unknown/);
   }
+
+  // A canceled submission is a settled failure, not an acceptance.
+  const canceled = await reply({ list: [{ id: "sub1", emailId: "draft1", undoStatus: "canceled" }] });
+  await assert.rejects(canceled.result, /JMAP submission failed/);
+  // A stored submission without an undoStatus also stays unproven.
+  const unlabeled = await reply({ list: [{ id: "sub1", emailId: "draft1" }] });
+  await assert.rejects(unlabeled.result, /submission outcome is unknown/);
 });
 
 test("JMAP new mail creates one plain text draft and submits it once", async () => {
   const mock = harness();
   const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
@@ -610,11 +617,22 @@ test("JMAP new mail creates one plain text draft and submits it once", async () 
   mock.done();
 });
 
+test("JMAP outbound requires EMAIL_JMAP_SUBMIT", () => {
+  const base = {
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
+  };
+  // Without the opt-in every submission request would omit the capability and
+  // fail only after the draft was already stored.
+  assert.throws(() => outboundPolicy(base), /EMAIL_JMAP_SUBMIT/);
+  assert.equal(outboundPolicy({ ...base, EMAIL_JMAP_SUBMIT: "true" })?.kind, "jmap");
+});
+
 test("JMAP submission refuses non plain text originals", async () => {
   const mock = harness();
   const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
   });
   const base = {
