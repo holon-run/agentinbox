@@ -92,6 +92,11 @@ export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
   const auth = authorization(env);
   if (!auth) return;
   if (transport(env) !== "smtp") {
+    // Submission is opt-in because every request must declare the capability;
+    // without it the tools would only fail after their draft is already stored.
+    if (env.EMAIL_JMAP_SUBMIT !== "true") {
+      throw new PluginError("EMAIL_JMAP_SUBMIT=true is required for outbound on a JMAP mailbox.");
+    }
     const from = setting("EMAIL_SMTP_FROM", () => address(env.EMAIL_SMTP_FROM));
     return { ...auth, kind: "jmap", from };
   }
