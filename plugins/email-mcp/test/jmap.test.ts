@@ -698,15 +698,29 @@ test("JMAP submission keeps method errors and draft failures definite", async ()
   draft.done();
 });
 
-test("JMAP submission lookup keeps a lost response unproven", async () => {
-  // The submission call itself succeeded but reported no status; the confirming
-  // read failed, so the send still cannot be proven or safely repeated.
+test("JMAP submission treats a created submission without an id as unproven", async () => {
+  // The response says a submission was created but gives no id to verify it;
+  // that still cannot prove the send failed, so it must stay unproven.
   const mock = harness();
   newMailExchange(mock);
-  mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
-  mock.httpError("EmailSubmission/get", 502);
+  mock.call("EmailSubmission/set", { created: { s: {} }, notCreated: {} }, undefined, "EmailSubmission/set", true);
   await assert.rejects(sendNewMail(mock), /submission outcome is unknown/);
   mock.done();
+});
+
+test("JMAP submission lookup keeps a lost response unproven", async () => {
+  // The submission call itself succeeded but reported no status; every
+  // confirming-read failure leaves the send unproven and unsafe to repeat.
+  for (const scenario of ["gateway", "rate", "method"] as const) {
+    const mock = harness();
+    newMailExchange(mock);
+    mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
+    if (scenario === "gateway") mock.httpError("EmailSubmission/get", 502);
+    else if (scenario === "rate") mock.httpError("EmailSubmission/get", 429);
+    else mock.call("EmailSubmission/get", { type: "serverFail" }, undefined, "error", true);
+    await assert.rejects(sendNewMail(mock), /submission outcome is unknown/);
+    mock.done();
+  }
 });
 
 test("JMAP outbound requires EMAIL_JMAP_SUBMIT", () => {

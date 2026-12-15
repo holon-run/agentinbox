@@ -84,14 +84,14 @@ export async function requestBytes(url: URL, init: RequestInit, maxBytes: number
     }
     if (Number(res.headers.get("content-length")) > maxBytes) {
       await res.body?.cancel();
-      throw new PluginError("Email provider response exceeds the byte limit.");
+      throw new UnprovenRequestError("Email provider response exceeds the byte limit.");
     }
     if (!res.body) return Buffer.alloc(0);
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of res.body) {
       total += chunk.byteLength;
-      if (total > maxBytes) throw new PluginError("Email provider response exceeds the byte limit.");
+      if (total > maxBytes) throw new UnprovenRequestError("Email provider response exceeds the byte limit.");
       chunks.push(Buffer.from(chunk));
     }
     return Buffer.concat(chunks, total);

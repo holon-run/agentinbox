@@ -621,7 +621,10 @@ export class Jmap implements Provider {
         onSuccessDestroyOriginal: true,
       });
       const created = submissionObject(submissionObject(result.created).s);
-      if (Object.keys(submissionObject(result.notCreated)).length || !created.id) throw new PluginError("JMAP submission failed.");
+      // An explicit notCreated entry is a proven refusal; a created object that
+      // carries no id still cannot prove the submission was not delivered.
+      if (Object.keys(submissionObject(result.notCreated)).length) throw new PluginError("JMAP submission failed.");
+      if (!created.id) throw unknownOutcome();
       submissionId = id(created.id);
       undoStatus = created.undoStatus;
     } catch (error) {
@@ -638,9 +641,11 @@ export class Jmap implements Provider {
         ids: [submissionId], properties: ["id", "undoStatus"],
       });
       [item] = array(stored.list).map(submissionObject);
-    } catch (error) {
-      if (error instanceof UnprovenRequestError) throw unknownOutcome();
-      throw error;
+    } catch {
+      // The submission already exists at this point, so no confirmation-read
+      // failure (gateway error, method-level error, oversized response) can
+      // prove it was not delivered.
+      throw unknownOutcome();
     }
     if (item === undefined || item.id !== submissionId) throw unknownOutcome();
     // `canceled` is a settled negative outcome; only `final` proves the send.
