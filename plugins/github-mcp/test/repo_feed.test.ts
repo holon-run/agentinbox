@@ -11,6 +11,19 @@ const PUSH = repoEvent("99999999999999999", {
   type: "PushEvent", payload: {}, created_at: "2026-12-02T11:00:00Z",
 });
 
+/**
+ * One `opened` event per issue: GitHub opens an issue once, so a second
+ * `opened` event for the same issue is a republication and is suppressed
+ * (#352). Distinct issue numbers keep these feed-window tests focused on
+ * the window and budget behaviour.
+ */
+function issueOpened(id: string, createdAt?: string): Record<string, unknown> {
+  return repoEvent(id, {
+    ...(createdAt ? { created_at: createdAt } : {}),
+    payload: { action: "opened", issue: { number: Number(id), title: `issue ${id}` } },
+  });
+}
+
 function prComment(id: string, createdAt: string) {
   return repoEvent(id, {
     type: "IssueCommentEvent",
@@ -41,18 +54,18 @@ function feedApi(pages: Array<Array<Record<string, unknown>>>, pull = pullReques
 
 test("#300: repo initialization snapshots all pages; later known pages do not stop the scan", async () => {
   const args = { ...REPO_ARGS, perPage: 2 };
-  const history = repoEvent("100", { created_at: "2026-12-02T10:59:00Z" });
-  const baseline = await pollRepoEvents(feedApi([[PUSH, history], [repoEvent("101")]]), args, null, {});
+  const history = issueOpened("100", "2026-12-02T10:59:00Z");
+  const baseline = await pollRepoEvents(feedApi([[PUSH, history], [issueOpened("101")]]), args, null, {});
   assert.deepEqual(baseline.events, []);
-  const feed = [[PUSH, history], [repoEvent("101"), prComment("12", "2026-12-02T11:01:00Z")],
-    [prComment("12", "2026-12-02T11:01:00Z"), repoEvent("11", { created_at: "2026-12-02T11:01:00Z" })]];
+  const feed = [[PUSH, history], [issueOpened("101"), prComment("12", "2026-12-02T11:01:00Z")],
+    [prComment("12", "2026-12-02T11:01:00Z"), issueOpened("11", "2026-12-02T11:01:00Z")]];
   const first = await pollRepoEvents(feedApi(feed), args, baseline.cursor, {});
   assert.deepEqual(first.events.map(({ eventId }) => eventId), [
     `github:${REPO}:event:11`, `github:${REPO}:event:12`,
   ]);
 
   // A later poll can expose a newly visible ID with an older timestamp.
-  feed[2] = [repoEvent("5", { created_at: "2026-12-02T10:58:00Z" })];
+  feed[2] = [issueOpened("5", "2026-12-02T10:58:00Z")];
   const late = await pollRepoEvents(feedApi(feed), args, first.cursor, {});
   assert.deepEqual(late.events.map(({ eventId }) => eventId), [`github:${REPO}:event:5`]);
   const repeat = await pollRepoEvents(feedApi(feed), args, late.cursor, {});
@@ -71,13 +84,13 @@ test("#300: PR snapshot does not suppress newer comments with lower feed IDs", a
 });
 
 test("#300: a v1 repo cursor rescans visible IDs under the delivery budget", async () => {
-  const anchor = repoEvent("800", { created_at: "2026-12-02T11:00:00Z" });
+  const anchor = issueOpened("800", "2026-12-02T11:00:00Z");
   const cursor = encodeCursorJson({
     v: 1, kind: "repo.events", lastEventId: anchor.id, seenPrOpened: [17],
     pullsWatermark: "2026-12-02T11:00:00Z",
   });
-  const feed = [[repoEvent("1", { created_at: "2026-12-02T11:02:00Z" }),
-    repoEvent("2", { created_at: "2026-12-02T11:01:00Z" }), anchor]];
+  const feed = [[issueOpened("1", "2026-12-02T11:02:00Z"),
+    issueOpened("2", "2026-12-02T11:01:00Z"), anchor]];
   const first = await pollRepoEvents(feedApi(feed), REPO_ARGS, cursor, { maxEvents: 1 });
   assert.deepEqual(first.events.map(({ eventId }) => eventId), [`github:${REPO}:event:2`]);
   assert.equal(first.hasMore, true);

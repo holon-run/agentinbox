@@ -39,13 +39,18 @@ import { pollRepoEvents, REPO_EVENTS_EVENT_NAME } from "./repo_events";
 import { callGithubTool, listGithubTools } from "./tools";
 import { asRecord, asString } from "./shared";
 
+/** Diagnostics that must stay traceable without changing the event stream. */
+function logPluginDiagnostic(message: string): void {
+  process.stderr.write(`agentinbox-github-mcp: ${message}\n`);
+}
+
 export interface EventPlane {
   descriptor: EventDescriptor;
   poll(
     api: GithubApi,
     argumentsValue: Record<string, unknown>,
     cursor: string | null | undefined,
-    options: { maxEvents?: number; maxAgeMs?: number },
+    options: { maxEvents?: number; maxAgeMs?: number; log?: (message: string) => void },
   ): Promise<{ events: EventsPollResult["events"]; cursor: string | null; hasMore: boolean; nextPollMs: number }>;
 }
 
@@ -322,6 +327,7 @@ async function dispatchEventsPoll(request: JsonRpcRequest, api: GithubApi): Prom
   const outcome = await plane.poll(api, params.arguments ?? {}, params.cursor, {
     maxEvents: params.maxEvents,
     maxAgeMs: params.maxAgeMs,
+    log: logPluginDiagnostic,
   });
   return {
     resultType: "complete",

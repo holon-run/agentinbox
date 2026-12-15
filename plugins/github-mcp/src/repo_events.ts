@@ -7,6 +7,11 @@
  *   burst is not silently dropped between cycles (#282);
  * - PR-opened compensation via `/pulls?sort=updated` with an updated_at
  *   watermark and stable synthetic event ids (#221);
+ * - #352: suppression of re-emitted `IssuesEvent.opened` events. GitHub
+ *   republishes the opening of an old issue under a fresh event id, so the
+ *   event-id dedup cannot see it; the suppression is per subscription and
+ *   decided from the subscription's own delivery record plus the activation
+ *   checkpoint, never from a hard-coded time threshold;
  * - event payload normalization identical in spirit to
  *   `normalizeGithubRepoEvent`, plus `_meta["io.holon.inbox"]` hints
  *   mirroring the daemon's notification grouping families.
@@ -23,6 +28,8 @@ export const REPO_EVENTS_EVENT_NAME = "github.repo.events";
 
 const DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS = 30;
 const MAX_SEEN_PR_OPENED = 200;
+/** #352: delivered `IssuesEvent.opened` issue numbers kept per subscription. */
+const MAX_SEEN_ISSUE_OPENED = 500;
 const MAX_PULLS_PAGES_PER_POLL = 3;
 const MAX_PULLS_PER_POLL = 50;
 
@@ -43,6 +50,40 @@ interface RepoEventsCursorState {
   pullsBaseline?: string;
   pullsWatermark?: string;
   seenPrOpened?: number[];
+  /**
+   * #352: issue numbers whose `IssuesEvent.opened` this subscription already
+   * delivered. A republished opening carries a fresh event id, so the
+   * event-id dedup cannot recognize it; this record is the proof that the
+   * opening is a duplicate for this subscription.
+   */
+  seenIssueOpened?: number[];
+  /**
+   * #352: the instant this subscription started observing (or when the cursor
+   * was first upgraded). Issues created before it were never new to this
+   * subscription, so a later `opened` event for them cannot announce a new
+   * issue.
+   */
+  issuesBaseline?: string;
+  /** #352: repo this cursor belongs to; issue numbers are repo-scoped. */
+  repo?: string;
+  /** #352: last suppressed opening, so the filter reason stays traceable. */
+  issueOpenedFiltered?: IssueOpenedFiltered;
+}
+
+export type IssueOpenedFilterReason = "already_delivered" | "created_before_activation";
+
+export interface IssueOpenedSuppression {
+  reason: IssueOpenedFilterReason;
+  /** Raw GitHub event id of the suppressed event. */
+  eventId: string;
+  issueNumber: number;
+  eventCreatedAt?: string;
+  issueCreatedAt?: string;
+}
+
+export interface IssueOpenedFiltered extends IssueOpenedSuppression {
+  /** Cumulative number of openings this subscription suppressed. */
+  count: number;
 }
 
 const HYDRATABLE_EVENT_TYPES = new Set(["PullRequestReviewEvent", "PullRequestReviewCommentEvent"]);
@@ -71,7 +112,7 @@ export async function pollRepoEvents(
   api: GithubApi,
   rawArgs: Record<string, unknown>,
   rawCursor: string | null | undefined,
-  options: { maxEvents?: number; maxAgeMs?: number },
+  options: { maxEvents?: number; maxAgeMs?: number; log?: (message: string) => void },
 ): Promise<RepoEventsPollOutcome> {
   const args = parseRepoEventsArguments(rawArgs);
   const { owner, name: repo } = parseRepoRef(args.repo);
@@ -89,12 +130,34 @@ export async function pollRepoEvents(
       pullsBaseline,
       pullsWatermark: pullsBaseline,
       seenPrOpened: [],
+      // #352: the instant this subscription started observing. Issues
+      // created before it were never new to this subscription, so a later
+      // `opened` event for them cannot announce a new issue.
+      issuesBaseline: api.now().toISOString(),
+      seenIssueOpened: [],
+      repo: args.repo,
     };
     return { events: [], cursor: encodeState(state), hasMore: false, nextPollMs };
   }
 
   const state = cursorState;
+  if (state.repo !== undefined && state.repo !== args.repo) {
+    // Issue numbers are repo-scoped: the delivered-opening records and the
+    // activation baseline of the previous repo must not leak into the new one.
+    state.seenIssueOpened = [];
+    state.issueOpenedFiltered = undefined;
+    state.issuesBaseline = api.now().toISOString();
+  }
+  state.repo = args.repo;
+  if (state.issuesBaseline === undefined) {
+    // Cursor predates #352: adopt this poll as the activation point so the
+    // rule degrades to "issues created before this point are not new"
+    // instead of losing the protection.
+    state.issuesBaseline = api.now().toISOString();
+  }
   const seenPrOpened = new Set(state.seenPrOpened ?? []);
+  const seenIssueOpened = new Set(state.seenIssueOpened ?? []);
+  const activationSecond = toEpochSecond(state.issuesBaseline);
   const seen = new Set(state.seenEventIds);
   let hasMore = false;
   let events: PluginEvent[] = [];
@@ -120,6 +183,23 @@ export async function pollRepoEvents(
       seen.add(id);
       continue;
     }
+    const openedIssueNumber = issueOpenedNumber(item);
+    const suppression = openedIssueNumber === undefined
+      ? undefined
+      : issueOpenedSuppression(event, openedIssueNumber, {
+          delivered: seenIssueOpened,
+          activationSecond,
+        });
+    if (suppression) {
+      // #352: GitHub republishes the opening of an old issue under a fresh
+      // event id, so the event-id dedup cannot see it. Suppress the wakeup
+      // here: either this subscription already delivered the opening, or the
+      // issue predates the activation checkpoint and was never new to it.
+      seen.add(id);
+      state.issueOpenedFiltered = recordIssueOpenedFilter(state.issueOpenedFiltered, suppression);
+      options.log?.(describeIssueOpenedSuppression(suppression));
+      continue;
+    }
     if (events.length >= maxEvents) {
       hasMore = true;
       continue;
@@ -128,6 +208,9 @@ export async function pollRepoEvents(
     seen.add(id);
     if (prOpenedNumber !== undefined) {
       seenPrOpened.add(prOpenedNumber);
+    }
+    if (openedIssueNumber !== undefined) {
+      seenIssueOpened.add(openedIssueNumber);
     }
   }
 
@@ -150,6 +233,7 @@ export async function pollRepoEvents(
   }
 
   state.seenPrOpened = boundSeenPrOpened(seenPrOpened);
+  state.seenIssueOpened = boundSeenIssueOpened(seenIssueOpened);
   return { events, cursor: encodeState(state), hasMore, nextPollMs };
 }
 
@@ -182,6 +266,10 @@ function decodeCursorState(rawCursor: string | null | undefined): RepoEventsCurs
     pullsBaseline: asString(record.pullsBaseline),
     pullsWatermark: asString(record.pullsWatermark),
     seenPrOpened: Array.isArray(record.seenPrOpened) ? record.seenPrOpened : undefined,
+    seenIssueOpened: decodeSeenIssueNumbers(record.seenIssueOpened),
+    issuesBaseline: asString(record.issuesBaseline),
+    repo: asString(record.repo),
+    issueOpenedFiltered: decodeIssueOpenedFilter(record.issueOpenedFiltered),
   };
 }
 
@@ -279,6 +367,128 @@ function resolveEventNumber(raw: Record<string, unknown>): number | undefined {
 /** True when the normalized item represents a `PullRequestEvent.opened`. */
 function isPrOpenedItem(item: PluginEvent): boolean {
   return item.data.eventType === "PullRequestEvent" && item.data.action === "opened";
+}
+
+/**
+ * #352: the issue number of an `IssuesEvent.opened` for a plain issue.
+ * Pull-request shaped issues keep their own delivery path and are never
+ * suppressed here, and other actions (`reopened`, `closed`, ...) are not
+ * openings at all.
+ */
+function issueOpenedNumber(item: PluginEvent): number | undefined {
+  if (item.data.eventType !== "IssuesEvent" || item.data.action !== "opened") {
+    return undefined;
+  }
+  if (item.data.isPullRequest === true) {
+    return undefined;
+  }
+  return asNumber(item.data.number);
+}
+
+/**
+ * #352: decide whether a republished `IssuesEvent.opened` may wake this
+ * subscription.
+ *
+ * Two criteria, both derived from this subscription's own state:
+ * - `already_delivered`: the opening of that issue was already delivered
+ *   here, so a fresh event id for the same opening is a duplicate by proof;
+ * - `created_before_activation`: the issue was created before this
+ *   subscription started observing, so its opening was either checkpointed
+ *   at activation or is plain history and cannot be a new issue notice.
+ *
+ * The age of the event is never a criterion: a late event is not proof of a
+ * duplicate, so no time threshold is applied. When neither criterion can be
+ * evaluated (no payload timestamp, no activation baseline) the event is
+ * delivered, so a real first opening never regresses.
+ */
+function issueOpenedSuppression(
+  raw: Record<string, unknown>,
+  issueNumber: number,
+  context: { delivered: ReadonlySet<number>; activationSecond?: number },
+): IssueOpenedSuppression | undefined {
+  const issue = asRecord(asRecord(raw.payload).issue);
+  const eventId = asString(raw.id);
+  if (!eventId) {
+    return undefined;
+  }
+  const eventCreatedAt = asString(raw.created_at);
+  const issueCreatedAt = asString(issue.created_at);
+  const detail = {
+    eventId,
+    issueNumber,
+    ...(eventCreatedAt ? { eventCreatedAt } : {}),
+    ...(issueCreatedAt ? { issueCreatedAt } : {}),
+  };
+  if (context.delivered.has(issueNumber)) {
+    return { reason: "already_delivered", ...detail };
+  }
+  const createdSecond = toEpochSecond(issueCreatedAt);
+  if (createdSecond !== undefined && context.activationSecond !== undefined
+      && createdSecond < context.activationSecond) {
+    return { reason: "created_before_activation", ...detail };
+  }
+  return undefined;
+}
+
+function recordIssueOpenedFilter(
+  previous: IssueOpenedFiltered | undefined,
+  suppression: IssueOpenedSuppression,
+): IssueOpenedFiltered {
+  return { ...suppression, count: (previous?.count ?? 0) + 1 };
+}
+
+function describeIssueOpenedSuppression(suppression: IssueOpenedSuppression): string {
+  return [
+    "github.repo.events suppressed a republished IssuesEvent.opened",
+    `reason=${suppression.reason}`,
+    `issue=${suppression.issueNumber}`,
+    `event=${suppression.eventId}`,
+    `event_created_at=${suppression.eventCreatedAt ?? "unknown"}`,
+    `issue_created_at=${suppression.issueCreatedAt ?? "unknown"}`,
+  ].join(" ");
+}
+
+function boundSeenIssueOpened(seen: Set<number>): number[] {
+  return Array.from(seen).slice(-MAX_SEEN_ISSUE_OPENED);
+}
+
+function decodeSeenIssueNumbers(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const numbers = raw.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return numbers.length > 0 ? numbers : undefined;
+}
+
+function decodeIssueOpenedFilter(raw: unknown): IssueOpenedFiltered | undefined {
+  const record = asRecord(raw);
+  const reason = asString(record.reason);
+  if (reason !== "already_delivered" && reason !== "created_before_activation") {
+    return undefined;
+  }
+  const issueNumber = asNumber(record.issueNumber);
+  const eventId = asString(record.eventId);
+  if (issueNumber === undefined || !eventId) {
+    return undefined;
+  }
+  const eventCreatedAt = asString(record.eventCreatedAt);
+  const issueCreatedAt = asString(record.issueCreatedAt);
+  return {
+    reason,
+    eventId,
+    issueNumber,
+    ...(eventCreatedAt ? { eventCreatedAt } : {}),
+    ...(issueCreatedAt ? { issueCreatedAt } : {}),
+    count: asNumber(record.count) ?? 1,
+  };
+}
+
+function toEpochSecond(value: string | undefined): number | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : undefined;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { createFakeApi, decodeCursorJson, jsonResponse, repoEvent, test, assert } from "./helpers";
+import { createFakeApi, decodeCursorJson, encodeCursorJson, jsonResponse, repoEvent, test, assert } from "./helpers";
 import { normalizeRepoEventItem, pollRepoEvents } from "../src/repo_events";
 
 const REPO = "example/playground";
@@ -310,7 +310,11 @@ test("maxEvents truncates with hasMore and leaves undelivered IDs uncheckpointed
   const cursor = Buffer.from(
     JSON.stringify({ v: 1, kind: "repo.events", lastEventId: "800", pullsWatermark: "2026-12-02T11:00:00Z" }),
   ).toString("base64url");
-  const feed = [803, 802, 801].map((id) => repoEvent(String(id)));
+  // Distinct issues: GitHub opens an issue once, so a second `opened` event
+  // for the same issue is a republication and gets suppressed (#352).
+  const feed = [803, 802, 801].map((id) => repoEvent(String(id), {
+    payload: { action: "opened", issue: { number: id, title: `issue ${id}` } },
+  }));
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
     pullsRoute([]),
@@ -565,4 +569,344 @@ test("invalid repo argument fails", async () => {
   const api = createFakeApi([]);
   await assert.rejects(() => pollRepoEvents(api, {}, null, {}), /repo/);
   await assert.rejects(() => pollRepoEvents(api, { repo: "not-a-full-ref" }, null, {}), /owner\/name/);
+});
+
+// ---------------------------------------------------------------------------
+// #352: GitHub republishes the opening of an old issue under a fresh event
+// id, so the event-id dedup cannot see it. The suppression below is decided
+// per subscription, never from a hard-coded time threshold.
+// ---------------------------------------------------------------------------
+
+function issueOpenedEvent(options: {
+  id: string;
+  issueNumber: number;
+  issueCreatedAt: string;
+  eventCreatedAt: string;
+  action?: string;
+  pullRequest?: boolean;
+}): Record<string, unknown> {
+  const issue: Record<string, unknown> = {
+    number: options.issueNumber,
+    title: `issue ${options.issueNumber}`,
+    html_url: `https://github.test/example/playground/issues/${options.issueNumber}`,
+    created_at: options.issueCreatedAt,
+  };
+  if (options.pullRequest) {
+    issue.pull_request = { number: 55 };
+  }
+  return repoEvent(options.id, {
+    type: "IssuesEvent",
+    created_at: options.eventCreatedAt,
+    payload: { action: options.action ?? "opened", issue },
+  });
+}
+
+function commentEvent(id: string, issueNumber: number, createdAt: string): Record<string, unknown> {
+  return repoEvent(id, {
+    type: "IssueCommentEvent",
+    created_at: createdAt,
+    payload: {
+      action: "created",
+      issue: { number: issueNumber, title: `issue ${issueNumber}` },
+      comment: { id: Number(id), body: "ping" },
+    },
+  });
+}
+
+test("#352: an opening this subscription already delivered is not delivered again", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T12:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+
+  // Activation: the subscription starts from now and replays nothing.
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+  assert.equal(activated.events.length, 0);
+  assert.equal(decodeCursorJson(activated.cursor).issuesBaseline, "2026-12-14T12:00:00.000Z");
+
+  // The genuine opening of issue #42 arrives after the activation point.
+  feed = [issueOpenedEvent({
+    id: "501",
+    issueNumber: 42,
+    issueCreatedAt: "2026-12-14T12:00:10Z",
+    eventCreatedAt: "2026-12-14T12:00:12Z",
+  })];
+  now = new Date("2026-12-14T12:00:30Z");
+  const opened = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(opened.events.length, 1);
+  assert.equal(opened.events[0].data.number, 42);
+  assert.equal(opened.events[0].data.action, "opened");
+  assert.deepEqual(decodeCursorJson(opened.cursor).seenIssueOpened, [42]);
+
+  // GitHub republishes the same opening under a fresh event id.
+  feed = [
+    issueOpenedEvent({
+      id: "501",
+      issueNumber: 42,
+      issueCreatedAt: "2026-12-14T12:00:10Z",
+      eventCreatedAt: "2026-12-14T12:00:12Z",
+    }),
+    issueOpenedEvent({
+      id: "502",
+      issueNumber: 42,
+      issueCreatedAt: "2026-12-14T12:00:10Z",
+      eventCreatedAt: "2026-12-14T13:40:00Z",
+    }),
+  ];
+  now = new Date("2026-12-14T13:40:10Z");
+  const republished = await pollRepoEvents(api, { repo: REPO }, opened.cursor, {});
+  assert.equal(republished.events.length, 0);
+  const state = decodeCursorJson(republished.cursor);
+  const filtered = state.issueOpenedFiltered as Record<string, unknown>;
+  assert.equal(filtered.reason, "already_delivered");
+  assert.equal(filtered.issueNumber, 42);
+  assert.equal(filtered.eventId, "502");
+  assert.equal(filtered.count, 1);
+  // The filtered event still advances the source cursor.
+  assert.ok(new Set(state.seenEventIds as string[]).has("502"));
+});
+
+test("#352: an issue created before the subscription started is not announced as new", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+  assert.equal(activated.events.length, 0);
+
+  // GitHub publishes an `opened` event for an issue that was created before
+  // the subscription started observing, with a fresh event id.
+  feed = [issueOpenedEvent({
+    id: "23415934093",
+    issueNumber: 5367,
+    issueCreatedAt: "2026-12-14T15:06:31Z",
+    eventCreatedAt: "2026-12-14T16:17:40Z",
+  })];
+  now = new Date("2026-12-14T16:20:00Z");
+  const outcome = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(outcome.events.length, 0);
+  const filtered = decodeCursorJson(outcome.cursor).issueOpenedFiltered as Record<string, unknown>;
+  assert.equal(filtered.reason, "created_before_activation");
+  assert.equal(filtered.issueNumber, 5367);
+  assert.equal(filtered.eventId, "23415934093");
+  assert.equal(filtered.issueCreatedAt, "2026-12-14T15:06:31Z");
+  assert.equal(filtered.eventCreatedAt, "2026-12-14T16:17:40Z");
+});
+
+test("#352: a late event is not proof of a duplicate, so a genuine first opening is still delivered", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T12:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+
+  // The issue was created after the activation point, but GitHub published
+  // the opening hours later. Age alone never suppresses it.
+  feed = [issueOpenedEvent({
+    id: "601",
+    issueNumber: 43,
+    issueCreatedAt: "2026-12-14T12:00:10Z",
+    eventCreatedAt: "2026-12-14T18:33:07Z",
+  })];
+  now = new Date("2026-12-14T18:34:00Z");
+  const outcome = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.number, 43);
+  assert.equal(outcome.events[0].eventId, `github:${REPO}:event:601`);
+});
+
+test("#352: reopened and other issue actions are never suppressed", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+
+  feed = [
+    issueOpenedEvent({
+      id: "701",
+      issueNumber: 5367,
+      issueCreatedAt: "2026-12-14T15:06:31Z",
+      eventCreatedAt: "2026-12-14T16:17:40Z",
+      action: "reopened",
+    }),
+    issueOpenedEvent({
+      id: "702",
+      issueNumber: 5367,
+      issueCreatedAt: "2026-12-14T15:06:31Z",
+      eventCreatedAt: "2026-12-14T16:18:40Z",
+      action: "closed",
+    }),
+  ];
+  now = new Date("2026-12-14T16:20:00Z");
+  const outcome = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(outcome.events.length, 2);
+  assert.deepEqual(outcome.events.map((event) => event.data.action), ["reopened", "closed"]);
+  assert.deepEqual(decodeCursorJson(outcome.cursor).seenIssueOpened, []);
+});
+
+test("#352: pull-request shaped issues keep their delivery", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+
+  // The very same shape would be suppressed for a plain issue, but a pull
+  // request keeps its own delivery path.
+  feed = [issueOpenedEvent({
+    id: "801",
+    issueNumber: 900,
+    issueCreatedAt: "2026-12-14T15:06:31Z",
+    eventCreatedAt: "2026-12-14T16:17:40Z",
+    pullRequest: true,
+  })];
+  now = new Date("2026-12-14T16:20:00Z");
+  const outcome = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.isPullRequest, true);
+  assert.deepEqual(decodeCursorJson(outcome.cursor).seenIssueOpened, []);
+});
+
+test("#352: a republished opening does not drop the other events of the same page", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+
+  feed = [
+    issueOpenedEvent({
+      id: "901",
+      issueNumber: 5367,
+      issueCreatedAt: "2026-12-14T15:06:31Z",
+      eventCreatedAt: "2026-12-14T16:17:40Z",
+    }),
+    commentEvent("902", 5367, "2026-12-14T16:18:00Z"),
+  ];
+  now = new Date("2026-12-14T16:20:00Z");
+  const outcome = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.eventType, "IssueCommentEvent");
+  const state = decodeCursorJson(outcome.cursor);
+  assert.ok(new Set(state.seenEventIds as string[]).has("901"));
+  assert.ok(new Set(state.seenEventIds as string[]).has("902"));
+});
+
+test("#352: a fully filtered page still advances the source cursor", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+
+  feed = [issueOpenedEvent({
+    id: "1001",
+    issueNumber: 5367,
+    issueCreatedAt: "2026-12-14T15:06:31Z",
+    eventCreatedAt: "2026-12-14T16:17:40Z",
+  })];
+  now = new Date("2026-12-14T16:20:00Z");
+  const outcome = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(outcome.events.length, 0);
+  assert.equal(outcome.hasMore, false);
+  assert.ok(new Set(decodeCursorJson(outcome.cursor).seenEventIds as string[]).has("1001"));
+});
+
+test("#352: the suppression survives a cursor round trip", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+  feed = [issueOpenedEvent({
+    id: "1101",
+    issueNumber: 5367,
+    issueCreatedAt: "2026-12-14T15:06:31Z",
+    eventCreatedAt: "2026-12-14T16:17:40Z",
+  })];
+  now = new Date("2026-12-14T16:20:00Z");
+  const filtered = await pollRepoEvents(api, { repo: REPO }, activated.cursor, {});
+  assert.equal(filtered.events.length, 0);
+
+  // A restart persists the cursor and reads it back unchanged.
+  const reloaded = encodeCursorJson(decodeCursorJson(filtered.cursor));
+  const afterRestart = await pollRepoEvents(api, { repo: REPO }, reloaded, {});
+  assert.equal(afterRestart.events.length, 0);
+  const state = decodeCursorJson(afterRestart.cursor);
+  assert.equal((state.issueOpenedFiltered as Record<string, unknown>).reason, "created_before_activation");
+  assert.ok(new Set(state.seenEventIds as string[]).has("1101"));
+});
+
+test("#352: delivered-opening records do not leak across repositories", async () => {
+  const other = "example/other";
+  const cursor = encodeCursorJson({
+    v: 2,
+    kind: "repo.events",
+    seenEventIds: ["500"],
+    repo: REPO,
+    seenIssueOpened: [42],
+    issuesBaseline: "2026-12-14T00:00:00.000Z",
+  });
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T10:01:00Z");
+  const otherApi = createFakeApi([
+    { match: (url) => url.includes(`/repos/${other}/events`), respond: () => jsonResponse(feed) },
+    { match: (url) => url.includes(`/repos/${other}/pulls`), respond: () => jsonResponse([]) },
+  ], () => now);
+
+  // The repository switch resets the issue-scoped records.
+  const switched = await pollRepoEvents(otherApi, { repo: other }, cursor, {});
+  assert.equal(switched.events.length, 0);
+  assert.equal(decodeCursorJson(switched.cursor).repo, other);
+
+  feed = [issueOpenedEvent({
+    id: "1201",
+    issueNumber: 42,
+    issueCreatedAt: "2026-12-14T10:02:00Z",
+    eventCreatedAt: "2026-12-14T10:02:05Z",
+  })];
+  now = new Date("2026-12-14T10:05:00Z");
+  const outcome = await pollRepoEvents(otherApi, { repo: other }, switched.cursor, {});
+  assert.equal(outcome.events.length, 1);
+  assert.equal(outcome.events[0].data.number, 42);
+});
+
+test("#352: the filter reason is logged for traceability", async () => {
+  let feed: Array<Record<string, unknown>> = [];
+  let now = new Date("2026-12-14T16:00:00Z");
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ], () => now);
+  const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
+  feed = [issueOpenedEvent({
+    id: "23415934093",
+    issueNumber: 5367,
+    issueCreatedAt: "2026-12-14T15:06:31Z",
+    eventCreatedAt: "2026-12-14T16:17:40Z",
+  })];
+  now = new Date("2026-12-14T16:20:00Z");
+  const lines: string[] = [];
+  await pollRepoEvents(api, { repo: REPO }, activated.cursor, { log: (message) => lines.push(message) });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /reason=created_before_activation/);
+  assert.match(lines[0], /issue=5367/);
+  assert.match(lines[0], /event=23415934093/);
 });
