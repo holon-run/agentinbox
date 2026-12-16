@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  type Attachment, type JmapSync, type Json, type Message, type Page, type Provider,
+  type Attachment, type JmapSync, type Json, type Message, type OutboundAttachment, type Page, type Provider,
   PluginError, UnprovenRequestError, record, requestBytes, requestJson, secureUrl,
 } from "./provider";
 
@@ -22,6 +22,7 @@ interface Account {
   api: URL;
   id: string;
   downloadUrl?: string;
+  uploadUrl?: string;
   maxObjectsInGet?: number;
 }
 
@@ -198,6 +199,22 @@ function downloadTarget(template: string, origin: string, accountId: string, blo
   return pinnedUrl(expanded, origin);
 }
 
+function uploadTarget(template: string, origin: string, accountId: string): URL {
+  // The upload URL is a URI Template that only needs the account ID substituted.
+  // Reject any other variable or cross-origin target before sending blob content.
+  const authority = /^https:\/\/([^/?#\\]+)/i.exec(template)?.[1];
+  if (!authority || /[{}]/.test(authority) || /[\\\s]/.test(template) || /%(?![A-Fa-f0-9]{2})/.test(template)) {
+    throw new PluginError("Invalid JMAP upload URL template.");
+  }
+  let substituted = false;
+  const expanded = template.replace(/\{accountId\}/g, () => {
+    substituted = true;
+    return accountId;
+  });
+  if (!substituted || /[{}]/.test(expanded)) throw new PluginError("Invalid JMAP upload URL template.");
+  return pinnedUrl(expanded, origin);
+}
+
 export class Jmap implements Provider {
   private readonly endpoint: URL;
   private readonly headers: { authorization: string };
@@ -247,6 +264,7 @@ export class Jmap implements Provider {
       id: account,
       maxObjectsInGet,
       downloadUrl: downloadUrl ?? optionalString(session.downloadUrl),
+      uploadUrl: optionalString(session.uploadUrl),
     };
   }
 
@@ -526,12 +544,32 @@ export class Jmap implements Provider {
     return id(selected.id);
   }
 
+  // A JMAP server accepts raw blobs through the session's upload URL; the
+  // returned blob IDs can then be referenced from a draft's attachment parts.
+  private async uploadAttachments(account: Account, attachments: OutboundAttachment[]): Promise<Json[]> {
+    if (!account.uploadUrl) throw new PluginError("JMAP attachment upload URL is not configured.");
+    const url = uploadTarget(account.uploadUrl, this.endpoint.origin, account.id);
+    const uploaded: Json[] = [];
+    for (const attachment of attachments) {
+      const result = await requestJson(url, {
+        method: "POST",
+        headers: { ...this.headers, "content-type": attachment.contentType },
+        body: new Uint8Array(attachment.content),
+      }, this.options.fetcher);
+      if (result.accountId !== undefined && id(result.accountId) !== account.id) throw malformed();
+      uploaded.push({
+        blobId: id(result.blobId), type: attachment.contentType, name: attachment.filename, disposition: "attachment",
+      });
+    }
+    return uploaded;
+  }
+
   // The server composes the MIME message from a draft, so the plugin copies only
-  // routing fields and a plain text body. A returned draftId means the mailbox
+  // routing fields, a plain text body and uploaded attachment parts. A returned draftId means the mailbox
   // still holds that draft; outbound retry paths can destroy it instead of
   // duplicating the message, and it never appears in the user's Sent folder as a
   // duplicate copy.
-  async submissionSource(messageId: string, from: string, to: string, cc?: string[]): Promise<{ headers: unknown; subject?: string; draftId: string }> {
+  async submissionSource(messageId: string, from: string, to: string, cc?: string[], attachments?: OutboundAttachment[]): Promise<{ headers: unknown; subject?: string; draftId: string }> {
     // Body values are only materialized when the call asks for them; without this
     // option the server returns an empty `bodyValues` map and no text can be copied.
     const data = await this.requireEmail(messageId, ["id", "headers", "subject", "mailboxIds", "bodyStructure",
@@ -570,6 +608,7 @@ export class Jmap implements Provider {
     compose.bodyValues = { b1: { value } };
     compose.textBody = [{ partId: "b1", type: optionalString(structure.type) ?? "text/plain" }];
     compose.htmlBody = [];
+    if (attachments?.length) compose.attachments = await this.uploadAttachments(account, attachments);
     const drafts = await this.sendMailbox(account);
     compose.mailboxIds = { [drafts]: true };
     // The drafts mailbox's role already marks the message; a server that keeps an
@@ -581,9 +620,9 @@ export class Jmap implements Provider {
     return { headers: replyThread(data), subject: optionalString(data.subject), draftId: id(created.id) };
   }
 
-  // New mail has no original to copy, so the plugin supplies only routing fields and
-  // the plain text body; the server still owns MIME composition and the RFC Message-ID.
-  async submissionDraft(letter: { from: string; to: string; subject: string; text: string; cc?: string[] }): Promise<string> {
+  // New mail has no original to copy, so the plugin supplies only routing fields,
+  // the plain text body and uploaded attachments; the server still owns MIME composition and the RFC Message-ID.
+  async submissionDraft(letter: { from: string; to: string; subject: string; text: string; cc?: string[]; attachments?: OutboundAttachment[] }): Promise<string> {
     const account = await this.getAccount();
     const compose: Json = {
       from: [{ email: letter.from }],
@@ -596,6 +635,7 @@ export class Jmap implements Provider {
       keywords: { $seen: true },
     };
     if (letter.cc?.length) compose.cc = letter.cc.map(email => ({ email }));
+    if (letter.attachments?.length) compose.attachments = await this.uploadAttachments(account, letter.attachments);
     const draft = await this.call(account, "Email/set", { create: { d: compose } });
     const created = record(record(draft.created).d);
     if (Object.keys(record(draft.notCreated)).length || !created.id) throw new PluginError("JMAP draft creation failed.");

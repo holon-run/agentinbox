@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { Jmap } from "../src/jmap";
 import { pollEvents } from "../src/events";
@@ -8,6 +11,7 @@ import type { Json } from "../src/provider";
 const SESSION = "https://mail.example.test/.well-known/jmap";
 const ENDPOINT = "https://mail.example.test/jmap/api";
 const DOWNLOAD = "https://mail.example.test/download/{accountId}/{blobId}/{name}?type={type}";
+const UPLOAD = "https://mail.example.test/upload/{accountId}";
 const CORE = "urn:ietf:params:jmap:core";
 const MAIL = "urn:ietf:params:jmap:mail";
 const SUBMISSION = "urn:ietf:params:jmap:submission";
@@ -49,6 +53,7 @@ function harness() {
           primaryAccounts: { [MAIL]: ACCOUNT },
           apiUrl: ENDPOINT,
           downloadUrl: DOWNLOAD,
+          uploadUrl: UPLOAD,
           ...overrides,
         });
       });
@@ -97,6 +102,15 @@ function harness() {
         return new Response(body);
       });
     },
+    upload(blobId: string, type: string, body: string) {
+      steps.push((url, init) => {
+        assert.equal(init.method, "POST");
+        assert.equal(url.href, UPLOAD.replace("{accountId}", ACCOUNT));
+        assert.equal(new Headers(init.headers).get("content-type"), type);
+        assert.equal(Buffer.from(init.body as Uint8Array).toString(), body);
+        return Response.json({ accountId: ACCOUNT, blobId, type, size: Buffer.byteLength(body) });
+      });
+    },
     done() {
       if (assertion) throw assertion;
       assert.equal(steps.length, 0, "queued requests were not sent");
@@ -140,20 +154,77 @@ test("JMAP reply headers are retrieved only for a matching mailbox", async () =>
   mock.done();
 });
 
-test("JMAP submission refuses attachments on a JMAP mailbox", async () => {
+test("JMAP submission uploads attachment blobs and references them from the draft", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "jmap-upload-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "notes.txt");
+  writeFileSync(path, "attachment body");
+
   const mock = harness();
-  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher, submit: true });
   const policy = outboundPolicy({
     EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
-    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
-  // The plugin composes JMAP messages as plain text, so accepting the parameter
-  // would silently drop attachments; refuse before resolving the message.
-  await assert.rejects(send(policy, "reply_text", { messageId: "msg~1", text: "Thanks", attachments: [] },
-    () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider }) as never, async () => {}),
-  /Attachments are unavailable for this mailbox transport/);
+  mock.session();
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  mock.call("Mailbox/get", { list: [
+    { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
+  ] }, undefined, "Mailbox/get", true);
+  mock.upload("upl1", "text/plain", "attachment body");
+  mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
+    assert.deepEqual(args.create, { d: {
+      from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], subject: "Hello",
+      bodyValues: { b1: { value: "Hi there" } },
+      textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
+      attachments: [{ blobId: "upl1", type: "text/plain", name: "notes.txt", disposition: "attachment" }],
+      mailboxIds: { drafts1: true }, keywords: { $seen: true },
+    } });
+  }, "Email/set", true);
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
+  mock.call("EmailSubmission/get", { list: [{ id: "sub1", emailId: "draft1", undoStatus: "final" }] },
+    undefined, "EmailSubmission/get", true);
+  const result = await send(policy, "send_text",
+    { to: "peer@example.test", subject: "Hello", text: "Hi there", attachments: [path] },
+    () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider }),
+    async () => { throw new Error("SMTP must not run"); });
+  assert.deepEqual(result, { status: "accepted", submissionId: "sub1" });
   mock.done();
+});
+
+test("JMAP attachment uploads require a same-origin upload URL template", async () => {
+  const attachment = { filename: "notes.txt", contentType: "text/plain", content: Buffer.from("notes") };
+  const boxes = (mock: ReturnType<typeof harness>) => {
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
+    mock.call("Mailbox/get", { list: [
+      { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
+    ] }, undefined, "Mailbox/get", true);
+  };
+  // Explicit account mode never fetches the session, so uploads fail clearly.
+  const explicit = harness();
+  const direct = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: explicit.fetcher, submit: true });
+  boxes(explicit);
+  await assert.rejects(direct.submissionDraft({
+    from: "me@example.test", to: "peer@example.test", subject: "Hello", text: "Hi", attachments: [attachment],
+  }), /upload URL is not configured/);
+  explicit.done();
+
+  for (const [uploadUrl, error] of [
+    ["https://other.example.test/upload/{accountId}", /configured origin/],
+    ["https://mail.example.test/upload/{blobId}", /upload URL template/],
+    ["https://{accountId}.example.test/upload", /upload URL template/],
+  ] as const) {
+    const mock = harness();
+    mock.session({ uploadUrl });
+    boxes(mock);
+    const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher, submit: true });
+    await assert.rejects(provider.submissionDraft({
+      from: "me@example.test", to: "peer@example.test", subject: "Hello", text: "Hi", attachments: [attachment],
+    }), error);
+    mock.done();
+  }
 });
 
 test("JMAP declares submission only when the mailbox is configured to submit", async () => {

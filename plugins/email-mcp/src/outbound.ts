@@ -128,7 +128,6 @@ export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
 
 export function outboundTools(policy: Policy | undefined) {
   return tools.filter(tool => policy?.grants.includes(tool.name)).map(tool => {
-    if (policy?.kind !== "smtp") return tool;
     const { inputSchema } = tool;
     return { ...tool, inputSchema: { ...inputSchema, properties: { ...inputSchema.properties, attachments: attachmentSchema } } };
   });
@@ -201,11 +200,7 @@ export async function send(
     throw new InvalidParams("Invalid email text or byte limit exceeded.");
   }
   const ccRecipients = Object.hasOwn(args, "cc") ? ccList(args.cc) : undefined;
-  // Attachments are refused up front on JMAP: the plugin composes those drafts itself,
-  // so accepting the parameter would silently send plain text only.
-  if (Object.hasOwn(args, "attachments") && policy.kind === "jmap") {
-    throw new PluginError("Attachments are unavailable for this mailbox transport.");
-  }
+  const attachments = Object.hasOwn(args, "attachments") ? await loadAttachments(args.attachments) : undefined;
   let destination;
   let draftId;
   let provider;
@@ -219,7 +214,7 @@ export async function send(
       const original = await provider.replySource?.(args.messageId);
       if (!original) throw new PluginError("Email replies unavailable.");
       destination = replyHeaders(original.headers, original.subject);
-      const source = await provider.submissionSource(args.messageId, policy.from, destination.to, ccRecipients);
+      const source = await provider.submissionSource(args.messageId, policy.from, destination.to, ccRecipients, attachments);
       draftId = source.draftId;
     } else {
       if (!provider.replySource) throw new PluginError("Email replies unavailable.");
@@ -241,14 +236,14 @@ export async function send(
   }
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
   if (ccRecipients) letter.cc = ccRecipients;
-  if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(args.attachments);
+  if (attachments) letter.attachments = attachments;
   try {
     // The mailbox server builds the MIME message for JMAP, so no RFC Message-ID exists here.
     if (policy.kind === "jmap") {
       const p = mailbox().provider;
       const submitDraft = p.submit;
       if (!p.submissionDraft || !submitDraft) throw new PluginError("Email sending unavailable.");
-      if (!draftId) draftId = await p.submissionDraft({ from: letter.from, to: letter.to, subject: letter.subject, text: letter.text, cc: letter.cc });
+      if (!draftId) draftId = await p.submissionDraft({ from: letter.from, to: letter.to, subject: letter.subject, text: letter.text, cc: letter.cc, attachments: letter.attachments });
       const submissionId = await submitDraft.call(p, draftId, letter.from);
       // A server-composed message has no plugin-chosen RFC Message-ID to report.
       return { status: "accepted", submissionId };

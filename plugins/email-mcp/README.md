@@ -25,7 +25,7 @@ the process when the OAuth token changes.
 | `EMAIL_IMAP_HOST`, `EMAIL_IMAP_PORT` | IMAP server and implicit TLS port (default `993`). TLS certificate verification is required. |
 | `EMAIL_USERNAME`, `EMAIL_PASSWORD` | IMAP username and password. If supplied, `EMAIL_ACCESS_TOKEN` takes precedence over the password. |
 | `EMAIL_JMAP_ENDPOINT` | HTTPS Session URL, or POST-only API URL when `EMAIL_JMAP_ACCOUNT_ID` is set. Discoveries and downloads must remain on the configured origin. |
-| `EMAIL_JMAP_ACCOUNT_ID`, `EMAIL_JMAP_DOWNLOAD_URL` | Explicit JMAP account ID enables POST-only mode. In that mode, attachment downloads also require a same-origin JMAP download URL template. |
+| `EMAIL_JMAP_ACCOUNT_ID`, `EMAIL_JMAP_DOWNLOAD_URL` | Explicit JMAP account ID enables POST-only mode. In that mode, attachment downloads also require a same-origin JMAP download URL template; outbound attachments are refused because the session upload URL is not discovered. |
 | `EMAIL_JMAP_SUBMIT` | `true` lets an authenticated JMAP mailbox compose a reply draft and submit it through `EmailSubmission/set`; outbound tools (`send_text`, `reply_text`) also require it on a JMAP mailbox. Off by default: the plugin then requests mail-only capabilities, so a server without submission support still serves reads. |
 | `EMAIL_ATTACHMENT_DIR` | Optional existing private directory for controlled attachment downloads. Defaults to a plugin-managed directory inside the connector temporary root (`TMPDIR`). |
 | `EMAIL_ATTACHMENT_POLICY` | Optional JSON limits and content-type policy for controlled attachment downloads. Defaults to bounded sizes with no MIME allowlist. |
@@ -222,8 +222,11 @@ extension: `.txt` and `.json` must be valid UTF-8 (JSON also parses) and use
 `text/plain`/`application/json`; `.pdf` and `.png` use their type only when they
 open with the file signature, otherwise they are sent as
 `application/octet-stream`. Any unreadable or malformed entry rejects the
-entire message before SMTP submission. JMAP mailboxes refuse attachments
-because the server composes the message.
+entire message before submission. On SMTP the plugin serializes the MIME
+message itself; on JMAP it uploads each attachment through the session's
+upload URL and references the returned blob IDs from the composed draft.
+A JMAP deployment without a same-origin upload URL template (POST-only
+explicit-account mode) refuses attachment requests.
 
 ## Verification
 
