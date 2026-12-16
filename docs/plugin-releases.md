@@ -13,8 +13,10 @@ not from the daemon version. The current packages require Node.js
 | `plugins/telegram-mcp` | `@holon-run/agentinbox-plugin-telegram` | `agentinbox-telegram-mcp` | No publish workflow |
 | `plugins/ntfy-mcp` | `@holon-run/agentinbox-plugin-ntfy` | `agentinbox-ntfy-mcp` | No publish workflow |
 
-CI packs and smoke-tests all five plugins. This does not publish them. Root
-`v*` tags still release only the AgentInbox daemon.
+CI packs and smoke-tests all five plugins. This does not publish them.
+`v1.15.0` was the final standalone Runtime release. Do not push another
+root `v*` tag: the legacy workflow can still publish the root package
+until it is removed.
 
 ## Source, stable, and prerelease
 
