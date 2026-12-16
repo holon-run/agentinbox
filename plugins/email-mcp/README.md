@@ -199,45 +199,31 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   before retrying. The plugin does not retry or acknowledge inbox entries.
 
 **Migration:** `EMAIL_OUTBOUND_POLICY` is deprecated (removal target: plugin
-v1.0.0). Used alone it retains its original tool, recipient and attachment
-restrictions. For example, to replace
+v1.0.0). Used alone it retains its original tool and recipient restrictions.
+For example, to replace
 `{"tools":["reply_text"],"recipients":["peer@example.test"]}`, first limit
 host write grants to `reply_text`, then replace the policy with
 `EMAIL_OUTBOUND_ENABLED=true` and `EMAIL_OUTBOUND_RECIPIENTS=["peer@example.test"]`
-together. Move any `attachments` object to `EMAIL_OUTBOUND_ATTACHMENTS`.
+together. `EMAIL_OUTBOUND_ATTACHMENTS` and a policy `attachments` field are
+retired: outbound attachments need no grant, and a legacy policy that still
+carries `attachments` is rejected.
 Mixing old and new settings blocks writes; explicit `EMAIL_OUTBOUND_ENABLED=false`
 always disables both writes, even with a legacy policy.
 
-### Optional outbound attachments
+### Outbound attachments
 
-By default neither tool accepts attachments. To enable them, set
-`EMAIL_OUTBOUND_ATTACHMENTS` to a JSON object. This example authorizes
-only replies to carry `sample.txt` containing exactly `hello` followed by LF:
-
-```json
-{
-  "tools": ["reply_text"],
-  "directory": "/srv/mail-export",
-  "files": {"sample.txt": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
-}
-```
-
-Use a dedicated canonical absolute directory on a host with `O_NOFOLLOW`.
-Keep it and its ancestors under host control, not writable by the agent.
-Review each file and pin its lowercase SHA-256 digest (up to 100 entries).
-Every listed file may go to **any** permitted recipient via the selected
-tools. Use separate connectors if recipients need different access. Inbound
-download permissions and references do not authorize forwarding.
-
-Add `"attachments":["sample.txt"]` to an authorized call. Supply 1–4 distinct
-approved names, not paths or URLs. A name starts with an ASCII letter or digit,
-has up to 63 more letters, digits, `_` or `-`, then `.txt`, `.json`, `.pdf` or
-`.png`. Files must be nonempty, at most 1 MiB each and 2 MiB total before
-encoding. `.txt` and `.json` must be valid UTF-8 text (JSON also parses);
-`.pdf` and `.png` must open with their file signature. Links, non-regular
-files, digest mismatches and invalid content reject the entire message before
-SMTP submission. JMAP mailboxes refuse attachments because the server composes
-the message.
+Both tools accept an optional `attachments` array of one or more distinct
+absolute paths, not URLs or file contents. There is no host allowlist,
+directory grant or size cap: once outbound is enabled the agent may attach any
+readable regular file, so the agent sandbox and the mail provider's own limits
+decide what may leave the host and how large a message may be. Every path must
+be an absolute path to a readable regular file. The MIME type comes from the
+extension: `.txt` and `.json` must be valid UTF-8 (JSON also parses) and use
+`text/plain`/`application/json`; `.pdf` and `.png` use their type only when they
+open with the file signature, otherwise they are sent as
+`application/octet-stream`. Any unreadable or malformed entry rejects the
+entire message before SMTP submission. JMAP mailboxes refuse attachments
+because the server composes the message.
 
 ## Verification
 
@@ -274,7 +260,7 @@ chain. Only then acknowledge the entry. Separately verify one new message
 via `send_text`, no SMTP submission to an unlisted address, and denial after
 revoking a tool. Retain only redacted results.
 
-Separately enable attachments for both tools. Send synthetic files via
+Separately exercise attachments on both tools. Send synthetic files via
 each tool and compare the SHA-256 of every MIME-decoded attachment at B
-with the original at A. Verify no mail arrives for a changed file, a path
-outside the directory or a revoked attachment grant.
+with the original at A. Verify no mail arrives for a missing file or for a
+directory path.

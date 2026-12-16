@@ -140,18 +140,14 @@ test("JMAP reply headers are retrieved only for a matching mailbox", async () =>
   mock.done();
 });
 
-test("JMAP submission refuses attachments on a JMAP mailbox even when the grant allows them", async () => {
+test("JMAP submission refuses attachments on a JMAP mailbox", async () => {
   const mock = harness();
   const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
     EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
-    EMAIL_OUTBOUND_POLICY: JSON.stringify({
-      tools: ["reply_text"], recipients: ["peer@example.test"],
-      attachments: { directory: "/tmp/attachments", tools: ["reply_text"], files: { "notes.txt": "0".repeat(64) } },
-    }),
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
-  assert.ok(policy?.attachments?.tools.includes("reply_text"));
   // The plugin composes JMAP messages as plain text, so accepting the parameter
   // would silently drop attachments; refuse before resolving the message.
   await assert.rejects(send(policy, "reply_text", { messageId: "msg~1", text: "Thanks", attachments: [] },
