@@ -5,18 +5,23 @@ import { attachmentGrant, attachmentSchema, loadAttachments, type Attachment } f
 import { InvalidParams, PluginError, record } from "./provider";
 
 const text = { type: "string", minLength: 1, maxLength: 65536 };
+const cc = {
+  type: "array", minItems: 1, maxItems: 10, uniqueItems: true,
+  description: "Optional Cc recipients; each must satisfy the same recipient policy as the destination.",
+  items: { type: "string", maxLength: 254 },
+};
 const annotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const tools = [
   {
     name: "send_text", description: "Send plain text once to one host-allowed email address.", annotations,
     inputSchema: { type: "object", additionalProperties: false, required: ["to", "subject", "text"], properties: {
-      to: { type: "string", maxLength: 254 }, subject: { type: "string", minLength: 1, maxLength: 256 }, text,
+      to: { type: "string", maxLength: 254 }, subject: { type: "string", minLength: 1, maxLength: 256 }, text, cc,
     } },
   },
   {
     name: "reply_text", description: "Reply once to the original message's allowed Reply-To or From address.", annotations,
     inputSchema: { type: "object", additionalProperties: false, required: ["messageId", "text"], properties: {
-      messageId: { type: "string", minLength: 1, maxLength: 2048 }, text,
+      messageId: { type: "string", minLength: 1, maxLength: 2048 }, text, cc,
     } },
   },
 ];
@@ -47,6 +52,20 @@ function address(value: unknown): string {
     }
   }
   throw new InvalidParams("Invalid email address.");
+}
+
+function ccList(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > cc.maxItems) {
+    throw new InvalidParams("Invalid email cc recipients.");
+  }
+  const list = value.map(address);
+  const seen = new Set<string>();
+  for (const item of list) {
+    const key = item.toLowerCase();
+    if (seen.has(key)) throw new InvalidParams("Duplicate email cc recipient.");
+    seen.add(key);
+  }
+  return list;
 }
 
 function setting<T>(name: string, parse: () => T): T {
@@ -153,6 +172,7 @@ function replyHeaders(headers: unknown, decodedSubject?: string) {
 
 interface Letter {
   from: string; to: string; subject: string; text: string; messageId: string;
+  cc?: string[];
   inReplyTo?: string; references?: string[];
   attachments?: Attachment[];
 }
@@ -164,8 +184,9 @@ export async function submit(policy: Policy, letter: Letter): Promise<void> {
     connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 25000,
   });
   try {
-    const result = await transport.sendMail({ ...letter, envelope: { from: letter.from, to: [letter.to] } });
-    if (result.accepted.length !== 1 || result.rejected.length) throw new Error();
+    const recipients = [letter.to, ...(letter.cc ?? [])];
+    const result = await transport.sendMail({ ...letter, envelope: { from: letter.from, to: recipients } });
+    if (result.accepted.length !== recipients.length || result.rejected.length) throw new Error();
   } finally {
     transport.close();
   }
@@ -176,12 +197,13 @@ export async function send(
   mailbox: () => Mailbox, deliver: typeof submit,
 ) {
   if (!policy?.grants.includes(name)) throw new PluginError("Email outbound tool is not authorized.");
-  const keys = name === "send_text" ? ["to", "subject", "text"] : ["messageId", "text"];
+  const keys = name === "send_text" ? ["to", "subject", "text", "cc"] : ["messageId", "text", "cc"];
   if (policy.attachments?.tools.includes(name)) keys.push("attachments");
   const args = fields(input, keys);
   if (typeof args.text !== "string" || !args.text.trim() || args.text.includes("\0") || Buffer.byteLength(args.text) > 65536) {
     throw new InvalidParams("Invalid email text or byte limit exceeded.");
   }
+  const ccRecipients = Object.hasOwn(args, "cc") ? ccList(args.cc) : undefined;
   // Attachments are refused up front on JMAP: the plugin composes those drafts itself,
   // so accepting the parameter would silently send plain text only.
   if (Object.hasOwn(args, "attachments") && policy.kind === "jmap") {
@@ -200,7 +222,7 @@ export async function send(
       const original = await provider.replySource?.(args.messageId);
       if (!original) throw new PluginError("Email replies unavailable.");
       destination = replyHeaders(original.headers, original.subject);
-      const source = await provider.submissionSource(args.messageId, policy.from, destination.to);
+      const source = await provider.submissionSource(args.messageId, policy.from, destination.to, ccRecipients);
       draftId = source.draftId;
     } else {
       if (!provider.replySource) throw new PluginError("Email replies unavailable.");
@@ -213,7 +235,15 @@ export async function send(
   if (policy.recipients !== "*" && !policy.recipients.includes(destination.to)) {
     throw new PluginError("Email recipient is not authorized.");
   }
+  if (ccRecipients) {
+    if (ccRecipients.some(item => item.toLowerCase() === destination.to.toLowerCase())) {
+      throw new InvalidParams("Duplicate email recipient.");
+    }
+    const allowed = policy.recipients;
+    if (allowed !== "*" && ccRecipients.some(item => !allowed.includes(item))) throw new PluginError("Email recipient is not authorized.");
+  }
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
+  if (ccRecipients) letter.cc = ccRecipients;
   if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(policy.attachments, args.attachments);
   try {
     // The mailbox server builds the MIME message for JMAP, so no RFC Message-ID exists here.
@@ -221,7 +251,7 @@ export async function send(
       const p = mailbox().provider;
       const submitDraft = p.submit;
       if (!p.submissionDraft || !submitDraft) throw new PluginError("Email sending unavailable.");
-      if (!draftId) draftId = await p.submissionDraft({ from: letter.from, to: letter.to, subject: letter.subject, text: letter.text });
+      if (!draftId) draftId = await p.submissionDraft({ from: letter.from, to: letter.to, subject: letter.subject, text: letter.text, cc: letter.cc });
       const submissionId = await submitDraft.call(p, draftId, letter.from);
       // A server-composed message has no plugin-chosen RFC Message-ID to report.
       return { status: "accepted", submissionId };

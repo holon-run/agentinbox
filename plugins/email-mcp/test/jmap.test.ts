@@ -641,6 +641,43 @@ test("JMAP new mail creates one plain text draft and submits it once", async () 
   mock.done();
 });
 
+test("JMAP drafts carry authorized Cc recipients and refuse unlisted ones", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
+  const policy = outboundPolicy({
+    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({
+      tools: ["send_text"], recipients: ["peer@example.test", "copy@example.test"],
+    }),
+  });
+  assert.equal(policy?.kind, "jmap");
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] },
+    undefined, "Mailbox/get", true);
+  mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
+    assert.deepEqual(args.create, { d: {
+      from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], cc: [{ email: "copy@example.test" }],
+      subject: "Hello", bodyValues: { b1: { value: "Hi there" } },
+      textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
+      mailboxIds: { drafts1: true }, keywords: { $seen: true },
+    } });
+  }, "Email/set", true);
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
+  mock.call("EmailSubmission/get", { list: [{ id: "sub1", emailId: "draft1", undoStatus: "final" }] },
+    undefined, "EmailSubmission/get", true);
+  const providerLookup = () => ({ kind: "jmap" as const, mailbox: "INBOX", scope: "test", provider });
+  const result = await send(policy, "send_text",
+    { to: "peer@example.test", cc: ["copy@example.test"], subject: "Hello", text: "Hi there" },
+    providerLookup, async () => { throw new Error("SMTP must not run"); });
+  assert.deepEqual(result, { status: "accepted", submissionId: "sub1" });
+  mock.done();
+  await assert.rejects(send(policy, "send_text",
+    { to: "peer@example.test", cc: ["outside@example.test"], subject: "Hello", text: "Hi there" },
+    providerLookup, async () => { throw new Error("SMTP must not run"); }), /recipient is not authorized/);
+  mock.done();
+});
+
 // A `send_text` run resolves the drafts mailbox, stores the draft and resolves
 // the identity before submitting; only the submission exchange varies per case.
 function newMailExchange(mock: ReturnType<typeof harness>) {

@@ -289,3 +289,64 @@ test("reject the entire message on unauthorized, changed, linked, oversized or m
   }
   assert.equal(h.sent.length, 0);
 });
+
+test("optional cc recipients are authorized like the destination and never bypass policy", async () => {
+  const copy = "copy@example.test";
+  const h = harness({ ...enabled, EMAIL_OUTBOUND_RECIPIENTS: JSON.stringify([to, copy]) });
+  for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
+    const result = await h.call(name, { ...args, cc: [copy] });
+    assert.equal(result.structuredContent.status, "accepted");
+  }
+  assert.deepEqual(h.sent.map(letter => letter.cc), [[copy], [copy]]);
+  // An unlisted Cc address is refused exactly like an unlisted destination.
+  const restricted = harness({ ...enabled, EMAIL_OUTBOUND_RECIPIENTS: JSON.stringify([to]) });
+  for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
+    const result = await restricted.call(name, { ...args, cc: [copy] });
+    assert.equal(result.isError, true);
+    assert.equal(result.content[0].text, "Email recipient is not authorized.");
+  }
+  assert.equal(restricted.sent.length, 0);
+  // Malformed Cc lists fail before any lookup or submission.
+  for (const cc of [[], [to], [copy, copy], ["not-an-email"], "copy@example.test",
+    Array.from({ length: 11 }, (_, i) => `c${i}@example.test`), [null]]) {
+    assert.equal((await h.call("send_text", { ...fresh, cc })).isError, true);
+  }
+  assert.equal(h.sent.length, 2);
+  // An unrestricted recipient policy still validates the Cc list shape.
+  const open = harness(enabled);
+  const accepted = await open.call("send_text", { ...fresh, cc: [copy] });
+  assert.equal(accepted.structuredContent.status, "accepted");
+  assert.deepEqual(open.sent[0].cc, [copy]);
+});
+
+test("pdf and png attachments keep their declared type and file signature", async t => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "outbound-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pdf = Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.from([0, 1, 2, 255]), Buffer.from("\ntrailer\n%%EOF\n")]);
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from([0, 255, 1])]);
+  const files = {
+    "doc.pdf": pdf, "logo.png": png,
+    "fake.pdf": Buffer.from("plain text disguised as pdf"), "fake.png": Buffer.from("%PDF-1.4\n"),
+  };
+  const hashes: Record<string, string> = {};
+  for (const [name, data] of Object.entries(files)) {
+    hashes[name] = digest(data);
+    writeFileSync(join(dir, name), data);
+  }
+  const h = harness(withFiles(dir, hashes));
+  for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
+    const result = await h.call(name, { ...args, attachments: ["doc.pdf", "logo.png"] });
+    assert.equal(result.structuredContent.status, "accepted");
+    const letter = h.sent.at(-1)!;
+    assert.deepEqual(letter.attachments?.map(item => [item.filename, item.contentType, item.contentTransferEncoding]), [
+      ["doc.pdf", "application/pdf", "base64"], ["logo.png", "image/png", "base64"],
+    ]);
+    assert.equal(digest(letter.attachments![0].content), hashes["doc.pdf"]);
+    assert.equal(digest(letter.attachments![1].content), hashes["logo.png"]);
+  }
+  for (const attachments of [["fake.pdf"], ["fake.png"]]) {
+    const result = await h.call("send_text", { ...fresh, attachments });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(h.sent.length, 2);
+});

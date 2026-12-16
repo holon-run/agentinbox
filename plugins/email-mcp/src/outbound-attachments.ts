@@ -5,8 +5,10 @@ import { isAbsolute, join, parse } from "node:path";
 import { fields } from "./events";
 import { PluginError, record } from "./provider";
 
-const filenamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(txt|json)$/;
+const filenamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(txt|json|pdf|png)$/;
 const MiB = 1024 * 1024;
+const pdfMagic = "%PDF-";
+const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const attachmentSchema = {
   type: "array", minItems: 1, maxItems: 4, uniqueItems: true,
   description: "Host-approved filenames only; never supply a path, URL or file contents.",
@@ -52,6 +54,28 @@ async function snapshot(path: string, limit: number, hash: string): Promise<Buff
   }
 }
 
+// Text types keep the strict UTF-8 checks. Binary types must open with their
+// declared file signature, so a renamed text file cannot pass as a PDF or PNG.
+function textContent(content: Buffer): string {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error();
+  return text;
+}
+
+function attachmentType(filename: string, content: Buffer): string {
+  if (filename.endsWith(".json")) {
+    JSON.parse(textContent(content));
+    return "application/json";
+  }
+  if (filename.endsWith(".txt")) {
+    textContent(content);
+    return "text/plain";
+  }
+  if (filename.endsWith(".pdf") && content.subarray(0, 5).toString("latin1") === pdfMagic) return "application/pdf";
+  if (filename.endsWith(".png") && content.subarray(0, 8).equals(pngMagic)) return "image/png";
+  throw new Error();
+}
+
 export async function loadAttachments(grant: ReturnType<typeof attachmentGrant>, names: unknown): Promise<Attachment[]> {
   try {
     if (!grant || !Array.isArray(names) || !names.length || names.length > attachmentSchema.maxItems ||
@@ -61,11 +85,8 @@ export async function loadAttachments(grant: ReturnType<typeof attachmentGrant>,
     const result: Attachment[] = [];
     for (const filename of names) {
       const content = await snapshot(join(grant.directory, filename), Math.min(MiB, remaining), grant.hashes.get(filename)!);
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
-      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error();
-      const json = filename.endsWith(".json");
-      if (json) JSON.parse(text);
-      result.push({ filename, content, contentType: json ? "application/json" : "text/plain", contentTransferEncoding: "base64" });
+      const contentType = attachmentType(filename, content);
+      result.push({ filename, content, contentType, contentTransferEncoding: "base64" });
       remaining -= content.length;
     }
     return result;
