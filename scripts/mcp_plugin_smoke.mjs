@@ -8,11 +8,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-function fixture(plugin, base) {
+function fixture(plugin) {
   switch (plugin) {
     case "github":
       return {
-        env: { GITHUB_API_URL: base },
+        baseKey: "GITHUB_API_URL",
         tool: { name: "get_pull_request", arguments: { repo: "demo/project", number: 7 } },
         route: "GET /repos/demo/project/pulls/7",
         response: { number: 7, title: "Offline PR" },
@@ -30,7 +30,8 @@ function fixture(plugin, base) {
       };
     case "feishu":
       return {
-        env: { FEISHU_API_BASE: base, FEISHU_TENANT_ACCESS_TOKEN: "fake-token" },
+        baseKey: "FEISHU_API_BASE",
+        env: { FEISHU_TENANT_ACCESS_TOKEN: "fake-token" },
         tool: { name: "get_chat", arguments: { chatId: "oc_demo" } },
         route: "GET /open-apis/im/v1/chats/oc_demo",
         response: { code: 0, data: { name: "Offline group" } },
@@ -38,7 +39,8 @@ function fixture(plugin, base) {
       };
     case "ntfy":
       return {
-        env: { NTFY_BASE_URL: base, NTFY_ALLOW_INSECURE_HTTP: "true" },
+        baseKey: "NTFY_BASE_URL",
+        env: { NTFY_ALLOW_INSECURE_HTTP: "true" },
         tool: { name: "publish_message", arguments: { topic: "smoke", message: "test" } },
         route: "POST /",
         response: { id: "demo-id", time: 1700000000 },
@@ -46,7 +48,8 @@ function fixture(plugin, base) {
       };
     case "telegram":
       return {
-        env: { TELEGRAM_API_BASE: base, TELEGRAM_BOT_TOKEN: "1:fake" },
+        baseKey: "TELEGRAM_API_BASE",
+        env: { TELEGRAM_BOT_TOKEN: "1:fake" },
         tool: { name: "get_chat", arguments: { chatId: 7 } },
         route: "POST /bot1:fake/getChat",
         response: { ok: true, result: { id: 7, type: "private", title: "Offline chat" } },
@@ -54,6 +57,86 @@ function fixture(plugin, base) {
         expected: { title: "Offline chat", memberCount: 2 },
       };
   }
+}
+
+// Each poll starts a new process. The host passes back only the opaque
+// checkpoint, including the old one when simulating an interrupted commit.
+async function checkRecovery(plugin, rpc, serve) {
+  const poll = async (name, args, cursor, count) => {
+    const page = await rpc("events/poll", { name, arguments: args, cursor });
+    assert.equal(page.resultType, "complete");
+    assert.equal(page.events.length, count);
+    if ("truncated" in page) assert.equal(page.truncated, false);
+    assert.equal(page.hasMore, false);
+    assert.ok(typeof page.cursor === "string" && page.cursor.length > 0);
+    return page;
+  };
+  let checkpoint = null;
+  let next;
+  let expected;
+  switch (plugin) {
+    case "github": {
+      const feed = [];
+      serve({
+        "GET /repos/demo/project/events": () => feed,
+        "GET /repos/demo/project/pulls": () => [],
+      });
+      next = (cursor, count) => poll("github.repo.events", { repo: "demo/project" }, cursor, count);
+      checkpoint = (await next(null, 0)).cursor;
+      feed.push({ id: "101", type: "IssuesEvent", actor: { login: "demo" },
+        created_at: "2026-01-01T00:00:00Z", payload: { action: "opened", issue: { number: 7, title: "Test" } } });
+      expected = { eventId: "github:demo/project:event:101" };
+      break;
+    }
+    case "email": {
+      const prefix = "GET /gmail/v1/users/me";
+      serve({
+        [`${prefix}/profile`]: () => ({ historyId: "10" }),
+        [`${prefix}/history`]: (query) => ({
+          historyId: "11",
+          history: query.get("startHistoryId") === "10"
+            ? [{ id: "11", messagesAdded: [{ message: { id: "abc", labelIds: ["INBOX"] } }] }] : [],
+        }),
+        [`${prefix}/messages/abc`]: () => fixture("email").response,
+      });
+      next = (cursor, count) => poll("email.message.received",
+        { provider: "gmail", initialFetchLimit: 0 }, cursor, count);
+      checkpoint = (await next(null, 0)).cursor;
+      expected = { data: { messageId: "abc" } };
+      break;
+    }
+    case "ntfy": {
+      const messages = ["aa", "bb"].map((id) =>
+        JSON.stringify({ event: "message", topic: "smoke", id, time: 1700000000, message: id }));
+      // Same-second cache replay includes the anchor itself.
+      serve({ "GET /smoke/json": (query) => query.get("since") === "latest" ? messages[0] : messages.join("\n") });
+      next = (cursor, count) => poll("ntfy.message.received",
+        { topic: "smoke", initialFetchLimit: 0 }, cursor, count);
+      checkpoint = (await next(null, 0)).cursor;
+      expected = { data: { messageId: "bb" } };
+      break;
+    }
+    case "telegram": {
+      const update = { update_id: 31, message: { message_id: 7, date: 1700000000,
+        chat: { id: 7, type: "private" }, text: "hello" } };
+      serve({ "POST /bot1:fake/getUpdates": (_, body) =>
+        ({ ok: true, result: JSON.parse(body).offset === 32 ? [] : [update] }) });
+      next = (cursor, count) => poll("telegram.bot.updates", {}, cursor, count);
+      expected = { eventId: "telegram:1:31" };
+      break;
+    }
+    case "feishu":
+      // Live socket only: the workspace suite checks restart gaps, not replay.
+      return;
+  }
+  const page = await next(checkpoint, 1);
+  assert.notEqual(page.cursor, checkpoint);
+  assert.partialDeepStrictEqual(page.events[0], expected);
+  const id = page.events[0].eventId;
+  assert.ok(typeof id === "string" && id.length > 0);
+  assert.equal((await next(checkpoint, 1)).events[0].eventId, id);
+  await next(page.cursor, 0);
+  console.log(`${plugin}: events/poll replay and resume OK`);
 }
 
 const [plugin, archive, ...rest] = process.argv.slice(2);
@@ -130,19 +213,26 @@ try {
   assert.ok(Array.isArray(tools) && tools.length > 0, "missing tool descriptors");
   // Keep the unconfigured discovery check above. Exercise the installed bin
   // again with synthetic credentials and a loopback-only provider.
+  const test = fixture(plugin);
   const routes = [];
-  const server = createServer((req, res) => {
-    const route = `${req.method} ${req.url.split("?")[0]}`;
+  let handlers = { [test.route]: () => test.response };
+  if (test.countRoute) handlers[test.countRoute] = () => ({ ok: true, result: 2 });
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const route = `${req.method} ${url.pathname}`;
     routes.push(route);
-    req.resume();
-    const body = route === test.countRoute ? { ok: true, result: 2 } : test.response;
+    if (!handlers[route]) return res.writeHead(404).end();
+    let input = "";
+    for await (const chunk of req) input += chunk;
+    const body = handlers[route](url.searchParams, input);
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(body));
+    res.end(typeof body === "string" ? body + "\n" : JSON.stringify(body));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const base = `http://127.0.0.1:${server.address().port}`;
-  const test = fixture(plugin, base);
+  const childEnv = { ...env, ...test.env };
+  if (test.baseKey) childEnv[test.baseKey] = base;
   try {
     assert.ok(tools.some((t) => t.name === test.tool.name), `missing ${test.tool.name}`);
     if (plugin === "email") {
@@ -156,17 +246,23 @@ try {
         };
       `);
     }
-    const call = promisify(execFile)(executable, [], { cwd, env: { ...env, ...test.env }, timeout: 10_000 });
-    const frames = [...requests.slice(0, 2), { id: 4, method: "tools/call", params: test.tool }];
-    call.child.stdin.end(frames.map((r) => JSON.stringify({ jsonrpc: "2.0", ...r })).join("\n") + "\n");
-    const { stdout } = await call;
-    const responses = stdout.trim().split("\n").map((line) => JSON.parse(line));
-    assert.deepEqual(responses.map((r) => r.id).sort(), [1, 4]);
-    const reply = responses.find((r) => r.id === 4);
-    assert.equal(reply.jsonrpc, "2.0");
-    assert.ok(reply.result && !reply.error && !reply.result.isError, JSON.stringify(reply));
-    assert.partialDeepStrictEqual(reply.result.structuredContent, test.expected);
+    async function rpc(method, params) {
+      const call = promisify(execFile)(executable, [], { cwd, env: childEnv, timeout: 10_000 });
+      const frames = [...requests.slice(0, 2), { id: 4, method, params }];
+      call.child.stdin.end(frames.map((r) => JSON.stringify({ jsonrpc: "2.0", ...r })).join("\n") + "\n");
+      const { stdout } = await call;
+      const responses = stdout.trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(responses.map((r) => r.id).sort(), [1, 4]);
+      for (const reply of responses) {
+        assert.equal(reply.jsonrpc, "2.0");
+        assert.ok(reply.result && !reply.error && !reply.result.isError, JSON.stringify(reply));
+      }
+      return responses.find((r) => r.id === 4).result;
+    }
+    const result = await rpc("tools/call", test.tool);
+    assert.partialDeepStrictEqual(result.structuredContent, test.expected);
     assert.deepEqual(routes, [test.route, test.countRoute].filter(Boolean));
+    await checkRecovery(plugin, rpc, (next) => { handlers = next; });
   } finally {
     server.close();
   }
