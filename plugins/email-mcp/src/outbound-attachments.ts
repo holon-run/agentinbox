@@ -1,33 +1,26 @@
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { isAbsolute, join, parse } from "node:path";
+import { basename, extname, isAbsolute, parse, relative, sep } from "node:path";
 import { fields } from "./events";
-import { PluginError, record } from "./provider";
+import { PluginError } from "./provider";
 
-const filenamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(txt|json|pdf|png)$/;
 const MiB = 1024 * 1024;
 const pdfMagic = "%PDF-";
 const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const attachmentSchema = {
   type: "array", minItems: 1, maxItems: 4, uniqueItems: true,
-  description: "Host-approved filenames only; never supply a path, URL or file contents.",
-  items: { type: "string", pattern: filenamePattern.source },
+  description: "Absolute paths to files inside host-approved directories; never supply URLs or file contents.",
+  items: { type: "string", minLength: 1, maxLength: 4096 },
 };
 
 export function attachmentGrant(value: unknown, grants: string[]) {
   if (value === undefined) return;
-  const { directory, tools, files } = fields(value, ["directory", "tools", "files"]);
-  const entries = Object.entries(record(files));
-  if (!constants.O_NOFOLLOW || typeof directory !== "string" || !isAbsolute(directory) ||
-      directory === parse(directory).root || !Array.isArray(tools) || !tools.length ||
-      !tools.every(tool => grants.includes(tool)) || !entries.length || entries.length > 100) throw new Error();
-  const hashes = new Map<string, string>();
-  for (const [filename, hash] of entries) {
-    if (!filenamePattern.test(filename) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new Error();
-    hashes.set(filename, hash);
-  }
-  return { directory, tools, hashes };
+  const { directories, tools } = fields(value, ["directories", "tools"]);
+  if (!Array.isArray(directories) || !directories.length || directories.length > 20 ||
+      !Array.isArray(tools) || !tools.length || !tools.every(tool => grants.includes(tool)) ||
+      !directories.every(path => typeof path === "string" && isAbsolute(path) && path !== parse(path).root)) throw new Error();
+  const normalized = directories.map(path => path.length > 1 && path.endsWith(sep) ? path.slice(0, -1) : path);
+  return { directories: [...new Set(normalized)], tools };
 }
 
 export interface Attachment {
@@ -35,7 +28,7 @@ export interface Attachment {
 }
 
 // Pin and bound the bytes before SMTP. Nodemailer never opens a caller-selected file.
-async function snapshot(path: string, limit: number, hash: string): Promise<Buffer> {
+async function snapshot(path: string, limit: number): Promise<Buffer> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
@@ -47,7 +40,6 @@ async function snapshot(path: string, limit: number, hash: string): Promise<Buff
       if (!bytesRead) throw new Error();
       offset += bytesRead;
     }
-    if (createHash("sha256").update(bytes).digest("hex") !== hash) throw new Error();
     return bytes;
   } finally {
     await file.close();
@@ -63,28 +55,45 @@ function textContent(content: Buffer): string {
 }
 
 function attachmentType(filename: string, content: Buffer): string {
-  if (filename.endsWith(".json")) {
+  const extension = extname(filename).toLowerCase();
+  if (extension === ".json") {
     JSON.parse(textContent(content));
     return "application/json";
   }
-  if (filename.endsWith(".txt")) {
+  if (extension === ".txt") {
     textContent(content);
     return "text/plain";
   }
-  if (filename.endsWith(".pdf") && content.subarray(0, 5).toString("latin1") === pdfMagic) return "application/pdf";
-  if (filename.endsWith(".png") && content.subarray(0, 8).equals(pngMagic)) return "image/png";
-  throw new Error();
+  if (extension === ".pdf" && content.subarray(0, 5).toString("latin1") === pdfMagic) return "application/pdf";
+  if (extension === ".png" && content.subarray(0, 8).equals(pngMagic)) return "image/png";
+  return "application/octet-stream";
 }
 
-export async function loadAttachments(grant: ReturnType<typeof attachmentGrant>, names: unknown): Promise<Attachment[]> {
+async function inside(directory: string, path: string): Promise<boolean> {
+  if (await realpath(directory) !== directory) return false;
+  const target = await realpath(path);
+  return target === path && target.startsWith(directory + sep) && !relative(directory, target).startsWith("..");
+}
+
+async function permitted(grant: ReturnType<typeof attachmentGrant>, path: string): Promise<boolean> {
+  const directory = grant?.directories.find(item => path.startsWith(item + sep));
+  return !!directory && await inside(directory, path);
+}
+
+export async function loadAttachments(grant: ReturnType<typeof attachmentGrant>, paths: unknown): Promise<Attachment[]> {
   try {
-    if (!grant || !Array.isArray(names) || !names.length || names.length > attachmentSchema.maxItems ||
-        new Set(names).size !== names.length || !names.every(name => grant.hashes.has(name)) ||
-        await realpath(grant.directory) !== grant.directory) throw new Error();
+    if (!Array.isArray(paths) || !paths.length || paths.length > attachmentSchema.maxItems ||
+        new Set(paths).size !== paths.length ||
+        !paths.every(path => typeof path === "string" && isAbsolute(path) && path.length <= attachmentSchema.items.maxLength)) {
+      throw new Error();
+    }
     let remaining = 2 * MiB;
     const result: Attachment[] = [];
-    for (const filename of names) {
-      const content = await snapshot(join(grant.directory, filename), Math.min(MiB, remaining), grant.hashes.get(filename)!);
+    for (const path of paths) {
+      const filename = basename(path);
+      if (!filename || filename === "." || filename === "..") throw new Error();
+      if (!await permitted(grant, path)) throw new Error();
+      const content = await snapshot(path, Math.min(MiB, remaining));
       const contentType = attachmentType(filename, content);
       result.push({ filename, content, contentType, contentTransferEncoding: "base64" });
       remaining -= content.length;

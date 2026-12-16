@@ -147,7 +147,7 @@ test("JMAP submission refuses attachments on a JMAP mailbox even when the grant 
     EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({
       tools: ["reply_text"], recipients: ["peer@example.test"],
-      attachments: { directory: "/tmp/attachments", tools: ["reply_text"], files: { "notes.txt": "0".repeat(64) } },
+      attachments: { directories: ["/tmp/attachments"], tools: ["reply_text"] },
     }),
   });
   assert.equal(policy?.kind, "jmap");

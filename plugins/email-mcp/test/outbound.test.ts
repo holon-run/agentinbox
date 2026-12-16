@@ -198,13 +198,19 @@ test("Graph and Gmail check mailbox membership on reply lookup", async () => {
 });
 
 const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-function withFiles(directory: string, files: Record<string, string>, tools = ["send_text", "reply_text"]) {
+function withDirs(directories: string | string[], tools = ["send_text", "reply_text"]) {
   return { ...env, EMAIL_OUTBOUND_POLICY: JSON.stringify({
-    ...JSON.parse(env.EMAIL_OUTBOUND_POLICY), attachments: { directory, files, tools },
+    ...JSON.parse(env.EMAIL_OUTBOUND_POLICY),
+    attachments: { directories: Array.isArray(directories) ? directories : [directories], tools },
+  }) };
+}
+function withGrant(directories: string | string[], tools = ["send_text", "reply_text"]) {
+  return { ...enabled, EMAIL_OUTBOUND_ATTACHMENTS: JSON.stringify({
+    directories: Array.isArray(directories) ? directories : [directories], tools,
   }) };
 }
 
-test("send and reply preserve the exact approved bytes through MIME serialization", async t => {
+test("send and reply preserve the exact file bytes through MIME serialization", async t => {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "outbound-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const files = { "notes.txt": Buffer.from("第一行\n第二行\r\n".repeat(10)), "data.json": Buffer.from('{"id":1}\n') };
@@ -213,11 +219,11 @@ test("send and reply preserve the exact approved bytes through MIME serializatio
     hashes[name] = digest(data);
     writeFileSync(join(dir, name), data);
   }
-  const h = harness(withFiles(dir, hashes));
-  const attachments = Object.keys(files);
+  const h = harness(withGrant(dir));
+  const paths = Object.keys(files).map(name => join(dir, name));
   const mime = createTransport({ streamTransport: true, buffer: true, disableFileAccess: true, disableUrlAccess: true });
   for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
-    const result = await h.call(name, { ...args, attachments });
+    const result = await h.call(name, { ...args, attachments: paths });
     assert.equal(result.structuredContent.status, "accepted");
     assert.doesNotMatch(JSON.stringify(result), /notes\.txt|第一行/);
     const letter = h.sent.at(-1)!;
@@ -226,65 +232,64 @@ test("send and reply preserve the exact approved bytes through MIME serializatio
     const parts = raw.split(/^--.+\r?$/m).filter(part => /Content-Disposition: attachment/i.test(part));
     assert.equal(parts.length, 2);
     parts.forEach((part, i) => {
-      assert.ok(part.includes(`filename=${attachments[i]}`) || part.includes(`filename="${attachments[i]}"`));
+      const filename = Object.keys(files)[i];
+      assert.ok(part.includes(`filename=${filename}`) || part.includes(`filename="${filename}"`));
       assert.match(part, /Content-Transfer-Encoding: base64/i);
-      assert.equal(digest(Buffer.from(part.split(/\r?\n\r?\n/)[1], "base64")), hashes[attachments[i]]);
+      assert.equal(digest(Buffer.from(part.split(/\r?\n\r?\n/)[1], "base64")), hashes[filename]);
     });
   }
   assert.equal(h.sent.length, 2);
 });
 
-test("attachment grants are opt-in per tool and never disclose the host manifest", async () => {
-  const files = { "internal.txt": "a".repeat(64) };
-  const config = withFiles("/private", files, ["reply_text"]);
+test("attachment directories are opt-in per tool and never disclose the host manifest", async () => {
+  const config = withDirs("/private", ["reply_text"]);
   const tools = outboundTools(outboundPolicy(config));
-  const migrated = { ...enabled, EMAIL_OUTBOUND_ATTACHMENTS: JSON.stringify(JSON.parse(config.EMAIL_OUTBOUND_POLICY).attachments) };
+  const migrated = withGrant("/private", ["reply_text"]);
   assert.deepEqual(outboundTools(outboundPolicy(migrated)), tools);
   assert.deepEqual(tools.map(tool => "attachments" in tool.inputSchema.properties), [false, true]);
-  assert.doesNotMatch(JSON.stringify(tools), /internal\.txt|private|a{64}/);
+  assert.doesNotMatch(JSON.stringify(tools), /private/);
   for (const policy of [env, config]) {
     const h = harness(policy);
-    assert.equal((await h.call("send_text", { ...fresh, attachments: ["internal.txt"] })).isError, true);
+    // Without a grant the tools do not advertise attachments and refuse the field.
+    assert.equal((await h.call("send_text", { ...fresh, attachments: ["/private/internal.txt"] })).isError, true);
     assert.equal(h.sent.length, 0);
   }
-  for (const invalid of [withFiles("relative", files), withFiles("/", files), withFiles("/private", files, ["other"]),
-    withFiles("/private", { "bad.txt": "no" }), withFiles("/private", { "../bad.txt": files["internal.txt"] }),
-    withFiles("/private", { "bad.exe": files["internal.txt"] })]) {
+  for (const invalid of [withDirs("relative"), withDirs("/"), withDirs("/private", ["other"]),
+    withDirs(["/private", 7 as never])]) {
     assert.throws(() => outboundPolicy(invalid), /Invalid host/);
   }
 });
 
-test("reject the entire message on unauthorized, changed, linked, oversized or malformed attachments", async t => {
+test("reject the entire message on out-of-directory, linked, oversized or malformed attachments", async t => {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "outbound-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outside = mkdtempSync(join(realpathSync(tmpdir()), "outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
   const good = Buffer.from("approved");
-  const hashes: Record<string, string> = {};
   const MiB = 1024 * 1024;
   for (const [filename, data] of Object.entries({
     "good.txt": good, "binary.txt": Buffer.from([255]), "bad.json": good, "nul.txt": Buffer.from([0]),
     "large.txt": Buffer.alloc(MiB + 1, 65), "a.txt": Buffer.alloc(MiB, 65), "b.txt": Buffer.alloc(MiB, 66),
-    "changed.txt": good, "hard.txt": good, "one.txt": good, "two.txt": good, "three.txt": good, "four.txt": good,
-  })) {
-    hashes[filename] = digest(data);
-    writeFileSync(join(dir, filename), data);
-  }
-  writeFileSync(join(dir, "changed.txt"), "not approved");
-  hashes["missing.txt"] = hashes["link.txt"] = digest(good);
+    "hard.txt": good, "one.txt": good, "two.txt": good, "three.txt": good, "four.txt": good,
+  })) writeFileSync(join(dir, filename), data);
+  writeFileSync(join(outside, "elsewhere.txt"), good);
   symlinkSync(join(dir, "good.txt"), join(dir, "link.txt"));
   linkSync(join(dir, "hard.txt"), join(dir, "alias.txt"));
   symlinkSync(dir, join(dir, "linked"));
-  const linked = harness(withFiles(join(dir, "linked"), hashes));
-  assert.equal((await linked.call("send_text", { ...fresh, attachments: ["good.txt"] })).isError, true);
+  const p = (name: string) => join(dir, name);
+  const linked = harness(withGrant(join(dir, "linked")));
+  assert.equal((await linked.call("send_text", { ...fresh, attachments: [p("good.txt")] })).isError, true);
   assert.equal(linked.sent.length, 0);
-  const h = harness(withFiles(dir, hashes));
-  for (const attachments of [[], null, "good.txt", [{ path: "good.txt" }], ["../good.txt"], ["/good.txt"], ["https://example.test"],
-    ["unlisted.txt"], ["good.txt", "good.txt"], ["good.txt", "missing.txt"], ["changed.txt"], ["binary.txt"], ["nul.txt"],
-    ["link.txt"], ["hard.txt"], ["bad.json"], ["large.txt"], ["a.txt", "b.txt", "good.txt"],
-    ["good.txt", "one.txt", "two.txt", "three.txt", "four.txt"]]) {
+  const h = harness(withGrant(dir));
+  for (const attachments of [[], null, "good.txt", [{ path: p("good.txt") }], ["good.txt"], ["../good.txt"],
+    [join(outside, "elsewhere.txt")], ["https://example.test"], [p("good.txt"), p("good.txt")],
+    [p("missing.txt")], [p("binary.txt")], [p("nul.txt")], [p("link.txt")], [p("hard.txt")], [p("bad.json")],
+    [p("large.txt")], [p("a.txt"), p("b.txt"), p("good.txt")],
+    [p("good.txt"), p("one.txt"), p("two.txt"), p("three.txt"), p("four.txt")]]) {
     for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
       const result = await h.call(name, { ...args, attachments });
       assert.equal(result.isError, true);
-      assert.doesNotMatch(JSON.stringify(result), /outbound-|\.txt|\.json|approved|ENOENT|ELOOP|SMTP/);
+      assert.doesNotMatch(JSON.stringify(result), /outbound-|outside-|\.txt|\.json|approved|ENOENT|ELOOP|SMTP/);
     }
   }
   assert.equal(h.sent.length, 0);
@@ -333,9 +338,9 @@ test("pdf and png attachments keep their declared type and file signature", asyn
     hashes[name] = digest(data);
     writeFileSync(join(dir, name), data);
   }
-  const h = harness(withFiles(dir, hashes));
+  const h = harness(withGrant(dir));
   for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
-    const result = await h.call(name, { ...args, attachments: ["doc.pdf", "logo.png"] });
+    const result = await h.call(name, { ...args, attachments: [join(dir, "doc.pdf"), join(dir, "logo.png")] });
     assert.equal(result.structuredContent.status, "accepted");
     const letter = h.sent.at(-1)!;
     assert.deepEqual(letter.attachments?.map(item => [item.filename, item.contentType, item.contentTransferEncoding]), [
@@ -344,9 +349,11 @@ test("pdf and png attachments keep their declared type and file signature", asyn
     assert.equal(digest(letter.attachments![0].content), hashes["doc.pdf"]);
     assert.equal(digest(letter.attachments![1].content), hashes["logo.png"]);
   }
-  for (const attachments of [["fake.pdf"], ["fake.png"]]) {
-    const result = await h.call("send_text", { ...fresh, attachments });
-    assert.equal(result.isError, true);
-  }
-  assert.equal(h.sent.length, 2);
+  // A renamed file keeps a truthful octet-stream type; type-shaped decoys that
+  // claim PDF/PNG but lack the signature are still sent under their real type,
+  // never as the claimed binary type.
+  const decoy = await h.call("send_text", { ...fresh, attachments: [join(dir, "fake.pdf"), join(dir, "fake.png")] });
+  assert.equal(decoy.structuredContent.status, "accepted");
+  assert.deepEqual(h.sent.at(-1)!.attachments?.map(item => item.contentType), ["application/octet-stream", "application/octet-stream"]);
+  assert.equal(h.sent.length, 3);
 });

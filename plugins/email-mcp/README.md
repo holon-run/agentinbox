@@ -204,40 +204,43 @@ restrictions. For example, to replace
 `{"tools":["reply_text"],"recipients":["peer@example.test"]}`, first limit
 host write grants to `reply_text`, then replace the policy with
 `EMAIL_OUTBOUND_ENABLED=true` and `EMAIL_OUTBOUND_RECIPIENTS=["peer@example.test"]`
-together. Move any `attachments` object to `EMAIL_OUTBOUND_ATTACHMENTS`.
+together. Move any `attachments` object to `EMAIL_OUTBOUND_ATTACHMENTS`, rewriting its
+`directory`/`files` whitelist as a `directories` list (see below).
 Mixing old and new settings blocks writes; explicit `EMAIL_OUTBOUND_ENABLED=false`
 always disables both writes, even with a legacy policy.
 
 ### Optional outbound attachments
 
 By default neither tool accepts attachments. To enable them, set
-`EMAIL_OUTBOUND_ATTACHMENTS` to a JSON object. This example authorizes
-only replies to carry `sample.txt` containing exactly `hello` followed by LF:
+`EMAIL_OUTBOUND_ATTACHMENTS` to a JSON object naming the directories the agent
+may attach files from. This example lets only replies attach any file under
+two directories:
 
 ```json
 {
   "tools": ["reply_text"],
-  "directory": "/srv/mail-export",
-  "files": {"sample.txt": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
+  "directories": ["/srv/mail-export", "/home/agent/outbox"]
 }
 ```
 
-Use a dedicated canonical absolute directory on a host with `O_NOFOLLOW`.
-Keep it and its ancestors under host control, not writable by the agent.
-Review each file and pin its lowercase SHA-256 digest (up to 100 entries).
-Every listed file may go to **any** permitted recipient via the selected
-tools. Use separate connectors if recipients need different access. Inbound
-download permissions and references do not authorize forwarding.
+Each directory must be an absolute, normalized path other than `/`; at most
+20 are allowed. Keep them under host control. Granting a directory trusts every
+regular file inside it, so choose narrow, purpose-specific directories and pre-
+filter what lands there. Use separate connectors when recipients or tool sets
+need different access. Inbound download permissions and references do not
+authorize forwarding.
 
-Add `"attachments":["sample.txt"]` to an authorized call. Supply 1–4 distinct
-approved names, not paths or URLs. A name starts with an ASCII letter or digit,
-has up to 63 more letters, digits, `_` or `-`, then `.txt`, `.json`, `.pdf` or
-`.png`. Files must be nonempty, at most 1 MiB each and 2 MiB total before
-encoding. `.txt` and `.json` must be valid UTF-8 text (JSON also parses);
-`.pdf` and `.png` must open with their file signature. Links, non-regular
-files, digest mismatches and invalid content reject the entire message before
-SMTP submission. JMAP mailboxes refuse attachments because the server composes
-the message.
+Add `"attachments": ["/srv/mail-export/sample.pdf"]` to an authorized call.
+Supply 1–4 distinct absolute paths, not URLs or file contents. A path must be
+inside one of the granted directories, be a nonempty regular file with a single
+hard link, and not be a symlink; symlinked directories are refused too. Files
+are at most 1 MiB each and 2 MiB total before encoding. The MIME type comes from
+the extension: `.txt` and `.json` must be valid UTF-8 (JSON also parses) and use
+`text/plain`/`application/json`; `.pdf` and `.png` use their type only when they
+open with the file signature, otherwise they are sent as
+`application/octet-stream`. Any violation rejects the entire message before SMTP
+submission. JMAP mailboxes refuse attachments because the server composes the
+message.
 
 ## Verification
 
