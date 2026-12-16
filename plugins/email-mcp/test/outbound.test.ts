@@ -56,7 +56,7 @@ function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = fal
 test("outbound needs explicit enablement, and false overrides legacy policy", async () => {
   for (const config of [smtp, { ...smtp, EMAIL_OUTBOUND_RECIPIENTS: "*" }, { ...env, EMAIL_OUTBOUND_ENABLED: "false" }]) {
     const h = harness(config);
-    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment"]);
+    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
     assert.equal((await h.call("send_text", fresh)).isError, true);
     assert.equal((await h.call("reply_text", reply)).isError, true);
     assert.equal(h.sent.length + h.lookups(), 0);
@@ -96,7 +96,7 @@ test("invalid outbound settings preserve read discovery and execution, and repor
   ];
   for (const [field, value] of invalid) {
     const h = harness({ ...enabled, [field]: value });
-    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment"]);
+    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
     const result = await h.call("reply_text", reply);
     assert.equal(result.isError, true);
     assert.match(result.content[0].text, new RegExp(field));
@@ -104,7 +104,7 @@ test("invalid outbound settings preserve read discovery and execution, and repor
     assert.equal(h.sent.length + h.lookups(), 0);
     assert.equal((await h.call("read_message_body", { messageId: reply.messageId })).structuredContent.text, "Hi");
   }
-  assert.deepEqual(await harness({ ...smtp, EMAIL_OUTBOUND_POLICY: "{" }).list(), ["read_message_body", "inspect_attachment"]);
+  assert.deepEqual(await harness({ ...smtp, EMAIL_OUTBOUND_POLICY: "{" }).list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
 });
 
 test("stdio lists only granted writes and rejects unlisted calls without leaking host details", () => {
@@ -122,8 +122,8 @@ test("stdio lists only granted writes and rejects unlisted calls without leaking
   assert.doesNotMatch(proc.stdout, /example\.test|synthetic-password/);
   const results = proc.stdout.trim().split("\n").map(line => JSON.parse(line)).sort((a, b) => a.id - b.id);
   const writes = results[0].result.tools.filter((t: any) => !t.annotations.readOnlyHint);
-  assert.deepEqual(writes.map((t: any) => t.name), ["send_text"]);
-  assert.equal(writes[0].annotations.idempotentHint, false);
+  assert.deepEqual(writes.map((t: any) => t.name), ["download_attachment", "send_text"]);
+  assert.ok(writes.every((t: any) => t.annotations.idempotentHint === false));
   assert.match(results[1].result.content[0].text, /not authorized/);
 });
 

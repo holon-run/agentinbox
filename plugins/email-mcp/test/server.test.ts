@@ -56,7 +56,11 @@ test("discovers SEP events and read-only tools without connecting", async () => 
     _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-email-mcp", version: "0.1.0" } },
   });
   assert.match(JSON.stringify(await call("events/list")), /email.message.received/);
-  assert.doesNotMatch(JSON.stringify(await call("tools/list")), /download_attachment|send_email/);
+  const tools = JSON.stringify(await call("tools/list"));
+  assert.match(tools, /read_message_body/);
+  assert.match(tools, /inspect_attachment/);
+  assert.match(tools, /download_attachment/);
+  assert.doesNotMatch(tools, /send_email|send_text|reply_text/);
 });
 
 test("poll is restartable, scope-bound and limits exposed metadata", async () => {
@@ -93,13 +97,11 @@ test("body page respects UTF-8 boundaries and binds cursor to ID and format", as
   assert.equal(parts.join(""), "ab你好💌z");
 });
 
-test("downloads require policy, safe output directory and append an audit without filenames", async () => {
+test("downloads honor explicit policy, a safe output directory and append an audit without filenames", async () => {
   const root = await mkdtemp(join(tmpdir(), "email-mcp-"));
   try {
     const options = { messageId: "id-1", attachmentSelector: "part" };
     const env = { EMAIL_ATTACHMENT_DIR: root, EMAIL_ATTACHMENT_POLICY: '{"allowContentTypes":["text/*"]}' };
-    assert.equal(((await harness().tool("download_attachment", options))?.result as any).isError, true);
-    assert.equal(((await harness({}, { EMAIL_ATTACHMENT_DIR: root }).tool("download_attachment", options))?.result as any).isError, true);
     const { tool } = harness({}, env);
     const output = ((await tool("download_attachment", options))?.result as any).structuredContent;
     assert.equal(dirname(output.path), root);

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, realpath, unlink } from "node:fs/promises";
-import { isAbsolute, join, normalize } from "node:path";
+import { chmod, lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { digest, fields, goodId, int, meta, type Mailbox } from "./events";
 import { InvalidParams, PluginError, type Attachment } from "./provider";
 
@@ -25,7 +26,8 @@ const inspect = {
   } },
 };
 const download = {
-  name: "download_attachment", description: "Write one allowed attachment to the host-managed directory and audit the result.",
+  name: "download_attachment",
+  description: "Write one selected attachment to the controlled directory and audit the result; verify the actual file type before parsing it.",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   inputSchema: { type: "object", additionalProperties: false, required: ["messageId", "attachmentSelector"], properties: {
     messageId, attachmentSelector: selector,
@@ -34,6 +36,8 @@ const download = {
 
 interface Policy {
   directory: string;
+  managedDirectory: boolean;
+  tempRoot: string;
   maxAttachmentsPerMessage: number;
   maxBytesPerAttachment: number;
   maxBytesPerMessage: number;
@@ -42,15 +46,39 @@ interface Policy {
 }
 const mime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
 const mimePolicy = /^[a-z0-9!#$&^_.+-]+\/(?:[a-z0-9!#$&^_.+-]+|\*)$/i;
+const DEFAULT_DIRECTORY_NAME = "agentinbox-email-mcp";
 
-export function attachmentPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
-  const directory = env.EMAIL_ATTACHMENT_DIR;
-  if (!directory || !env.EMAIL_ATTACHMENT_POLICY) return undefined;
-  if (!isAbsolute(directory) || normalize(directory).replace(/\/$/, "") !== directory) {
-    throw new PluginError("EMAIL_ATTACHMENT_DIR must be an absolute normalized directory path.");
+function hostTempRoot(env: NodeJS.ProcessEnv): string {
+  for (const name of ["TMPDIR", "TMP", "TEMP"]) {
+    const value = env[name]?.trim();
+    if (value && isAbsolute(value)) return value;
   }
+  return tmpdir();
+}
+
+/**
+ * Transfers are transient staging, so the default lives in the temporary root the
+ * host injects for this connector and is created lazily on the first download.
+ */
+export function defaultAttachmentDirectory(env: NodeJS.ProcessEnv): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const name = uid === undefined ? DEFAULT_DIRECTORY_NAME : `${DEFAULT_DIRECTORY_NAME}-${uid}`;
+  return join(hostTempRoot(env), name);
+}
+
+export function attachmentPolicy(env: NodeJS.ProcessEnv): Policy {
+  const directoryValue = env.EMAIL_ATTACHMENT_DIR;
+  const configured = directoryValue === undefined || directoryValue === "" ? undefined : directoryValue;
+  if (configured !== undefined) {
+    if (!isAbsolute(configured) || normalize(configured).replace(/\/$/, "") !== configured) {
+      throw new PluginError("EMAIL_ATTACHMENT_DIR must be an absolute normalized directory path.");
+    }
+  }
+  const tempRoot = hostTempRoot(env);
+  const directory = configured || defaultAttachmentDirectory(env);
   try {
-    const config = fields(JSON.parse(env.EMAIL_ATTACHMENT_POLICY), [
+    const raw = env.EMAIL_ATTACHMENT_POLICY;
+    const config = raw === undefined || raw === "" ? {} : fields(JSON.parse(raw), [
       "maxAttachmentsPerMessage", "maxBytesPerAttachment", "maxBytesPerMessage", "allowContentTypes", "denyContentTypes",
     ]);
     function types(items: unknown): string[] {
@@ -62,6 +90,8 @@ export function attachmentPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
     }
     return {
       directory,
+      managedDirectory: !configured,
+      tempRoot,
       maxAttachmentsPerMessage: int(config.maxAttachmentsPerMessage, 20, 1, 100),
       maxBytesPerAttachment: int(config.maxBytesPerAttachment, 25 * MiB, 1, 25 * MiB),
       maxBytesPerMessage: int(config.maxBytesPerMessage, 50 * MiB, 1, 100 * MiB),
@@ -72,8 +102,8 @@ export function attachmentPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
   }
 }
 
-export function toolList(policy: Policy | undefined) {
-  return policy ? [read, inspect, download] : [read, inspect];
+export function toolList() {
+  return [read, inspect, download];
 }
 
 function sliceBody(text: string, key: string, cursor: unknown, limit: number) {
@@ -96,8 +126,7 @@ function sliceBody(text: string, key: string, cursor: unknown, limit: number) {
   return { text: bytes.toString("utf8", start, end), bytes: end - start, hasMore, nextCursor: hasMore ? `${key}.${revision}.${end}` : null };
 }
 
-function policyStatus(items: Attachment[], item: Attachment, p: Policy | undefined): string {
-  if (!p) return "download_disabled";
+function policyStatus(items: Attachment[], item: Attachment, p: Policy): string {
   if (items.length > p.maxAttachmentsPerMessage) return "attachment_count_limit";
   if (items.some(a => !Number.isSafeInteger(a.size) || a.size < 0)) return "unknown_attachment_size";
   if (item.size > p.maxBytesPerAttachment) return "attachment_byte_limit";
@@ -117,14 +146,41 @@ async function safeDirectory(dir: string): Promise<void> {
   }
 }
 
+async function prepareDirectory(p: Policy): Promise<string> {
+  if (!p.managedDirectory) {
+    await safeDirectory(p.directory);
+    return p.directory;
+  }
+  if (nofollow === undefined || !process.getuid) {
+    throw new PluginError("Controlled downloads require a POSIX private directory.");
+  }
+  try {
+    await mkdir(p.directory, { recursive: true, mode: 0o700 });
+  } catch {
+    throw new PluginError("Unable to create the default attachment directory inside the host temporary directory.");
+  }
+  const details = await lstat(p.directory).catch(() => undefined);
+  if (!details || !details.isDirectory() || details.uid !== process.getuid()) {
+    throw new PluginError("Default attachment directory must be a directory owned by the plugin user.");
+  }
+  const root = await realpath(p.tempRoot);
+  const base = await realpath(p.directory);
+  if (dirname(base) !== root) {
+    throw new PluginError("Default attachment directory must resolve directly inside the host temporary directory.");
+  }
+  await chmod(base, 0o700);
+  await safeDirectory(base);
+  return base;
+}
+
 async function store(box: Mailbox, id: string, item: Attachment, p: Policy) {
   const reference = randomUUID();
-  const path = join(p.directory, `${reference}.bin`);
-  const auditPath = join(p.directory, "attachment-audit.jsonl");
   const identity = { reference, message: digest(JSON.stringify([box.scope, id])), selector: digest(item.attachmentSelector) };
   let created = false;
   try {
-    await safeDirectory(p.directory);
+    const directory = await prepareDirectory(p);
+    const path = join(directory, `${reference}.bin`);
+    const auditPath = join(directory, "attachment-audit.jsonl");
     const audit = await open(auditPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | nofollow | constants.O_NONBLOCK, 0o600);
     try {
       const st = await audit.stat();
@@ -140,7 +196,7 @@ async function store(box: Mailbox, id: string, item: Attachment, p: Policy) {
         const cap = Math.min(item.size, p.maxBytesPerAttachment);
         const data = await box.provider.download(id, item, cap);
         if (data.length > cap) throw new PluginError("Email attachment exceeds the permitted byte count.");
-        await safeDirectory(p.directory);
+        await prepareDirectory(p);
         const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | nofollow, 0o600);
         created = true;
         try {
@@ -165,8 +221,8 @@ async function store(box: Mailbox, id: string, item: Attachment, p: Policy) {
   }
 }
 
-export async function callTool(box: Mailbox, name: unknown, args: unknown, policy: Policy | undefined, clean = (s: string) => s) {
-  const tool = toolList(policy).find(tool => tool.name === name);
+export async function callTool(box: Mailbox, name: unknown, args: unknown, policy: Policy, clean = (s: string) => s) {
+  const tool = toolList().find(tool => tool.name === name);
   if (!tool) throw new InvalidParams("Unknown or disabled email tool.");
   const a = fields(args, Object.keys(tool.inputSchema.properties));
   if (!goodId(a.messageId) || clean(a.messageId) !== a.messageId) throw new InvalidParams("A valid messageId is required.");
@@ -192,7 +248,7 @@ export async function callTool(box: Mailbox, name: unknown, args: unknown, polic
           attachmentSelector: clean(data.attachmentSelector), policyStatus: policyStatus(items, item, policy) };
       }),
   };
-  if (!policy || policyStatus(items, selection[0], policy) !== "allowed") {
+  if (policyStatus(items, selection[0], policy) !== "allowed") {
     throw new PluginError("Email attachment is blocked by download policy.");
   }
   const stored = await store(box, a.messageId, selection[0], policy);
