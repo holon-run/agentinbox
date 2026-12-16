@@ -13,7 +13,21 @@ not from the daemon version. The current packages require Node.js
 | `plugins/telegram-mcp` | `@holon-run/agentinbox-plugin-telegram` | `agentinbox-telegram-mcp` | No publish workflow |
 | `plugins/ntfy-mcp` | `@holon-run/agentinbox-plugin-ntfy` | `agentinbox-ntfy-mcp` | No publish workflow |
 
-CI packs and smoke-tests all five plugins. This does not publish them.
+CI checks out one plugin at a time with the shared lockfile and scripts.
+It installs only that workspace's dependencies, runs its tests, then
+builds, packs and installs the tarball outside the checkout. The installed
+binary must advertise events and tools and complete a stdio `tools/call`
+against a loopback fixture. The npm install needs registry access; the
+provider checks use no live accounts. This does not publish anything.
+
+To reproduce a matrix entry in a clean checkout:
+
+```bash
+npm ci --workspace plugins/github-mcp --include-workspace-root=false --ignore-scripts
+npm test --workspace plugins/github-mcp
+bash scripts/pack_mcp_plugin.sh github "$(mktemp -d)"
+```
+
 `v1.15.0` was the final standalone Runtime release. Do not push another
 root `v*` tag: the legacy workflow can still publish the root package
 until it is removed.

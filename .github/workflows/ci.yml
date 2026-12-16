@@ -57,14 +57,21 @@ jobs:
       fail-fast: false
       matrix:
         plugin: [email, feishu, github, ntfy, telegram]
+    env:
+      PLUGIN: ${{ matrix.plugin }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            plugins/${{ matrix.plugin }}-mcp
+            scripts
       - uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
           cache: npm
-      - run: npm ci
+      - name: Install only the selected workspace
+        run: npm ci --workspace "plugins/$PLUGIN-mcp" --include-workspace-root=false --ignore-scripts
+      - name: Test the standalone plugin
+        run: npm test --workspace "plugins/$PLUGIN-mcp"
       - name: Pack and smoke the standalone plugin
-        env:
-          PLUGIN: ${{ matrix.plugin }}
         run: bash scripts/pack_mcp_plugin.sh "$PLUGIN" "$RUNNER_TEMP/plugin-pack"
