@@ -10,6 +10,37 @@ The format is intentionally simple during public beta:
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-16
+
+**Final standalone AgentInbox Runtime release.** AgentInbox will continue as
+the official MCP plugin collection for Holon Inbox. This release covers
+`@holon-run/agentinbox` only. It does not publish plugins or migrate data.
+Back up existing state and inventory subscriptions before switching providers
+one at a time. Avoid running both delivery paths for the same subscription.
+Track the transition in [#354](https://github.com/holon-run/agentinbox/issues/354).
+
+### Added
+
+- Preview backup cleanup with `agentinbox backup prune`. Deletion requires
+  `--apply` (#281).
+- Inspect the raw items behind a digest with `agentinbox inbox items` (#287).
+- Subscription removal now records a log event and returns details in the
+  DELETE response (#291).
+
+### Changed
+
+- GitHub CI digests learn expected workflows per trigger when no explicit set
+  is configured. With no known set, they can flush once all observed runs
+  succeed, reporting only what was observed (#292).
+
+### Fixed
+
+- Index activation creation times to avoid sorting the full table for
+  status listings (#280).
+- Request 100 events by default when polling GitHub repository events to
+  reduce missed events on busy repositories (#283).
+- Include all contributing subscriptions in digest activations (#285).
+
 ## [1.14.0] - 2026-11-05
 
 ### Added

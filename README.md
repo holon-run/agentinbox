@@ -1,5 +1,10 @@
 # AgentInbox
 
+> **v1.15.0 is the final standalone Runtime release.** The instructions below
+> describe that legacy service. For new Holon setups, use Holon Inbox and
+> the independently released AgentInbox MCP plugins instead. See the
+> [transition tracker](https://github.com/holon-run/agentinbox/issues/354).
+
 `AgentInbox` is the local event inbox and activation service for agents.
 
 It connects external and local event sources, stores them as durable streams,

@@ -1,14 +1,16 @@
 ---
 name: agentinbox
-description: Use the local AgentInbox service to onboard the current runtime/session, manage shared sources and subscriptions, connect external providers such as GitHub through UXC, and operate the agent inbox.
+description: Maintain an existing standalone AgentInbox v1 installation only when explicitly requested. For Holon Inbox, use native inbox commands and MCP plugins instead.
 metadata:
-  short-description: Operate AgentInbox sources and subscriptions
+  short-description: Maintain legacy AgentInbox v1 installations
 ---
 
 # AgentInbox Skill
 
-Use this skill when a Codex, Claude Code, Holon, or other supported agent
-runtime should set up or use the local `agentinbox` daemon.
+v1.15.0 is the final standalone Runtime release. These instructions are for
+existing installations only. Even read commands can start the daemon. If the
+CLI is absent or the service has been retired, stop here rather than
+reinstalling or restarting it. For Holon, use native Inbox and Timer instead.
 
 Primary docs:
 
@@ -17,20 +19,9 @@ Primary docs:
 - `https://agentinbox.holon.run/guides/review-workflows`
 - `https://agentinbox.holon.run/reference/cli`
 
-## Install
+## Legacy dependencies
 
-Install `agentinbox` if it is not already available:
-
-```bash
-npm install -g @holon-run/agentinbox
-```
-
-Install `uxc` if GitHub or Feishu adapters are needed:
-
-```bash
-brew tap holon-run/homebrew-tap
-brew install uxc
-```
+The GitHub and Feishu adapters require an existing `uxc` installation.
 
 UXC repository:
 
