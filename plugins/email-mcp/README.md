@@ -27,6 +27,8 @@ the process when the OAuth token changes.
 | `EMAIL_JMAP_ENDPOINT` | HTTPS Session URL, or POST-only API URL when `EMAIL_JMAP_ACCOUNT_ID` is set. Discoveries and downloads must remain on the configured origin. |
 | `EMAIL_JMAP_ACCOUNT_ID`, `EMAIL_JMAP_DOWNLOAD_URL` | Explicit JMAP account ID enables POST-only mode. In that mode, attachment downloads also require a same-origin JMAP download URL template. |
 | `EMAIL_JMAP_SUBMIT` | `true` lets an authenticated JMAP mailbox compose a reply draft and submit it through `EmailSubmission/set`; outbound tools (`send_text`, `reply_text`) also require it on a JMAP mailbox. Off by default: the plugin then requests mail-only capabilities, so a server without submission support still serves reads. |
+| `EMAIL_ATTACHMENT_DIR` | Optional existing private directory for controlled attachment downloads. Defaults to a plugin-managed directory inside the connector temporary root (`TMPDIR`). |
+| `EMAIL_ATTACHMENT_POLICY` | Optional JSON limits and content-type policy for controlled attachment downloads. Defaults to bounded sizes with no MIME allowlist. |
 
 ## Events
 
@@ -102,12 +104,30 @@ email identifiers or credentials in public logs.
 - `inspect_attachment`: `messageId` and optional `attachmentSelector`.
   Returns metadata and policy status, not bytes.
 - `download_attachment`: `messageId` and `attachmentSelector`. It is not
-  advertised unless both `EMAIL_ATTACHMENT_DIR` and `EMAIL_ATTACHMENT_POLICY`
-  are set. Grant this tool separately.
+  advertised by default and works without extra configuration. Grant this
+  tool separately; limit host `granted_tools` when an agent should only read
+  metadata.
 
-For downloads, use an existing, normalized absolute directory owned by the
-plugin user with mode `0700`. Its path must not contain symlinks, and its
-parents must be controlled by the host. For example, a policy can be:
+Receiving mail and calling `inspect_attachment` never fetch attachment bytes
+or write files. To download, inspect first, judge the sender, context,
+filename, declared size and type, then pass `messageId` and the single
+`attachmentSelector`. Some servers label ordinary PDFs as
+`application/octet-stream`, so the default policy has no MIME allowlist;
+verify the actual file type before parsing the bytes.
+
+By default the plugin writes downloads into a private directory named
+`agentinbox-email-mcp-<uid>` inside the temporary root from `TMPDIR` (Holon
+injects a per-connector value; `TMP`, `TEMP` and `os.tmpdir()` are fallbacks).
+It creates that directory lazily on the first download with mode `0700` and
+refuses a pre-created symlink or a directory owned by another user. Inspection
+writes nothing.
+
+Set `EMAIL_ATTACHMENT_DIR` to use an existing, normalized absolute directory
+owned by the plugin user with mode `0700`; its path must not contain symlinks
+and its parents must be controlled by the host. Set `EMAIL_ATTACHMENT_POLICY`
+to override limits or types. The two settings are independent: setting one
+leaves the other at its default, and invalid explicit values fail closed
+instead of falling back to the defaults. For example, a policy can be:
 
 ```json
 {
@@ -119,13 +139,22 @@ parents must be controlled by the host. For example, a policy can be:
 }
 ```
 
-Default limits are 20 attachments, 25 MiB per file and 50 MiB per message.
-An empty MIME allowlist adds no restriction; denial takes precedence.
-MIME policy checks declared types, not file contents. Unknown attachment
-sizes are blocked. The plugin writes a fresh `.bin` file with mode `0600`
-and appends `started` plus the outcome to `attachment-audit.jsonl` in the
-same directory. The audit never records the original filename, body or
-credentials. The host owns retention and any further scanning.
+Default limits are 20 attachments, 25 MiB per file and 50 MiB per message,
+with an empty MIME allowlist. Denial takes precedence. MIME policy checks
+declared types, not file contents. Unknown attachment sizes are blocked, and
+the provider download enforces the same byte cap. Email filenames never
+control the path: the plugin writes a fresh `<uuid>.bin` file with mode
+`0600` and appends `started` plus the outcome to `attachment-audit.jsonl` in
+the same directory. Failed downloads leave no `.bin` file behind. The audit
+never records the original filename, body or credentials. The host owns
+retention and any further scanning.
+
+**Migration:** `download_attachment` used to be hidden unless both
+`EMAIL_ATTACHMENT_DIR` and `EMAIL_ATTACHMENT_POLICY` were set; it is now
+advertised by default. Hosts that relied on it being hidden must exclude it
+from host `granted_tools`. Existing valid explicit
+settings keep their behavior, invalid settings still fail closed, and
+removing both variables adopts the temporary directory and default limits.
 
 ### Optional outbound mail
 
@@ -215,7 +244,7 @@ For a Holon acceptance check, the local operator can use an isolated
 With a Holon build exposing `config mcp`, register the local server as a stdio
 connector and set its environment using host configuration. Grant
 `email.message.received`, `read_message_body` and `inspect_attachment`, but
-leave download disabled. Then, from the isolated agent context:
+do not grant `download_attachment`. Then, from the isolated agent context:
 
 ```sh
 holon mcp tools email-test

@@ -79,7 +79,9 @@ export function createServer(
           try { policy = outboundPolicy(env); } catch (error) {
             if (!(error instanceof PluginError)) throw error;
           }
-          return ok({ tools: [...toolList(attachmentPolicy(env)), ...outboundTools(policy)] });
+          // Explicit attachment settings fail closed here as well as on tool calls.
+          attachmentPolicy(env);
+          return ok({ tools: [...toolList(), ...outboundTools(policy)] });
         }
         case "tools/call":
           try {
