@@ -531,7 +531,7 @@ export class Jmap implements Provider {
   // still holds that draft; outbound retry paths can destroy it instead of
   // duplicating the message, and it never appears in the user's Sent folder as a
   // duplicate copy.
-  async submissionSource(messageId: string, from: string, to: string): Promise<{ headers: unknown; subject?: string; draftId: string }> {
+  async submissionSource(messageId: string, from: string, to: string, cc?: string[]): Promise<{ headers: unknown; subject?: string; draftId: string }> {
     // Body values are only materialized when the call asks for them; without this
     // option the server returns an empty `bodyValues` map and no text can be copied.
     const data = await this.requireEmail(messageId, ["id", "headers", "subject", "mailboxIds", "bodyStructure",
@@ -552,6 +552,9 @@ export class Jmap implements Provider {
       const value = data[key];
       if (value !== undefined && value !== null) compose[key] = value;
     }
+    // An explicit Cc list overrides anything copied from the original message:
+    // the caller has already checked every address against the recipient policy.
+    if (cc?.length) compose.cc = cc.map(email => ({ email }));
     // Threading is carried by the reply headers, not by any keyword: a server that
     // accepts them on a draft keeps the reply in the original's conversation, and
     // a server that ignores them simply sends an unthreaded message.
@@ -580,7 +583,7 @@ export class Jmap implements Provider {
 
   // New mail has no original to copy, so the plugin supplies only routing fields and
   // the plain text body; the server still owns MIME composition and the RFC Message-ID.
-  async submissionDraft(letter: { from: string; to: string; subject: string; text: string }): Promise<string> {
+  async submissionDraft(letter: { from: string; to: string; subject: string; text: string; cc?: string[] }): Promise<string> {
     const account = await this.getAccount();
     const compose: Json = {
       from: [{ email: letter.from }],
@@ -592,6 +595,7 @@ export class Jmap implements Provider {
       mailboxIds: { [await this.sendMailbox(account)]: true },
       keywords: { $seen: true },
     };
+    if (letter.cc?.length) compose.cc = letter.cc.map(email => ({ email }));
     const draft = await this.call(account, "Email/set", { create: { d: compose } });
     const created = record(record(draft.created).d);
     if (Object.keys(record(draft.notCreated)).length || !created.id) throw new PluginError("JMAP draft creation failed.");

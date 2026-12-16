@@ -159,7 +159,10 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   from the same message. A server that hides Reply-To or collapses duplicate
   fields limits what can be checked: a missing Reply-To falls back to From.
   Use a recipient allowlist if that distinction matters.
-  No caller-supplied headers, sender, SMTP settings, CC/BCC or raw files.
+  No caller-supplied headers, sender, SMTP settings, BCC or raw files. Both
+  tools also accept an optional `cc` array of 1–10 bare addresses; every
+  address must satisfy the same recipient policy as the destination, and
+  duplicates are refused.
 - Both tools accept at most 64 KiB of nonblank plain text and a resulting
   subject of at most 256 characters. Each call is non-idempotent. Success
   returns `status: "accepted"` and an outbound RFC `messageId`, **not** a
@@ -199,10 +202,13 @@ download permissions and references do not authorize forwarding.
 
 Add `"attachments":["sample.txt"]` to an authorized call. Supply 1–4 distinct
 approved names, not paths or URLs. A name starts with an ASCII letter or digit,
-has up to 63 more letters, digits, `_` or `-`, then `.txt` or `.json`.
-Files must be nonempty UTF-8 text or valid UTF-8 JSON, at most 1 MiB each
-and 2 MiB total before encoding. Links, non-regular files, digest mismatches
-and invalid content reject the entire message before SMTP submission.
+has up to 63 more letters, digits, `_` or `-`, then `.txt`, `.json`, `.pdf` or
+`.png`. Files must be nonempty, at most 1 MiB each and 2 MiB total before
+encoding. `.txt` and `.json` must be valid UTF-8 text (JSON also parses);
+`.pdf` and `.png` must open with their file signature. Links, non-regular
+files, digest mismatches and invalid content reject the entire message before
+SMTP submission. JMAP mailboxes refuse attachments because the server composes
+the message.
 
 ## Verification
 
