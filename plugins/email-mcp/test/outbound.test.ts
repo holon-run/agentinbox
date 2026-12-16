@@ -229,7 +229,7 @@ test("send and reply preserve the exact file bytes through MIME serialization", 
   assert.equal(h.sent.length, 2);
 });
 
-test("both outbound tools advertise attachments without any host grant, and JMAP keeps the field hidden", () => {
+test("both outbound tools advertise attachments without any host grant on both transports", () => {
   const tools = outboundTools(outboundPolicy(enabled));
   assert.deepEqual(tools.map(tool => "attachments" in tool.inputSchema.properties), [true, true]);
   const jmap = outboundPolicy({
@@ -237,7 +237,7 @@ test("both outbound tools advertise attachments without any host grant, and JMAP
     EMAIL_OUTBOUND_ENABLED: "true",
   });
   assert.equal(jmap?.kind, "jmap");
-  assert.deepEqual(outboundTools(jmap).map(tool => "attachments" in tool.inputSchema.properties), [false, false]);
+  assert.deepEqual(outboundTools(jmap).map(tool => "attachments" in tool.inputSchema.properties), [true, true]);
   // A legacy policy that still carries an attachments field is rejected, not silently widened.
   assert.throws(() => outboundPolicy({ ...env, EMAIL_OUTBOUND_POLICY: JSON.stringify({
     tools: ["send_text"], recipients: [to], attachments: { directories: ["/private"], tools: ["send_text"] },

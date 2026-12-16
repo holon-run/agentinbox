@@ -31,13 +31,17 @@ export interface JmapSync {
   pollingWindow: number;
 }
 
+export interface OutboundAttachment {
+  filename: string; content: Buffer; contentType: string;
+}
+
 export interface Provider {
   poll(state: Json | undefined, initialFetchLimit: number, maxEvents: number, sync?: JmapSync): Promise<Page>;
   replySource?(messageId: string): Promise<{ headers: unknown; subject?: string }>;
   // `from` is the host-configured sender and `to` the resolved reply target;
   // a server may require both on the draft it later submits.
-  submissionSource?(messageId: string, from: string, to: string, cc?: string[]): Promise<{ headers: unknown; subject?: string; draftId: string }>;
-  submissionDraft?(letter: { from: string; to: string; subject: string; text: string; cc?: string[] }): Promise<string>;
+  submissionSource?(messageId: string, from: string, to: string, cc?: string[], attachments?: OutboundAttachment[]): Promise<{ headers: unknown; subject?: string; draftId: string }>;
+  submissionDraft?(letter: { from: string; to: string; subject: string; text: string; cc?: string[]; attachments?: OutboundAttachment[] }): Promise<string>;
   submit?(messageId: string, sender?: string): Promise<string>;
   inspect(messageId: string): Promise<Message>;
   body(messageId: string, format: "text" | "html"): Promise<string>;
