@@ -1,11 +1,12 @@
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidParams, onlyKeys, record, stringArg, type RecordValue } from "./common";
-import type { Destination, Outbound } from "./feishu";
+import { uploadTypes, type Destination, type Outbound } from "./feishu";
 
 const text = { type: "string", minLength: 1 };
-const destination = { chatId: text, replyToMessageId: text };
-const exactlyOneDestination = [{ required: ["chatId"] }, { required: ["replyToMessageId"] }];
+const destination = { chatId: text, replyToMessageId: text, replyInThread: { type: "boolean" }, uuid: text };
+const exactlyOneDestination = [{ required: ["chatId"], not: { anyOf: [{ required: ["replyInThread"] }, { required: ["replyToMessageId"] }] } },
+  { required: ["replyToMessageId"], not: { required: ["chatId"] } }];
 
 export const outboundTools = [
   {
@@ -19,14 +20,18 @@ export const outboundTools = [
   {
     name: "send_file", description: "Send an existing fileKey or upload a local file from the host-configured attachment directory and send it.",
     inputSchema: {
-      type: "object", properties: { ...destination, fileKey: text, filePath: text }, additionalProperties: false,
-      allOf: [{ oneOf: exactlyOneDestination }, { oneOf: [{ required: ["fileKey"] }, { required: ["filePath"] }] }],
+      type: "object", properties: { ...destination, fileKey: text, filePath: text,
+        fileName: text, fileType: { type: "string", enum: uploadTypes } }, additionalProperties: false,
+      allOf: [{ oneOf: exactlyOneDestination }, { oneOf: [
+        { required: ["fileKey"], not: { anyOf: [{ required: ["filePath"] }, { required: ["fileName"] }, { required: ["fileType"] }] } },
+        { required: ["filePath"], not: { required: ["fileKey"] } },
+      ] }],
     },
   },
 ];
 
 export async function callOutbound(name: string, args: RecordValue, api: Outbound, root: string | undefined) {
-  const keys = ["chatId", "replyToMessageId"];
+  const keys = Object.keys(destination);
   const chatId = stringArg(args, "chatId");
   const replyToMessageId = stringArg(args, "replyToMessageId");
   if (replyToMessageId && !/^[A-Za-z0-9_-]+$/.test(replyToMessageId)) {
@@ -35,7 +40,12 @@ export async function callOutbound(name: string, args: RecordValue, api: Outboun
   if ((!chatId && !replyToMessageId) || (chatId && replyToMessageId)) {
     throw new InvalidParams("Provide exactly one of chatId and replyToMessageId.");
   }
-  const dest: Destination = chatId ? { chatId } : { replyToMessageId: replyToMessageId! };
+  const uuid = stringArg(args, "uuid");
+  const { replyInThread } = args;
+  if (replyInThread !== undefined && (!replyToMessageId || typeof replyInThread !== "boolean")) {
+    throw new InvalidParams("replyInThread must be a boolean and requires replyToMessageId.");
+  }
+  const dest: Destination = chatId ? { chatId, uuid } : { replyToMessageId: replyToMessageId!, replyInThread, uuid };
   switch (name) {
     case "send_text":
       onlyKeys(args, [...keys, "text"]);
@@ -47,11 +57,19 @@ export async function callOutbound(name: string, args: RecordValue, api: Outboun
       return api.send(dest, "post", JSON.stringify(post));
     }
     case "send_file": {
-      onlyKeys(args, [...keys, "fileKey", "filePath"]);
+      onlyKeys(args, [...keys, "fileKey", "filePath", "fileName", "fileType"]);
       const fileKey = stringArg(args, "fileKey");
       const filePath = stringArg(args, "filePath");
       if ((!fileKey && !filePath) || (fileKey && filePath)) throw new InvalidParams("Provide exactly one of fileKey and filePath.");
-      const key = fileKey ?? await api.upload(await attachmentInputPath(root, filePath!));
+      const fileName = stringArg(args, "fileName");
+      const fileType = stringArg(args, "fileType");
+      if (fileKey && (fileName || fileType)) throw new InvalidParams("Upload options require filePath.");
+      if (fileName && (fileName === "." || fileName === ".." || /[/\\\x00-\x1f\x7f]/.test(fileName))) {
+        throw new InvalidParams("fileName must be a single file name.");
+      }
+      const type = uploadTypes.find((value) => value === fileType);
+      if (fileType && !type) throw new InvalidParams("Invalid fileType.");
+      const key = fileKey ?? await api.upload(await attachmentInputPath(root, filePath!), fileName, type);
       return api.send(dest, "file", JSON.stringify({ file_key: key }));
     }
     default:

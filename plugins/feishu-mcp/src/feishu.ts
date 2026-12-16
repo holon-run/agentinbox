@@ -18,12 +18,14 @@ export interface LiveFeed {
 export interface Outbound {
   botOpenId(): Promise<string>;
   send(destination: Destination, type: "text" | "post" | "file", content: string): Promise<RecordValue>;
-  upload(path: string): Promise<string>;
+  upload(path: string, fileName?: string, fileType?: UploadType): Promise<string>;
 }
 
-export type Destination = { chatId: string } | { replyToMessageId: string };
+export const uploadTypes = ["opus", "mp4", "pdf", "doc", "xls", "ppt", "stream"] as const;
+type UploadType = typeof uploadTypes[number];
+export type Destination = { uuid?: string } & ({ chatId: string } | { replyToMessageId: string; replyInThread?: boolean });
 export type ExportType = "doc" | "docx" | "sheet" | "bitable";
-export type ExportFormat = "markdown" | "xlsx" | "csv";
+export type ExportFormat = "markdown" | "xlsx" | "csv" | "base";
 type MessageListParams = NonNullable<Parameters<Client["im"]["message"]["list"]>[0]>["params"];
 type Download = { getReadableStream(): Readable; headers: Record<string, unknown> };
 
@@ -109,17 +111,18 @@ export class FeishuClient implements LiveFeed, Outbound, MessageApi {
   }
 
   async send(destination: Destination, type: "text" | "post" | "file", content: string): Promise<RecordValue> {
-    const data = { msg_type: type, content };
+    const data = { msg_type: type, content, uuid: destination.uuid };
     const result = await apiResult("Feishu message delivery failed.", () =>
       "replyToMessageId" in destination
-        ? this.api.im.message.reply({ path: { message_id: destination.replyToMessageId }, data }, this.options)
+        ? this.api.im.message.reply({ path: { message_id: destination.replyToMessageId },
+          data: { ...data, reply_in_thread: destination.replyInThread } }, this.options)
         : this.api.im.message.create({ params: { receive_id_type: "chat_id" }, data: { ...data, receive_id: destination.chatId } }, this.options));
     const messageId = nonEmpty(result.message_id);
     if (!messageId) throw new FeishuError("Feishu did not return a message ID.");
     return { messageId, chatId: nonEmpty(result.chat_id) ?? ("chatId" in destination ? destination.chatId : undefined) };
   }
 
-  async upload(path: string): Promise<string> {
+  async upload(path: string, fileName = basename(path), fileType: UploadType = "stream"): Promise<string> {
     const file = createReadStream(path);
     try {
       const result = await apiResult("Feishu file upload failed.", () =>
@@ -127,7 +130,7 @@ export class FeishuClient implements LiveFeed, Outbound, MessageApi {
         // generic request so upload failures are checked against the API code.
         this.api.request({ method: "POST", url: "/open-apis/im/v1/files",
           headers: { "Content-Type": "multipart/form-data" },
-          data: { file_type: "stream", file_name: basename(path), file } }, this.options));
+          data: { file_type: fileType, file_name: fileName, file } }, this.options));
       const key = nonEmpty(result.file_key);
       if (!key) throw new FeishuError("Feishu did not return a file key.");
       return key;

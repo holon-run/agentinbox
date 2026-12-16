@@ -22,7 +22,7 @@ Enable the app's bot, configure **Receive events through a persistent connection
 Both descriptors support `events/poll` (`delivery: ["poll"]`). The first poll starts a WebSocket; keep the stdio process alive between polls.
 
 - `feishu.mentions`: `openId?` defaults to the current bot's `open_id`. Optional `chatId` limits the match. These events have `wakeClass: "immediate"`.
-- `feishu.chat.messages`: `chatId` is required. `eventTypes?` defaults to `["im.message.receive_v1"]`, the only supported type. Direct messages wake immediately; group messages use the `windowed` class. Optional `pollIntervalSecs` on either descriptor suggests when to poll again.
+- `feishu.chat.messages`: choose exactly one of `chatId`, a non-empty allowlist such as `chatIds: ["oc_a", "oc_b"]`, or `allChats: true` (including visible direct messages). Prefer the narrowest scope. Omitted or empty selections never imply all chats. Reordering the same list preserves its cursor; changing scope requires a new baseline. `eventTypes?` defaults to `["im.message.receive_v1"]`, the only supported type. Direct messages wake immediately; group messages use the `windowed` class. Optional `pollIntervalSecs` on either descriptor suggests when to poll again.
 
 A null cursor starts at the current live buffer tail, not historical chat content. Persist the returned cursor to continue within the same process. `hasMore` means another page is available under `maxEvents`. Optional `maxAgeMs` skips older messages and advances the cursor past them; the event's `timestamp` uses the message creation time, or the receipt time if unavailable.
 
@@ -41,9 +41,19 @@ Feishu can distribute an event to only one of several connections using the same
 | `send_text` | `text`, and exactly one of `chatId` or `replyToMessageId`. |
 | `send_post` | `post` as a localized Feishu post object, and the same destination options. |
 | `send_file` | The same destination options and exactly one of `fileKey` or `filePath`. Local uploads require a nonempty regular file no larger than 30 MiB inside `FEISHU_ATTACHMENT_DIR`. |
-| `get_message_context` | `messageId`, optional `windowBefore` and `windowAfter` (0–25, default 5). Returns the anchor, nearby chat messages, up to 50 thread messages, and warnings for partial results. The chat window is ordered by time; messages sharing an anchor timestamp are considered part of the preceding window. |
+| `get_message_context` | `messageId`, optional `windowBefore` and `windowAfter` (0–50, default 5). Returns the anchor, nearby chat messages, up to 50 thread messages, and warnings for partial results. Each side reads one page, which may include the anchor. Messages sharing an anchor timestamp are considered part of the preceding window. |
 | `list_message_attachments` | `messageId`. Lists native message resources and links to Feishu/Lark documents. It never follows a link in message content. |
-| `save_attachment` | `messageId`, a listed `attachmentId`, and exactly one of `outputPath` or `outputDir`. Native images/files are downloaded unchanged; doc/docx and wiki links to a supported document export to Markdown; sheets and bitable default to XLSX and also support CSV with `subId`. |
+| `save_attachment` | `messageId`, a listed `attachmentId`, and exactly one of `outputPath` or `outputDir`. Native images/files are downloaded unchanged; doc/docx and wiki links to a supported document export to Markdown; sheets and bitable default to XLSX and also support CSV with `subId`. Use `format: "base"` for a native Bitable archive. |
+
+All three send tools accept an optional `uuid` for provider-side message
+deduplication and, with `replyToMessageId` only, `replyInThread` (boolean).
+For example, `send_text` with `{"replyToMessageId":"om_anchor","replyInThread":true,"text":"Done","uuid":"task-42-reply"}`
+replies in the thread. Omit the flag for the provider default. A UUID does
+not deduplicate file uploads or make an ambiguous result safe to retry.
+
+With `filePath` only, `send_file` accepts `fileName` (display name, not a
+path) and `fileType` (`stream` by default, or `opus`, `mp4`, `pdf`, `doc`,
+`xls`, `ppt`). Neither changes the local file selected for upload.
 
 Use the event's `data.messageId` as `replyToMessageId` to reply to the original message with the same app. A failed reply is not retried as a fresh message. Local input and output paths can be relative to `FEISHU_ATTACHMENT_DIR` or absolute within it; output parents must exist. Downloads publish atomically (100 MiB limit) and do not replace an existing file unless `overwrite: true` is set.
 

@@ -24,10 +24,14 @@ export const eventDescriptors = [
   },
   {
     name: CHAT,
-    description: `Live message events within one chat. ${baseline}`,
+    description: `Live messages in one chat, a chat allowlist, or explicitly all visible chats. ${baseline}`,
     inputSchema: {
-      type: "object", required: ["chatId"], additionalProperties: false,
-      properties: { chatId: label, eventTypes: { type: "array", minItems: 1, maxItems: 1, items: { const: MESSAGE_EVENT } }, pollIntervalSecs: interval },
+      type: "object", additionalProperties: false,
+      oneOf: [{ required: ["chatId"] }, { required: ["chatIds"] }, { required: ["allChats"] }],
+      properties: {
+        chatId: label, chatIds: { type: "array", minItems: 1, uniqueItems: true, items: label }, allChats: { const: true },
+        eventTypes: { type: "array", minItems: 1, maxItems: 1, items: { const: MESSAGE_EVENT } }, pollIntervalSecs: interval,
+      },
     },
     payloadSchema,
     delivery: ["poll"],
@@ -144,8 +148,23 @@ export class FeishuEvents {
   async poll(name: string, params: RecordValue) {
     const args = params.arguments === undefined ? {} : record(params.arguments);
     if (!args) throw new InvalidParams("events/poll arguments must be an object.");
-    onlyKeys(args, name === MENTIONS ? ["openId", "chatId", "pollIntervalSecs"] : ["chatId", "eventTypes", "pollIntervalSecs"]);
-    const chatId = stringArg(args, "chatId", name === CHAT);
+    onlyKeys(args, name === MENTIONS ? ["openId", "chatId", "pollIntervalSecs"] : ["chatId", "chatIds", "allChats", "eventTypes", "pollIntervalSecs"]);
+    const chatId = stringArg(args, "chatId");
+    const { chatIds, allChats } = args;
+    if (name === CHAT && ([chatId, chatIds, allChats].filter(v => v !== undefined).length !== 1 ||
+        (allChats !== undefined && allChats !== true))) {
+      throw new InvalidParams("Provide exactly one of chatId, chatIds or allChats: true.");
+    }
+    let allowed: Set<string> | undefined;
+    if (chatIds !== undefined) {
+      if (!Array.isArray(chatIds) || !chatIds.length) throw new InvalidParams("chatIds must be a non-empty array.");
+      allowed = new Set();
+      for (const value of chatIds) {
+        const id = nonEmpty(value);
+        if (!id || allowed.has(id)) throw new InvalidParams("chatIds must contain unique, non-empty chat IDs.");
+        allowed.add(id);
+      }
+    }
     const openId = stringArg(args, "openId");
     const types = args.eventTypes;
     if (types !== undefined && (!Array.isArray(types) || types.length !== 1 || types[0] !== MESSAGE_EVENT)) {
@@ -159,7 +178,9 @@ export class FeishuEvents {
     const cutoff = maxAgeMs === undefined ? -Infinity : this.now() - maxAgeMs;
     const delay = 1000 * intArg(args.pollIntervalSecs, "pollIntervalSecs", 10, 60);
     const previous = parseCursor(params.cursor);
-    const scope = createHash("sha256").update(JSON.stringify([name, chatId, openId])).digest("base64url");
+    // Keep the original cursor scope for single-chat and mention subscriptions.
+    const selection = allowed ? [...allowed].sort() : allChats ?? chatId;
+    const scope = createHash("sha256").update(JSON.stringify([name, selection, openId])).digest("base64url");
     if (previous && previous.scope !== scope) throw new InvalidParams("Feishu cursor belongs to a different event or filter.");
     if (previous?.epoch === this.epoch && (previous.sequence > this.sequence || previous.gap > this.gap)) {
       throw new InvalidParams("Feishu cursor is ahead of this process.");
@@ -185,7 +206,8 @@ export class FeishuEvents {
       if (entry.sequence <= sequence) continue;
       const event = entry.event;
       const mentioned = bot !== undefined && event.mentionIds.includes(bot);
-      if (event.timestampMs >= cutoff && (!chatId || event.chatId === chatId) && (name !== MENTIONS || mentioned)) {
+      const selected = allowed ? allowed.has(event.chatId) : !chatId || event.chatId === chatId;
+      if (event.timestampMs >= cutoff && selected && (name !== MENTIONS || mentioned)) {
         if (events.length === limit) {
           hasMore = true;
           break;
