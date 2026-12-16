@@ -17,8 +17,17 @@ CI checks out one plugin at a time with the shared lockfile and scripts.
 It installs only that workspace's dependencies, runs its tests, then
 builds, packs and installs the tarball outside the checkout. The installed
 binary must advertise events and tools and complete a stdio `tools/call`
-against a loopback fixture. The npm install needs registry access; the
-provider checks use no live accounts. This does not publish anything.
+against a loopback fixture. For GitHub repository events, Gmail history,
+ntfy and Telegram, CI also starts a fresh installed process per `events/poll`.
+Reusing the previous checkpoint must reproduce the same event ID; passing
+the new checkpoint must drain the fixture without a duplicate. This tests
+the plugin's cursor contract, not durable storage or delivery by the host.
+
+Feishu uses a live socket, not a replayable upstream queue. Its workspace
+tests check reconnects and require a gap signal on restart instead of
+claiming recovery of missed messages. The npm install needs registry
+access; the provider checks use no live accounts. This does not publish
+anything.
 
 To reproduce a matrix entry in a clean checkout:
 
