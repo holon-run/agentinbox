@@ -1,25 +1,53 @@
-name: Release GitHub MCP Plugin
+name: Release MCP Plugin
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing plugin tag on this main commit, e.g. github-mcp-v0.1.0"
+      plugin:
+        description: "MCP plugin workspace to package and optionally publish"
         required: true
+        type: choice
+        options:
+          - github
+          - email
+      mode:
+        description: "pack-only builds and verifies artifacts without publishing"
+        required: true
+        type: choice
+        default: pack-only
+        options:
+          - pack-only
+          - github-release
+          - npm
+          - both
+      tag:
+        description: "Existing plugin tag on this main commit (required for publish), e.g. github-mcp-v0.1.0 or email-mcp-v0.1.0"
+        required: false
         type: string
+        default: ""
 
 permissions:
   contents: read
 
-concurrency: release-github-mcp
+concurrency: release-plugin-${{ inputs.plugin }}
 
 jobs:
   pack:
     if: github.repository == 'holon-run/agentinbox' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
+      plugin: ${{ steps.release.outputs.plugin }}
+      workspace: ${{ steps.release.outputs.workspace }}
+      package_name: ${{ steps.release.outputs.package_name }}
+      tarball_name: ${{ steps.release.outputs.tarball_name }}
+      bundle_name: ${{ steps.release.outputs.bundle_name }}
+      checksum_name: ${{ steps.release.outputs.checksum_name }}
       version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
       npm_tag: ${{ steps.release.outputs.npm_tag }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
+      publish_npm: ${{ steps.release.outputs.publish_npm }}
+      publish_github_release: ${{ steps.release.outputs.publish_github_release }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -31,49 +59,175 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      - name: Verify the tag, source commit, and workspace version
+      - name: Verify plugin selection, tag, source commit, and workspace version
         id: release
         env:
+          PLUGIN: ${{ inputs.plugin }}
+          MODE: ${{ inputs.mode }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          number='(0|[1-9][0-9]*)'
-          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          if [[ ! "$RELEASE_TAG" =~ ^github-mcp-v${number}\.${number}\.${number}(-${identifier}(\.${identifier})*)?$ ]]; then
-            echo "Expected a github-mcp-v<version> tag with a stable or prerelease version." >&2
-            exit 1
+          tag_sha=""
+          if [[ -n "$RELEASE_TAG" ]]; then
+            tag_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
           fi
-          TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-          if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-            echo "The tag must point to the exact main commit that triggered this run, for provenance." >&2
-            exit 1
-          fi
-          version="${RELEASE_TAG#github-mcp-v}"
-          if [[ "$(node -p "require('./plugins/github-mcp/package.json').version")" != "$version" ]]; then
-            echo "The tag version does not match plugins/github-mcp/package.json." >&2
-            exit 1
-          fi
-          npm_tag=latest
-          if [[ "$version" == *-* ]]; then npm_tag=beta; fi
-          printf 'version=%s\nnpm_tag=%s\n' "$version" "$npm_tag" >> "$GITHUB_OUTPUT"
+          node scripts/validate_plugin_release.mjs \
+            --plugin "$PLUGIN" \
+            --mode "$MODE" \
+            --tag "$RELEASE_TAG" \
+            --github-sha "$GITHUB_SHA" \
+            --tag-sha "$tag_sha" \
+            --github-output "$GITHUB_OUTPUT"
 
-      - run: npm ci
-      - name: Build, pack, and smoke the exact release tarball
-        run: bash scripts/pack_mcp_plugin.sh github "$RUNNER_TEMP/plugin-pack"
+      - name: Install only the selected plugin workspace
+        env:
+          WORKSPACE: ${{ steps.release.outputs.workspace }}
+        run: npm ci --workspace "$WORKSPACE" --include-workspace-root=false --ignore-scripts
+
+      - name: Run plugin unit tests
+        env:
+          WORKSPACE: ${{ steps.release.outputs.workspace }}
+        run: npm test --workspace "$WORKSPACE"
+
+      - name: Build, pack, and smoke the npm release tarball
+        env:
+          PLUGIN: ${{ steps.release.outputs.plugin }}
+        run: bash scripts/pack_mcp_plugin.sh "$PLUGIN" "$RUNNER_TEMP/plugin-pack"
+
+      - name: Build, checksum, and empty-dir smoke the single-file bundle
+        env:
+          PLUGIN: ${{ steps.release.outputs.plugin }}
+        run: node scripts/bundle_mcp_plugin.mjs "$PLUGIN" "$RUNNER_TEMP/plugin-bundle" --smoke
+
+      - name: Record artifact summary and SHA-256 digest
+        env:
+          PLUGIN: ${{ steps.release.outputs.plugin }}
+          VERSION: ${{ steps.release.outputs.version }}
+          MODE: ${{ inputs.mode }}
+          TAG: ${{ steps.release.outputs.tag }}
+          CHECKSUM_NAME: ${{ steps.release.outputs.checksum_name }}
+          TARBALL_NAME: ${{ steps.release.outputs.tarball_name }}
+        run: |
+          {
+            echo "## MCP Plugin Release Artifacts"
+            echo "- Plugin: \`$PLUGIN\` (\`v$VERSION\`)"
+            echo "- Mode: \`$MODE\`"
+            if [[ -n "$TAG" ]]; then
+              echo "- Tag: \`$TAG\`"
+            fi
+            echo "- npm tarball: \`$TARBALL_NAME\`"
+            echo "- Single-file SHA-256:"
+            echo '```text'
+            cat "$RUNNER_TEMP/plugin-bundle/$CHECKSUM_NAME"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v6
         with:
-          name: github-mcp-tarball
-          path: ${{ runner.temp }}/plugin-pack/*.tgz
+          name: ${{ steps.release.outputs.plugin }}-mcp-bundle
+          path: |
+            ${{ runner.temp }}/plugin-bundle/${{ steps.release.outputs.bundle_name }}
+            ${{ runner.temp }}/plugin-bundle/${{ steps.release.outputs.checksum_name }}
           if-no-files-found: error
           overwrite: true
 
-  publish:
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.release.outputs.plugin }}-mcp-tarball
+          path: ${{ runner.temp }}/plugin-pack/${{ steps.release.outputs.tarball_name }}
+          if-no-files-found: error
+          overwrite: true
+
+  publish-github-release:
     needs: pack
+    if: needs.pack.outputs.publish_github_release == 'true'
+    runs-on: ubuntu-latest
+    environment: plugin-release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLUGIN: ${{ needs.pack.outputs.plugin }}
+      PACKAGE_NAME: ${{ needs.pack.outputs.package_name }}
+      VERSION: ${{ needs.pack.outputs.version }}
+      RELEASE_TAG: ${{ needs.pack.outputs.tag }}
+      BUNDLE_NAME: ${{ needs.pack.outputs.bundle_name }}
+      CHECKSUM_NAME: ${{ needs.pack.outputs.checksum_name }}
+      IS_PRERELEASE: ${{ needs.pack.outputs.is_prerelease }}
+    steps:
+      - name: Require explicit operator enablement
+        env:
+          RELEASE_ENABLED: ${{ vars.GITHUB_PLUGIN_RELEASE_ENABLED }}
+        run: |
+          if [[ "$RELEASE_ENABLED" != "true" ]]; then
+            echo "Configure and enable GITHUB_PLUGIN_RELEASE_ENABLED=true in the protected plugin-release environment before publishing GitHub Releases." >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.pack.outputs.plugin }}-mcp-bundle
+
+      - name: Verify single-file bundle SHA-256 before publishing
+        run: sha256sum -c "$CHECKSUM_NAME"
+
+      - name: Publish immutable GitHub Release for existing tag
+        run: |
+          if gh release view "$RELEASE_TAG" --repo holon-run/agentinbox --json assets > "$RUNNER_TEMP/existing-release.json" 2>/dev/null; then
+            state="$(node -e '
+              const data = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+              const names = new Set((data.assets || []).map((a) => a.name));
+              const hasBundle = names.has(process.env.BUNDLE_NAME);
+              const hasChecksum = names.has(process.env.CHECKSUM_NAME);
+              console.log(hasBundle && hasChecksum ? "complete" : "partial");
+            ' "$RUNNER_TEMP/existing-release.json")"
+            if [[ "$state" == "complete" ]]; then
+              echo "GitHub Release $RELEASE_TAG already exists with $BUNDLE_NAME and $CHECKSUM_NAME; leaving it unchanged."
+              exit 0
+            fi
+            echo "GitHub Release $RELEASE_TAG already exists without the expected assets; refusing to mutate an existing release." >&2
+            exit 1
+          fi
+
+          sha_line="$(cat "$CHECKSUM_NAME")"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes_file" <<EOF
+          Standalone single-file MCP plugin bundle for \`${PACKAGE_NAME}\` \`v${VERSION}\`.
+
+          ### Assets
+          - \`${BUNDLE_NAME}\` (Node.js single-file CommonJS bundle with runtime dependencies)
+          - \`${CHECKSUM_NAME}\`
+
+          ### SHA-256
+          \`\`\`text
+          ${sha_line}
+          \`\`\`
+          EOF
+
+          args=(
+            release create "$RELEASE_TAG"
+            --repo holon-run/agentinbox
+            --verify-tag
+            --latest=false
+            --title "$RELEASE_TAG"
+            --notes-file "$notes_file"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}" "./$BUNDLE_NAME" "./$CHECKSUM_NAME"
+
+  publish-npm:
+    needs: pack
+    if: needs.pack.outputs.publish_npm == 'true'
     runs-on: ubuntu-latest
     environment: plugin-release
     permissions:
       contents: read
       id-token: write
     env:
+      PLUGIN: ${{ needs.pack.outputs.plugin }}
+      PACKAGE_NAME: ${{ needs.pack.outputs.package_name }}
+      TARBALL_NAME: ${{ needs.pack.outputs.tarball_name }}
       VERSION: ${{ needs.pack.outputs.version }}
       NPM_TAG: ${{ needs.pack.outputs.npm_tag }}
     steps:
@@ -82,7 +236,7 @@ jobs:
           RELEASE_ENABLED: ${{ vars.NPM_PLUGIN_RELEASE_ENABLED }}
         run: |
           if [[ "$RELEASE_ENABLED" != "true" ]]; then
-            echo "Configure and enable the protected plugin-release environment before publishing." >&2
+            echo "Configure and enable NPM_PLUGIN_RELEASE_ENABLED=true in the protected plugin-release environment before publishing to npm." >&2
             exit 1
           fi
 
@@ -94,21 +248,22 @@ jobs:
 
       - uses: actions/download-artifact@v7
         with:
-          name: github-mcp-tarball
+          name: ${{ needs.pack.outputs.plugin }}-mcp-tarball
 
       - name: Check public npm registry for an existing version
         id: registry
         run: |
-          response="$RUNNER_TEMP/github-mcp-registry.json"
+          encoded_pkg="$(node -p 'encodeURIComponent(process.env.PACKAGE_NAME)')"
+          response="$RUNNER_TEMP/${PLUGIN}-mcp-registry.json"
           status="$(curl --silent --show-error --retry 2 --max-time 30 \
             --header 'Accept: application/vnd.npm.install-v1+json' \
             --output "$response" --write-out '%{http_code}' \
-            'https://registry.npmjs.org/@holon-run%2fagentinbox-plugin-github')"
+            "https://registry.npmjs.org/${encoded_pkg}")"
           case "$status" in
             200)
               state="$(node -e '
                 const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-                if (pkg.name !== "@holon-run/agentinbox-plugin-github" || !pkg.versions || typeof pkg.versions !== "object")
+                if (pkg.name !== process.env.PACKAGE_NAME || !pkg.versions || typeof pkg.versions !== "object")
                   throw new Error("Unexpected npm registry response");
                 console.log(Object.hasOwn(pkg.versions, process.env.VERSION) ? "published" : "new-version");
               ' "$response")"
@@ -120,11 +275,11 @@ jobs:
 
       - name: Skip an existing version
         if: steps.registry.outputs.state == 'published'
-        run: echo "GitHub MCP $VERSION already exists on npm; leaving it and its dist-tags unchanged."
+        run: echo "$PACKAGE_NAME@$VERSION already exists on npm; leaving it and its dist-tags unchanged."
 
       - name: Publish with npm trusted publishing
         if: steps.registry.outputs.state == 'new-version'
-        run: npm publish "./holon-run-agentinbox-plugin-github-$VERSION.tgz" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
+        run: npm publish "./$TARBALL_NAME" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
 
       - name: Bootstrap a new npm package
         if: steps.registry.outputs.state == 'new-package'
@@ -135,4 +290,4 @@ jobs:
             echo "First publish requires an approved bootstrap token in the plugin-release environment." >&2
             exit 1
           fi
-          npm publish "./holon-run-agentinbox-plugin-github-$VERSION.tgz" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
+          npm publish "./$TARBALL_NAME" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
