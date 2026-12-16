@@ -8,8 +8,8 @@ import { FeishuError, InvalidParams, intArg, nonEmpty, onlyKeys, record, stringA
 import { isApiId, type ExportFormat, type MessageApi } from "./feishu";
 
 const text = { type: "string", minLength: 1 };
-const windowSize = { type: "integer", minimum: 0, maximum: 25 };
-const formats = ["original", "markdown", "xlsx", "csv"] as const;
+const windowSize = { type: "integer", minimum: 0, maximum: 50 };
+const formats = ["original", "markdown", "xlsx", "csv", "base"] as const;
 const page = { limit: { type: "integer", minimum: 1, maximum: 50, default: 20 }, pageToken: text };
 const readOnly = { readOnlyHint: true, openWorldHint: true };
 export const queryTools = [
@@ -42,7 +42,7 @@ export const queryTools = [
     inputSchema: { type: "object", properties: { messageId: text }, required: ["messageId"], additionalProperties: false },
   },
   {
-    name: "save_attachment", description: "Save a listed attachment inside FEISHU_ATTACHMENT_DIR or export it to Markdown, XLSX or CSV.",
+    name: "save_attachment", description: "Save a listed attachment inside FEISHU_ATTACHMENT_DIR or export it to Markdown, XLSX, CSV or Base (bitable only).",
     inputSchema: { type: "object", properties: {
       messageId: text, attachmentId: text, outputPath: text, outputDir: text,
       format: { type: "string", enum: formats }, subId: text, overwrite: { type: "boolean" },
@@ -124,8 +124,8 @@ function pageResult(data: RecordValue) {
 
 function windowArg(value: unknown): number {
   if (value === undefined) return 5;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 25) {
-    throw new InvalidParams("Window sizes must be integers from 0 to 25.");
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > windowSize.maximum) {
+    throw new InvalidParams(`Window sizes must be integers from 0 to ${windowSize.maximum}.`);
   }
   return value;
 }
@@ -258,7 +258,7 @@ async function saveAttachment(api: MessageApi, id: string, args: RecordValue, ro
   const attachment = attachments(await api.getMessage(id), id).find((item) => item.attachmentId === attachmentId);
   if (!attachment) throw new FeishuError("Attachment was not found on the requested message.");
   const kind = attachment.kind;
-  const supported = kind === "sheet" || kind === "bitable" ? ["xlsx", "csv"] :
+  const supported = kind === "bitable" ? ["xlsx", "csv", "base"] : kind === "sheet" ? ["xlsx", "csv"] :
     kind === "doc" || kind === "docx" || kind === "wiki" ? ["markdown"] : ["original"];
   const format = (requested ?? supported[0]) as "original" | ExportFormat;
   if (!supported.includes(format)) throw new InvalidParams("That format is not supported for this attachment.");

@@ -81,6 +81,33 @@ test("one live buffer supports independent chat and bot-mention subscriptions, p
   assert.equal(feed.starts, 1);
 });
 
+test("chat allowlists and explicit allChats share one feed but never share cursors", async () => {
+  const feed = new FixtureFeed();
+  const events = new FeishuEvents(feed, { botOpenId: async () => "ou_bot" });
+  const poll = (args: object, cursor?: string, maxEvents = 10) =>
+    events.poll("feishu.chat.messages", { arguments: args, cursor, maxEvents });
+  for (const args of [{}, { allChats: false }, { chatIds: [] }, { chatIds: [" "] }, { chatIds: ["a", "a"] },
+    { chatIds: [null] }, { chatId: "a", allChats: true }, { chatId: "a", chatIds: ["a"] }]) {
+    await assert.rejects(poll(args), /chatId/);
+  }
+  assert.equal(feed.starts, 0);
+  const list = { chatIds: ["a", "b"] };
+  const first = await poll(list);
+  const all = await poll({ allChats: true });
+  feed.receive(message("1", "a"));
+  feed.receive(message("2", "c"));
+  feed.receive(message("3", "b"));
+  const page = await poll({ chatIds: ["b", "a"] }, first.cursor, 1);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.events[0].data.chatId, "a");
+  assert.deepEqual((await poll(list, page.cursor)).events.map(e => e.data.chatId), ["b"]);
+  assert.deepEqual((await poll({ allChats: true }, all.cursor)).events.map(e => e.data.chatId), ["a", "c", "b"]);
+  for (const args of [{ chatIds: ["a"] }, { chatId: "a" }, { allChats: true }]) {
+    await assert.rejects(poll(args, first.cursor), /different event or filter/);
+  }
+  assert.equal(feed.starts, 1);
+});
+
 test("maxAgeMs filters old events, advances the cursor, and uses the receipt time as a fallback", async () => {
   const feed = new FixtureFeed();
   const time = 1796454000000;
@@ -185,4 +212,17 @@ test("official SDK obtains an app token, resolves bot identity, and routes creat
   assert.ok(seen.slice(1).every((entry) => entry.auth === `Bearer ${token}`));
   assert.equal(seen[2].url, "/open-apis/im/v1/messages/om_anchor/reply");
   assert.deepEqual(seen.slice(2, 5).map((entry) => entry.body.msg_type), ["text", "post", "file"]);
+  assert.deepEqual(seen[2].body, { msg_type: "text", content: '{"text":"hello"}' });
+  await call("send_text", { replyToMessageId: "om_anchor", text: "thread", replyInThread: true, uuid: "reply-1" });
+  assert.deepEqual(seen.at(-1)?.body, { msg_type: "text", content: '{"text":"thread"}', reply_in_thread: true, uuid: "reply-1" });
+  await call("send_post", { chatId: "oc_main", post: { en_us: { content: [] } }, uuid: "create-1" });
+  assert.equal(seen.at(-1)?.body.uuid, "create-1");
+  const count = seen.length;
+  for (const invalid of [
+    { chatId: "oc_main", replyInThread: true }, { replyToMessageId: "om_anchor", replyInThread: "false" },
+    { chatId: "oc_main", uuid: " " }, { chatId: "oc_main", fileName: "ignored" },
+  ]) {
+    assert.match(JSON.stringify(await call("send_file", { ...invalid, fileKey: "file_key" })), /"isError":true/);
+  }
+  assert.equal(seen.length, count);
 });

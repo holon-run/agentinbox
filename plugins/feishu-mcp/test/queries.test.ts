@@ -106,6 +106,7 @@ test("queries chat and thread context, lists messages' attachments, and saves th
     "https://example.feishu.cn/docx/doc_token https://example.feishu.cn/wiki/wiki_token https://example.feishu.cn/sheets/sheet_token https://example.larksuite.com/base/base_token",
     "https://not-feishu.cn/docx/fake https://example.feishu.cn/file/drive_token",
   ]) } };
+  const uploads: string[] = [];
   const calls: { path: string; query: URLSearchParams; body: Record<string, unknown>; auth?: string }[] = [];
   const http = createHttpServer(async (req, res) => {
     const url = new URL(req.url!, "http://localhost");
@@ -136,6 +137,7 @@ test("queries chat and thread context, lists messages' attachments, and saves th
     if (path.endsWith("/export_tasks/file/exported/download")) return binary();
     if (path.endsWith("/files") && req.method === "POST") {
       assert.match(raw, /name="file"; filename="upload.txt"/);
+      uploads.push(raw);
       assert.match(raw, /fixture upload data/);
       return ok({ file_key: "uploaded_file" });
     }
@@ -186,12 +188,16 @@ test("queries chat and thread context, lists messages' attachments, and saves th
   assert.ok((await save("sheet", { outputDir: "." })).structuredContent);
   assert.ok((await save("bitable", { outputDir: ".", format: "csv" })).isError);
   assert.ok((await save("bitable", { outputDir: ".", format: "csv", subId: "tbl_1" })).structuredContent);
+  assert.ok((await save("sheet", { outputDir: ".", format: "base" })).isError);
+  assert.ok((await save("bitable", { outputDir: ".", format: "base" })).structuredContent);
   assert.deepEqual(calls.filter((call) => call.path.endsWith("/export_tasks")).map((call) => call.body), [
     { token: "sheet_token", type: "sheet", file_extension: "xlsx" },
     { token: "base_token", type: "bitable", file_extension: "csv", sub_id: "tbl_1" },
+    { token: "base_token", type: "bitable", file_extension: "base" },
   ]);
   assert.deepEqual(await readFile(join(root, "sheet_token.xlsx")), rawBytes);
   assert.deepEqual(await readFile(join(root, "base_token.csv")), rawBytes);
+  assert.deepEqual(await readFile(join(root, "base_token.base")), rawBytes);
   const failed = await save("file", { outputPath: "failed.bin" });
   assert.equal(failed.isError, true);
   assert.ok(!JSON.stringify(failed).includes(secret));
@@ -206,6 +212,19 @@ test("queries chat and thread context, lists messages' attachments, and saves th
   await writeFile(join(root, "upload.txt"), "fixture upload data");
   assert.ok((await call("send_file", { replyToMessageId: "om_anchor", filePath: "upload.txt" })).structuredContent);
   assert.deepEqual(calls.at(-1)?.body, { msg_type: "file", content: '{"file_key":"uploaded_file"}' });
+  const upload = { replyToMessageId: "om_anchor", filePath: "upload.txt", fileName: "report.pdf", fileType: "pdf" };
+  assert.ok((await call("send_file", { ...upload, replyInThread: false, uuid: "f1" })).structuredContent);
+  assert.equal(uploads.length, 2);
+  assert.match(uploads[0], /name="file_type"\r\n\r\nstream\r\n/);
+  assert.match(uploads[1], /name="file_type"\r\n\r\npdf\r\n/);
+  assert.match(uploads[1], /name="file_name"\r\n\r\nreport\.pdf\r\n/);
+  assert.deepEqual(calls.at(-1)?.body, { msg_type: "file", content: '{"file_key":"uploaded_file"}', reply_in_thread: false, uuid: "f1" });
+  const count = calls.length;
+  assert.ok((await call("send_file", { ...upload, fileType: "other" })).isError);
+  assert.ok((await call("send_file", { ...upload, fileName: "../hidden" })).isError);
+  assert.ok((await call("get_message_context", { messageId: "om_anchor", windowAfter: 51 })).isError);
+  assert.equal(calls.length, count);
+  assert.ok((await call("get_message_context", { messageId: "om_anchor", windowBefore: 50, windowAfter: 50 })).structuredContent);
   assert.ok((await call("send_file", { chatId: "oc_chat", filePath: "outside/other.txt" })).isError);
   assert.ok(calls.every(({ auth }) => auth === `Bearer ${secret}`));
 });

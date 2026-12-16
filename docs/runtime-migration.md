@@ -37,6 +37,58 @@ v1 webhooks, HTTP clients, delivery handles or historical inbox entries.
 Map each dependency to a tested host feature or adapter first. Keep
 history readable from the backup rather than importing it as new traffic.
 
+## Check for v1 features that need a different design
+
+This comparison uses Runtime `v1.15.0`, the plugins in this tree and Holon
+`0.64.0` (`0fcaa3b80ed9`). It is a code and contract comparison, not a
+live account certification. Check the installed plugin's descriptors;
+an older published package may not have these options.
+
+**Check collector ownership first.** Holon's shared poll path at this
+revision is restricted to four GitHub events on the GitHub stdio binary.
+Sharing a tool session is not the same as sharing an event collector.
+Do not migrate a shared Feishu app or Telegram bot by creating a poller
+per agent. Require one collector, verified routing to each authorized
+inbox, independent acknowledgements and recovery after interruption.
+If those are not available, keep that cutover on hold.
+
+### Feishu / Lark
+
+| Runtime task | Plugin equivalent and limits |
+| --- | --- |
+| Follow a chat or several chats | One `feishu.chat.messages` subscription with `chatId` or `chatIds`. Use `allChats: true` only if all visible messages, including DMs, are intended. Only `im.message.receive_v1` is supported. |
+| Follow mentions in one chat or across chats | `feishu.mentions` with optional `chatId` and `openId`. Do not add a competing collector for a second mention target. |
+| Find groups, read history and inspect a thread | `list_chats`, `search_chats`, `get_chat`, `list_recent_messages`, `get_message_context`. Context accepts up to 50 per side; inspect warnings and page history separately for gaps. |
+| Send or reply | Use `send_text`, `send_post` or `send_file` with a chat ID or original message ID instead of a v1 delivery handle. Pass a localized post, not the old block shorthand. Thread replies and message UUIDs are optional. |
+| Send, list or save files | `send_file` accepts a file key or a rooted local path. Use `list_message_attachments` and `save_attachment` with message and attachment IDs. Re-list rather than trusting a stored attachment object. Paths, size and overwrite rules are intentionally bounded. |
+
+The plugin preserves provider message fields rather than v1's derived
+metadata. A live cursor does not reconstruct the old stored stream.
+Reconcile gaps with history; neither a successful poll nor a new cursor
+proves that no messages were missed.
+
+### Other sources and host behavior
+
+- **GitHub:** pair `github.pr.activity` and `github.pr.checks_settled`
+  for PR tracking with CI. Manage the two subscriptions separately.
+  `github.repo.ci_runs` tracks runs, not a cross-workflow result for a
+  push SHA. A repo feed plus a comment group filter is not the full
+  `github.issue` lifecycle for one issue.
+- **Email:** verify workflows depending on a versioned body cache,
+  attachment reuse and expiry cleanup. A download directory is not a
+  managed cache. New sends have one primary recipient and a configured
+  sender; do not assume SMTP attachment support applies to JMAP.
+- **Telegram:** use one bot poller. For several chats on one binding,
+  use a receive filter such as `{"include":{"group_key":["chat:1","chat:2"]}}`.
+  This limits retention, not what the poller receives upstream. Recheck
+  formatting: `parseMode` accepts HTML or MarkdownV2.
+- **ntfy** is an additional plugin, not a v1 replacement.
+- **Host:** receive and wake filters match exact `group_key` and
+  `event_name` values, not arbitrary v1 payload expressions. Filtering
+  after inbox delivery is not an access boundary. Recreate local inputs,
+  custom source modules, timers and external callbacks explicitly;
+  v1 offsets, retention commands and delivery handles are not portable.
+
 ## Switch and verify one source
 
 1. Stop the old subscription and associated forwarding/retry jobs for
