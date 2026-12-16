@@ -59,6 +59,42 @@ function fixture(plugin) {
   }
 }
 
+function outboundFixture(plugin) {
+  switch (plugin) {
+    case "github":
+      return {
+        tool: { name: "add_comment", arguments: { repo: "demo/project", number: 7, body: "test" } },
+        route: "POST /repos/demo/project/issues/7/comments",
+        response: { id: 8 }, expected: { status: "sent", commentId: 8 },
+      };
+    case "email":
+      return {
+        env: {
+          EMAIL_SMTP_HOST: "smtp.invalid", EMAIL_SMTP_USERNAME: "demo", EMAIL_SMTP_PASSWORD: "fake",
+          EMAIL_SMTP_FROM: "sender@example.test", EMAIL_OUTBOUND_ENABLED: "true",
+          EMAIL_OUTBOUND_RECIPIENTS: '["peer@example.test"]',
+        },
+        tool: { name: "send_text", arguments: { to: "peer@example.test", subject: "Demo", text: "test" } },
+        route: "POST /submit", response: { accepted: ["peer@example.test"], rejected: [] },
+        expected: { status: "accepted" },
+      };
+    case "feishu":
+      return {
+        tool: { name: "send_text", arguments: { replyToMessageId: "om_demo", text: "test" } },
+        route: "POST /open-apis/im/v1/messages/om_demo/reply",
+        response: { code: 0, data: { message_id: "om_reply" } }, expected: { messageId: "om_reply" },
+      };
+    case "ntfy":
+      return fixture(plugin);
+    case "telegram":
+      return {
+        tool: { name: "send_message", arguments: { chatId: 7, text: "test" } },
+        route: "POST /bot1:fake/sendMessage",
+        response: { ok: true, result: { message_id: 8 } }, expected: { messageId: 8 },
+      };
+  }
+}
+
 // Each poll starts a new process. The host passes back only the opaque
 // checkpoint, including the old one when simulating an interrupted commit.
 async function checkRecovery(plugin, rpc, serve) {
@@ -215,6 +251,7 @@ try {
   // again with synthetic credentials and a loopback-only provider.
   const test = fixture(plugin);
   const routes = [];
+  let writeMode;
   let handlers = { [test.route]: () => test.response };
   if (test.countRoute) handlers[test.countRoute] = () => ({ ok: true, result: 2 });
   const server = createServer(async (req, res) => {
@@ -224,6 +261,11 @@ try {
     if (!handlers[route]) return res.writeHead(404).end();
     let input = "";
     for await (const chunk of req) input += chunk;
+    // Drop the acknowledgement only after the complete write reached us.
+    if (writeMode === "disconnect") return res.destroy();
+    if (writeMode === "reject") {
+      return res.writeHead(403, { "content-type": "application/json" }).end('{"message":"Forbidden"}');
+    }
     const body = handlers[route](url.searchParams, input);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(typeof body === "string" ? body + "\n" : JSON.stringify(body));
@@ -238,15 +280,28 @@ try {
     if (plugin === "email") {
       // Gmail's production origin is fixed. Redirect fetch only in this test child.
       writeFileSync(join(cwd, "gmail-fixture.mjs"), `
+        import { createRequire } from "node:module";
         const request = globalThis.fetch;
         globalThis.fetch = (input, init) => {
           const url = new URL(input);
           if (url.origin !== "https://gmail.googleapis.com") throw new Error("unexpected origin");
           return request("${base}" + url.pathname + url.search, init);
         };
+        // Stub the mail transport at the installed plugin's dependency boundary.
+        const require = createRequire(${JSON.stringify(realpathSync(executable))});
+        require("nodemailer").createTransport = () => ({
+          async sendMail(letter) {
+            const response = await request("${base}/submit", {
+              method: "POST", body: JSON.stringify(letter.envelope),
+            });
+            if (!response.ok) return { accepted: [], rejected: letter.envelope.to };
+            return response.json();
+          },
+          close() {},
+        });
       `);
     }
-    async function rpc(method, params) {
+    async function rpc(method, params, expectToolError = false) {
       const call = promisify(execFile)(executable, [], { cwd, env: childEnv, timeout: 10_000 });
       const frames = [...requests.slice(0, 2), { id: 4, method, params }];
       call.child.stdin.end(frames.map((r) => JSON.stringify({ jsonrpc: "2.0", ...r })).join("\n") + "\n");
@@ -255,7 +310,8 @@ try {
       assert.deepEqual(responses.map((r) => r.id).sort(), [1, 4]);
       for (const reply of responses) {
         assert.equal(reply.jsonrpc, "2.0");
-        assert.ok(reply.result && !reply.error && !reply.result.isError, JSON.stringify(reply));
+        assert.ok(reply.result && !reply.error, JSON.stringify(reply));
+        assert.equal(reply.result.isError ?? false, reply.id === 4 && expectToolError, JSON.stringify(reply));
       }
       return responses.find((r) => r.id === 4).result;
     }
@@ -263,6 +319,30 @@ try {
     assert.partialDeepStrictEqual(result.structuredContent, test.expected);
     assert.deepEqual(routes, [test.route, test.countRoute].filter(Boolean));
     await checkRecovery(plugin, rpc, (next) => { handlers = next; });
+
+    const write = outboundFixture(plugin);
+    Object.assign(childEnv, write.env);
+    handlers = { [write.route]: () => write.response };
+    if (plugin === "email") {
+      routes.length = 0;
+      const denied = await rpc("tools/call", { ...write.tool,
+        arguments: { ...write.tool.arguments, to: "blocked@example.test" } }, true);
+      assert.match(denied.content[0].text, /recipient is not authorized/i);
+      assert.deepEqual(routes, []);
+    }
+    for (const mode of ["success", "reject", "disconnect"]) {
+      writeMode = mode;
+      routes.length = 0;
+      const reply = await rpc("tools/call", write.tool, mode !== "success");
+      assert.deepEqual(routes, [write.route], `${plugin} ${mode}: expected exactly one write`);
+      if (mode === "success") {
+        assert.partialDeepStrictEqual(reply.structuredContent, write.expected);
+      } else {
+        assert.ok(reply.content[0].text.trim());
+        if (plugin === "email") assert.match(reply.content[0].text, /acceptance unknown/i);
+      }
+    }
+    console.log(`${plugin}: ${write.tool.name} acknowledgement, rejection and lost response OK`);
   } finally {
     server.close();
   }

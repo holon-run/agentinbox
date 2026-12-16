@@ -23,6 +23,14 @@ Reusing the previous checkpoint must reproduce the same event ID; passing
 the new checkpoint must drain the fixture without a duplicate. This tests
 the plugin's cursor contract, not durable storage or delivery by the host.
 
+For one write per plugin, CI simulates an acknowledgement, rejection and
+connection loss after receiving the request. Each call must make exactly
+one attempt. Both failure paths must return a tool error; that error alone
+does **not** prove non-delivery. Check the destination before retrying an
+ambiguous write. Email uses a stub in place of Nodemailer transport and
+also checks that a blocked recipient never reaches it. This does not test
+SMTP, TLS or delivery to a mailbox.
+
 Feishu uses a live socket, not a replayable upstream queue. Its workspace
 tests check reconnects and require a gap signal on restart instead of
 claiming recovery of missed messages. The npm install needs registry
