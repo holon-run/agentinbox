@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createServer as createTlsServer } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -95,6 +96,69 @@ function outboundFixture(plugin) {
   }
 }
 
+// Minimal implicit-TLS SMTP fixture for the bundled Email artifact. Nodemailer
+// requires TLS and certificate verification, so the child trusts this fixture's
+// ephemeral certificate through NODE_EXTRA_CA_CERTS.
+function smtpConnectionHandler(state) {
+  return (socket) => {
+    state.connections++;
+    socket.on("error", () => {});
+    socket.write("220 127.0.0.1 ESMTP fixture\r\n");
+    let buffer = "";
+    let inData = false;
+    let authStep = 0;
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("latin1");
+      for (;;) {
+        if (inData) {
+          const end = buffer.indexOf("\r\n.\r\n");
+          if (end === -1) return;
+          buffer = buffer.slice(end + 5);
+          inData = false;
+          if (state.mode === "disconnect") {
+            socket.destroy();
+            return;
+          }
+          socket.write(state.mode === "reject"
+            ? "554 5.7.1 Message rejected\r\n"
+            : "250 2.0.0 Ok: queued\r\n");
+          continue;
+        }
+        const end = buffer.indexOf("\r\n");
+        if (end === -1) return;
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const upper = line.toUpperCase();
+        if (authStep === 1) { authStep = 2; socket.write("334 UGFzc3dvcmQ6\r\n"); continue; }
+        if (authStep === 2 || authStep === 3) {
+          authStep = 0;
+          socket.write("235 2.7.0 Authentication successful\r\n");
+          continue;
+        }
+        if (upper.startsWith("EHLO")) socket.write("250-127.0.0.1\r\n250-AUTH PLAIN LOGIN\r\n250 OK\r\n");
+        else if (upper.startsWith("HELO")) socket.write("250 127.0.0.1\r\n");
+        else if (upper.startsWith("AUTH PLAIN ")) socket.write("235 2.7.0 Authentication successful\r\n");
+        else if (upper === "AUTH PLAIN") { authStep = 3; socket.write("334 \r\n"); }
+        else if (upper === "AUTH LOGIN") { authStep = 1; socket.write("334 VXNlcm5hbWU6\r\n"); }
+        else if (upper.startsWith("AUTH")) socket.write("504 Unsupported authentication\r\n");
+        else if (upper.startsWith("MAIL FROM")) {
+          socket.write(state.mode === "reject" ? "550 5.7.1 Sender rejected\r\n" : "250 2.1.0 OK\r\n");
+        } else if (upper.startsWith("RCPT TO")) {
+          socket.write(state.mode === "reject" ? "550 5.7.1 Recipient rejected\r\n" : "250 2.1.5 OK\r\n");
+        } else if (upper === "DATA") {
+          socket.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+          inData = true;
+        } else if (upper === "QUIT") {
+          socket.write("221 2.0.0 Bye\r\n");
+          socket.end();
+        } else {
+          socket.write("250 OK\r\n");
+        }
+      }
+    });
+  };
+}
+
 // Each poll starts a new process. The host passes back only the opaque
 // checkpoint, including the old one when simulating an interrupted commit.
 async function checkRecovery(plugin, rpc, serve) {
@@ -177,11 +241,19 @@ async function checkRecovery(plugin, rpc, serve) {
 
 const [plugin, archive, ...rest] = process.argv.slice(2);
 assert.ok(/^(email|feishu|github|ntfy|telegram)$/.test(plugin) && archive && !rest.length,
-  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|ntfy|telegram> <tarball>");
+  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|ntfy|telegram> <tarball-or-single-file.js>");
 const tarball = resolve(archive);
+const singleFile = tarball.endsWith(".js");
+assert.ok(singleFile || tarball.endsWith(".tgz"),
+  "The smoke artifact must be an npm tarball (.tgz) or a single-file bundle (.js)");
+const singleFileVersion = singleFile
+  ? new RegExp(`^agentinbox-${plugin}-mcp-([0-9A-Za-z.+-]+)\\.js$`).exec(basename(tarball))?.[1]
+  : undefined;
+assert.ok(!singleFile || singleFileVersion, `Expected agentinbox-${plugin}-mcp-<version>.js`);
 const name = `@holon-run/agentinbox-plugin-${plugin}`;
 const bin = `agentinbox-${plugin}-mcp`;
-const cwd = mkdtempSync(join(realpathSync(tmpdir()), "agentinbox-mcp-smoke-"));
+const cwd = mkdtempSync(join(realpathSync(tmpdir()),
+  singleFile ? "agentinbox-mcp-single-file-" : "agentinbox-mcp-smoke-"));
 
 try {
   const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -197,22 +269,36 @@ try {
         NTFY_PUBLISH_POLICY: '{"tools":["publish_message"],"topics":["smoke"]}' }
     : {};
   const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: cwd, ...pluginEnv };
-  writeFileSync(join(cwd, "package.json"), '{"name":"mcp-smoke","private":true}\n');
-  const install = spawnSync("npm", [
-    "install", "--engine-strict", "--omit=dev", "--no-audit", "--no-fund",
-    "--registry=https://registry.npmjs.org", tarball,
-  ], { cwd, env, stdio: "inherit", timeout: 120_000 });
-  if (install.error) throw install.error;
-  assert.equal(install.status, 0, `npm install failed for ${tarball}`);
+  let executable;
+  let executableArgs = [];
+  let pkgVersion;
+  if (singleFile) {
+    // The artifact must run from a clean directory without node_modules or repo files.
+    const artifactName = basename(tarball);
+    copyFileSync(tarball, join(cwd, artifactName));
+    assert.deepEqual(readdirSync(cwd), [artifactName]);
+    executable = process.execPath;
+    executableArgs = [join(cwd, artifactName)];
+    pkgVersion = singleFileVersion;
+  } else {
+    writeFileSync(join(cwd, "package.json"), '{"name":"mcp-smoke","private":true}\n');
+    const install = spawnSync("npm", [
+      "install", "--engine-strict", "--omit=dev", "--no-audit", "--no-fund",
+      "--registry=https://registry.npmjs.org", tarball,
+    ], { cwd, env, stdio: "inherit", timeout: 120_000 });
+    if (install.error) throw install.error;
+    assert.equal(install.status, 0, `npm install failed for ${tarball}`);
 
-  const modules = join(cwd, "node_modules");
-  const installed = join(modules, name);
-  const pkg = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
-  assert.equal(pkg.name, name);
-  assert.equal(pkg.bin?.[bin], "dist/src/server.js");
-  assert.equal(realpathSync(installed), installed);
-  const executable = join(modules, ".bin", bin);
-  assert.equal(realpathSync(executable), join(installed, pkg.bin[bin]));
+    const modules = join(cwd, "node_modules");
+    const installed = join(modules, name);
+    const pkg = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+    assert.equal(pkg.name, name);
+    assert.equal(pkg.bin?.[bin], "dist/src/server.js");
+    assert.equal(realpathSync(installed), installed);
+    executable = join(modules, ".bin", bin);
+    assert.equal(realpathSync(executable), join(installed, pkg.bin[bin]));
+    pkgVersion = pkg.version;
+  }
 
   const protocolVersion = "2025-11-25";
   const requests = [
@@ -223,7 +309,7 @@ try {
     { id: 2, method: "events/list" },
     { id: 3, method: "tools/list" },
   ];
-  const probe = spawnSync(executable, {
+  const probe = spawnSync(executable, executableArgs, {
     cwd, env, encoding: "utf8", timeout: 10_000,
     input: requests.map((request) => JSON.stringify({ jsonrpc: "2.0", ...request })).join("\n") + "\n",
   });
@@ -241,6 +327,7 @@ try {
   const initialize = replies.get(1);
   assert.equal(initialize?.protocolVersion, protocolVersion);
   assert.equal(initialize?.serverInfo?.name, bin);
+  if (singleFile) assert.equal(initialize?.serverInfo?.version, pkgVersion);
   assert.ok(initialize?.capabilities?.extensions?.["io.modelcontextprotocol/events"]);
   const events = replies.get(2);
   assert.equal(events?.resultType, "complete");
@@ -275,18 +362,38 @@ try {
   const base = `http://127.0.0.1:${server.address().port}`;
   const childEnv = { ...env, ...test.env };
   if (test.baseKey) childEnv[test.baseKey] = base;
+
+  const smtpState = { mode: "success", connections: 0 };
+  let smtpServer;
+  let smtpPort;
+  let smtpCertPath;
+  if (singleFile && plugin === "email") {
+    const keyPath = join(cwd, "smtp-key.pem");
+    smtpCertPath = join(cwd, "smtp-cert.pem");
+    const generated = spawnSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+      "-keyout", keyPath, "-out", smtpCertPath, "-days", "2",
+      "-subj", "/CN=127.0.0.1",
+      "-addext", "subjectAltName=IP:127.0.0.1",
+    ], { encoding: "utf8", timeout: 30_000 });
+    if (generated.error) throw generated.error;
+    assert.equal(generated.status, 0, generated.stderr || "openssl failed to create the TLS fixture");
+    smtpServer = createTlsServer({
+      key: readFileSync(keyPath),
+      cert: readFileSync(smtpCertPath),
+    }, smtpConnectionHandler(smtpState));
+    smtpServer.on("tlsClientError", () => {});
+    smtpServer.listen(0, "127.0.0.1");
+    await once(smtpServer, "listening");
+    smtpPort = smtpServer.address().port;
+  }
+
   try {
     assert.ok(tools.some((t) => t.name === test.tool.name), `missing ${test.tool.name}`);
     if (plugin === "email") {
       // Gmail's production origin is fixed. Redirect fetch only in this test child.
-      writeFileSync(join(cwd, "gmail-fixture.mjs"), `
-        import { createRequire } from "node:module";
-        const request = globalThis.fetch;
-        globalThis.fetch = (input, init) => {
-          const url = new URL(input);
-          if (url.origin !== "https://gmail.googleapis.com") throw new Error("unexpected origin");
-          return request("${base}" + url.pathname + url.search, init);
-        };
+      const transportImport = singleFile ? "" : 'import { createRequire } from "node:module";';
+      const transportStub = singleFile ? "" : `
         // Stub the mail transport at the installed plugin's dependency boundary.
         const require = createRequire(${JSON.stringify(realpathSync(executable))});
         require("nodemailer").createTransport = () => ({
@@ -299,10 +406,20 @@ try {
           },
           close() {},
         });
+      `;
+      writeFileSync(join(cwd, "gmail-fixture.mjs"), `
+        ${transportImport}
+        const request = globalThis.fetch;
+        globalThis.fetch = (input, init) => {
+          const url = new URL(input);
+          if (url.origin !== "https://gmail.googleapis.com") throw new Error("unexpected origin");
+          return request("${base}" + url.pathname + url.search, init);
+        };
+        ${transportStub}
       `);
     }
     async function rpc(method, params, expectToolError = false) {
-      const call = promisify(execFile)(executable, [], { cwd, env: childEnv, timeout: 10_000 });
+      const call = promisify(execFile)(executable, executableArgs, { cwd, env: childEnv, timeout: 10_000 });
       const frames = [...requests.slice(0, 2), { id: 4, method, params }];
       call.child.stdin.end(frames.map((r) => JSON.stringify({ jsonrpc: "2.0", ...r })).join("\n") + "\n");
       const { stdout } = await call;
@@ -323,18 +440,35 @@ try {
     const write = outboundFixture(plugin);
     Object.assign(childEnv, write.env);
     handlers = { [write.route]: () => write.response };
+    const smtpWrite = singleFile && plugin === "email";
+    if (smtpWrite) {
+      Object.assign(childEnv, {
+        EMAIL_SMTP_HOST: "127.0.0.1",
+        EMAIL_SMTP_PORT: String(smtpPort),
+        NODE_EXTRA_CA_CERTS: smtpCertPath,
+      });
+    }
     if (plugin === "email") {
       routes.length = 0;
+      const before = smtpState.connections;
       const denied = await rpc("tools/call", { ...write.tool,
         arguments: { ...write.tool.arguments, to: "blocked@example.test" } }, true);
       assert.match(denied.content[0].text, /recipient is not authorized/i);
       assert.deepEqual(routes, []);
+      if (smtpWrite) assert.equal(smtpState.connections, before, "blocked recipient reached SMTP");
     }
     for (const mode of ["success", "reject", "disconnect"]) {
       writeMode = mode;
       routes.length = 0;
+      smtpState.mode = mode;
+      const before = smtpState.connections;
       const reply = await rpc("tools/call", write.tool, mode !== "success");
-      assert.deepEqual(routes, [write.route], `${plugin} ${mode}: expected exactly one write`);
+      if (smtpWrite) {
+        assert.equal(smtpState.connections, before + 1, `${plugin} ${mode}: expected one SMTP connection`);
+        assert.deepEqual(routes, [], `${plugin} ${mode}: expected no HTTP writes`);
+      } else {
+        assert.deepEqual(routes, [write.route], `${plugin} ${mode}: expected exactly one write`);
+      }
       if (mode === "success") {
         assert.partialDeepStrictEqual(reply.structuredContent, write.expected);
       } else {
@@ -345,8 +479,10 @@ try {
     console.log(`${plugin}: ${write.tool.name} acknowledgement, rejection and lost response OK`);
   } finally {
     server.close();
+    smtpServer?.close();
   }
-  console.log(`${name}@${pkg.version}: installed bin, initialize, events/list, tools/list and ${test.tool.name} OK`);
+  console.log(`${name}@${pkgVersion}: ${singleFile ? "single-file artifact in empty dir" : "installed bin"}, `
+    + `initialize, events/list, tools/list and ${test.tool.name} OK`);
 } finally {
   rmSync(cwd, { force: true, recursive: true });
 }

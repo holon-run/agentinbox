@@ -1,25 +1,36 @@
-name: Release GitHub MCP Plugin
+name: Release MCP Plugin
 
 on:
   workflow_dispatch:
     inputs:
+      plugin:
+        description: "Plugin workspace to release: github or email"
+        required: true
+        type: choice
+        options:
+          - github
+          - email
       tag:
-        description: "Existing plugin tag on this main commit, e.g. github-mcp-v0.1.0"
+        description: "Existing plugin tag on this main commit, e.g. github-mcp-v0.1.0 or email-mcp-v0.1.0"
         required: true
         type: string
 
 permissions:
   contents: read
 
-concurrency: release-github-mcp
+concurrency: release-mcp-plugin
 
 jobs:
   pack:
     if: github.repository == 'holon-run/agentinbox' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
+      plugin: ${{ steps.release.outputs.plugin }}
+      package: ${{ steps.release.outputs.package }}
       version: ${{ steps.release.outputs.version }}
       npm_tag: ${{ steps.release.outputs.npm_tag }}
+      artifact: ${{ steps.release.outputs.artifact }}
+      checksum: ${{ steps.release.outputs.checksum }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -34,12 +45,17 @@ jobs:
       - name: Verify the tag, source commit, and workspace version
         id: release
         env:
+          PLUGIN: ${{ inputs.plugin }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          case "$PLUGIN" in
+            github|email) ;;
+            *) echo "Unsupported plugin: $PLUGIN" >&2; exit 1 ;;
+          esac
           number='(0|[1-9][0-9]*)'
           identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          if [[ ! "$RELEASE_TAG" =~ ^github-mcp-v${number}\.${number}\.${number}(-${identifier}(\.${identifier})*)?$ ]]; then
-            echo "Expected a github-mcp-v<version> tag with a stable or prerelease version." >&2
+          if [[ ! "$RELEASE_TAG" =~ ^${PLUGIN}-mcp-v${number}\.${number}\.${number}(-${identifier}(\.${identifier})*)?$ ]]; then
+            echo "Expected a ${PLUGIN}-mcp-v<version> tag with a stable or prerelease version." >&2
             exit 1
           fi
           TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
@@ -47,22 +63,37 @@ jobs:
             echo "The tag must point to the exact main commit that triggered this run, for provenance." >&2
             exit 1
           fi
-          version="${RELEASE_TAG#github-mcp-v}"
-          if [[ "$(node -p "require('./plugins/github-mcp/package.json').version")" != "$version" ]]; then
-            echo "The tag version does not match plugins/github-mcp/package.json." >&2
+          version="${RELEASE_TAG#${PLUGIN}-mcp-v}"
+          package="$(node -p "require('./plugins/${PLUGIN}-mcp/package.json').name")"
+          if [[ "$package" != "@holon-run/agentinbox-plugin-${PLUGIN}" ]]; then
+            echo "Unexpected package name in plugins/${PLUGIN}-mcp/package.json: $package" >&2
+            exit 1
+          fi
+          if [[ "$(node -p "require('./plugins/${PLUGIN}-mcp/package.json').version")" != "$version" ]]; then
+            echo "The tag version does not match plugins/${PLUGIN}-mcp/package.json." >&2
             exit 1
           fi
           npm_tag=latest
           if [[ "$version" == *-* ]]; then npm_tag=beta; fi
-          printf 'version=%s\nnpm_tag=%s\n' "$version" "$npm_tag" >> "$GITHUB_OUTPUT"
+          artifact="agentinbox-${PLUGIN}-mcp-${version}.js"
+          printf 'plugin=%s\npackage=%s\nversion=%s\nnpm_tag=%s\nartifact=%s\nchecksum=%s\n' \
+            "$PLUGIN" "$package" "$version" "$npm_tag" "$artifact" "${artifact}.sha256" >> "$GITHUB_OUTPUT"
 
       - run: npm ci
       - name: Build, pack, and smoke the exact release tarball
-        run: bash scripts/pack_mcp_plugin.sh github "$RUNNER_TEMP/plugin-pack"
+        run: bash scripts/pack_mcp_plugin.sh "${{ inputs.plugin }}" "$RUNNER_TEMP/plugin-pack"
+      - name: Build, checksum, and smoke the single-file release artifact
+        run: bash scripts/pack_mcp_single_file.sh "${{ inputs.plugin }}" "$RUNNER_TEMP/plugin-single-file"
+      - name: Stage release artifacts
+        run: |
+          mkdir -p "$RUNNER_TEMP/plugin-release"
+          cp "$RUNNER_TEMP"/plugin-pack/*.tgz "$RUNNER_TEMP/plugin-release/"
+          cp "$RUNNER_TEMP"/plugin-single-file/agentinbox-*.js "$RUNNER_TEMP/plugin-release/"
+          cp "$RUNNER_TEMP"/plugin-single-file/agentinbox-*.js.sha256 "$RUNNER_TEMP/plugin-release/"
       - uses: actions/upload-artifact@v6
         with:
-          name: github-mcp-tarball
-          path: ${{ runner.temp }}/plugin-pack/*.tgz
+          name: ${{ inputs.plugin }}-mcp-release
+          path: ${{ runner.temp }}/plugin-release/*
           if-no-files-found: error
           overwrite: true
 
@@ -71,11 +102,16 @@ jobs:
     runs-on: ubuntu-latest
     environment: plugin-release
     permissions:
-      contents: read
+      contents: write
       id-token: write
     env:
+      PLUGIN: ${{ needs.pack.outputs.plugin }}
+      PACKAGE: ${{ needs.pack.outputs.package }}
       VERSION: ${{ needs.pack.outputs.version }}
       NPM_TAG: ${{ needs.pack.outputs.npm_tag }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      ARTIFACT: ${{ needs.pack.outputs.artifact }}
+      CHECKSUM: ${{ needs.pack.outputs.checksum }}
     steps:
       - name: Require explicit operator enablement
         env:
@@ -94,21 +130,24 @@ jobs:
 
       - uses: actions/download-artifact@v7
         with:
-          name: github-mcp-tarball
+          name: ${{ needs.pack.outputs.plugin }}-mcp-release
+
+      - name: Verify the single-file artifact checksum
+        run: sha256sum -c "$CHECKSUM"
 
       - name: Check public npm registry for an existing version
         id: registry
         run: |
-          response="$RUNNER_TEMP/github-mcp-registry.json"
+          response="$RUNNER_TEMP/mcp-registry.json"
           status="$(curl --silent --show-error --retry 2 --max-time 30 \
             --header 'Accept: application/vnd.npm.install-v1+json' \
             --output "$response" --write-out '%{http_code}' \
-            'https://registry.npmjs.org/@holon-run%2fagentinbox-plugin-github')"
+            "https://registry.npmjs.org/@holon-run%2fagentinbox-plugin-${PLUGIN}")"
           case "$status" in
             200)
               state="$(node -e '
                 const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-                if (pkg.name !== "@holon-run/agentinbox-plugin-github" || !pkg.versions || typeof pkg.versions !== "object")
+                if (pkg.name !== process.env.PACKAGE || !pkg.versions || typeof pkg.versions !== "object")
                   throw new Error("Unexpected npm registry response");
                 console.log(Object.hasOwn(pkg.versions, process.env.VERSION) ? "published" : "new-version");
               ' "$response")"
@@ -120,11 +159,11 @@ jobs:
 
       - name: Skip an existing version
         if: steps.registry.outputs.state == 'published'
-        run: echo "GitHub MCP $VERSION already exists on npm; leaving it and its dist-tags unchanged."
+        run: echo "$PACKAGE $VERSION already exists on npm; leaving it and its dist-tags unchanged."
 
       - name: Publish with npm trusted publishing
         if: steps.registry.outputs.state == 'new-version'
-        run: npm publish "./holon-run-agentinbox-plugin-github-$VERSION.tgz" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
+        run: npm publish "./holon-run-agentinbox-plugin-${PLUGIN}-${VERSION}.tgz" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
 
       - name: Bootstrap a new npm package
         if: steps.registry.outputs.state == 'new-package'
@@ -135,4 +174,23 @@ jobs:
             echo "First publish requires an approved bootstrap token in the plugin-release environment." >&2
             exit 1
           fi
-          npm publish "./holon-run-agentinbox-plugin-github-$VERSION.tgz" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
+          npm publish "./holon-run-agentinbox-plugin-${PLUGIN}-${VERSION}.tgz" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
+
+      - name: Attach single-file artifact and checksum to the plugin GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ needs.pack.outputs.package }} ${{ needs.pack.outputs.version }}
+          body: |
+            Single-file MCP plugin artifact for `${{ needs.pack.outputs.package }}@${{ needs.pack.outputs.version }}`.
+
+            Verify before running:
+
+            ```sh
+            sha256sum -c ${{ needs.pack.outputs.checksum }}
+            node ${{ needs.pack.outputs.artifact }}
+            ```
+          files: |
+            ${{ needs.pack.outputs.artifact }}
+            ${{ needs.pack.outputs.checksum }}
+          prerelease: ${{ needs.pack.outputs.npm_tag == 'beta' }}
