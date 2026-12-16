@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createTransport } from "nodemailer";
 import { fields, goodId, type Mailbox } from "./events";
-import { attachmentGrant, attachmentSchema, loadAttachments, type Attachment } from "./outbound-attachments";
+import { attachmentSchema, loadAttachments, type Attachment } from "./outbound-attachments";
 import { InvalidParams, PluginError, record } from "./provider";
 
 const text = { type: "string", minLength: 1, maxLength: 65536 };
@@ -29,7 +29,6 @@ const tools = [
 interface Policy {
   kind: "smtp" | "jmap";
   from: string; recipients: string[] | "*"; grants: string[];
-  attachments: ReturnType<typeof attachmentGrant>;
   // SMTP-only transport settings; a JMAP policy submits through the mailbox provider.
   host?: string; port?: number; user?: string; pass?: string;
 }
@@ -78,21 +77,21 @@ function allowlist(value: unknown): string[] {
   return value.map(address);
 }
 
-function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipients" | "attachments"> | undefined {
+function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipients"> | undefined {
   const { EMAIL_OUTBOUND_ENABLED: enabled, EMAIL_OUTBOUND_POLICY: legacy,
-    EMAIL_OUTBOUND_RECIPIENTS: recipients, EMAIL_OUTBOUND_ATTACHMENTS: attachments } = env;
+    EMAIL_OUTBOUND_RECIPIENTS: recipients } = env;
   if (enabled === "false") return;
   if (legacy !== undefined) {
     // Never silently replace a legacy tool subset or allowlist with broader defaults.
-    if (enabled !== undefined || recipients !== undefined || attachments !== undefined) {
+    if (enabled !== undefined || recipients !== undefined) {
       throw new PluginError("Remove EMAIL_OUTBOUND_POLICY before using new outbound settings.");
     }
     if (!legacy) return;
     return setting("EMAIL_OUTBOUND_POLICY", () => {
-      const policy = fields(JSON.parse(legacy), ["tools", "recipients", "attachments"]);
+      const policy = fields(JSON.parse(legacy), ["tools", "recipients"]);
       const grants = policy.tools;
       if (!Array.isArray(grants) || !grants.length || !grants.every(g => tools.some(t => t.name === g))) throw new Error();
-      return { grants, recipients: allowlist(policy.recipients), attachments: attachmentGrant(policy.attachments, grants) };
+      return { grants, recipients: allowlist(policy.recipients) };
     });
   }
   if (enabled === undefined) return;
@@ -102,8 +101,6 @@ function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipie
     grants,
     recipients: recipients === undefined || recipients === "*" ? "*"
       : setting("EMAIL_OUTBOUND_RECIPIENTS", () => allowlist(JSON.parse(recipients))),
-    attachments: attachments === undefined ? undefined
-      : setting("EMAIL_OUTBOUND_ATTACHMENTS", () => attachmentGrant(JSON.parse(attachments), grants)),
   };
 }
 
@@ -131,7 +128,7 @@ export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
 
 export function outboundTools(policy: Policy | undefined) {
   return tools.filter(tool => policy?.grants.includes(tool.name)).map(tool => {
-    if (!policy?.attachments?.tools.includes(tool.name)) return tool;
+    if (policy?.kind !== "smtp") return tool;
     const { inputSchema } = tool;
     return { ...tool, inputSchema: { ...inputSchema, properties: { ...inputSchema.properties, attachments: attachmentSchema } } };
   });
@@ -198,7 +195,7 @@ export async function send(
 ) {
   if (!policy?.grants.includes(name)) throw new PluginError("Email outbound tool is not authorized.");
   const keys = name === "send_text" ? ["to", "subject", "text", "cc"] : ["messageId", "text", "cc"];
-  if (policy.attachments?.tools.includes(name)) keys.push("attachments");
+  keys.push("attachments");
   const args = fields(input, keys);
   if (typeof args.text !== "string" || !args.text.trim() || args.text.includes("\0") || Buffer.byteLength(args.text) > 65536) {
     throw new InvalidParams("Invalid email text or byte limit exceeded.");
@@ -244,7 +241,7 @@ export async function send(
   }
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
   if (ccRecipients) letter.cc = ccRecipients;
-  if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(policy.attachments, args.attachments);
+  if (Object.hasOwn(args, "attachments")) letter.attachments = await loadAttachments(args.attachments);
   try {
     // The mailbox server builds the MIME message for JMAP, so no RFC Message-ID exists here.
     if (policy.kind === "jmap") {

@@ -1,46 +1,27 @@
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
-import { basename, extname, isAbsolute, parse, relative, sep } from "node:path";
-import { fields } from "./events";
+import { open } from "node:fs/promises";
+import { basename, extname, isAbsolute } from "node:path";
 import { PluginError } from "./provider";
 
-const MiB = 1024 * 1024;
 const pdfMagic = "%PDF-";
 const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const attachmentSchema = {
-  type: "array", minItems: 1, maxItems: 4, uniqueItems: true,
-  description: "Absolute paths to files inside host-approved directories; never supply URLs or file contents.",
+  type: "array", minItems: 1, uniqueItems: true,
+  description: "Absolute paths to readable files; never supply URLs or file contents.",
   items: { type: "string", minLength: 1, maxLength: 4096 },
 };
-
-export function attachmentGrant(value: unknown, grants: string[]) {
-  if (value === undefined) return;
-  const { directories, tools } = fields(value, ["directories", "tools"]);
-  if (!Array.isArray(directories) || !directories.length || directories.length > 20 ||
-      !Array.isArray(tools) || !tools.length || !tools.every(tool => grants.includes(tool)) ||
-      !directories.every(path => typeof path === "string" && isAbsolute(path) && path !== parse(path).root)) throw new Error();
-  const normalized = directories.map(path => path.length > 1 && path.endsWith(sep) ? path.slice(0, -1) : path);
-  return { directories: [...new Set(normalized)], tools };
-}
 
 export interface Attachment {
   filename: string; content: Buffer; contentType: string; contentTransferEncoding: "base64";
 }
 
-// Pin and bound the bytes before SMTP. Nodemailer never opens a caller-selected file.
-async function snapshot(path: string, limit: number): Promise<Buffer> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+// Read the complete file before SMTP. Nodemailer never opens a caller-selected file.
+async function snapshot(path: string): Promise<Buffer> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > limit) throw new Error();
-    const bytes = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-      if (!bytesRead) throw new Error();
-      offset += bytesRead;
-    }
-    return bytes;
+    if (!stat.isFile()) throw new Error();
+    return await file.readFile();
   } finally {
     await file.close();
   }
@@ -69,37 +50,22 @@ function attachmentType(filename: string, content: Buffer): string {
   return "application/octet-stream";
 }
 
-async function inside(directory: string, path: string): Promise<boolean> {
-  if (await realpath(directory) !== directory) return false;
-  const target = await realpath(path);
-  return target === path && target.startsWith(directory + sep) && !relative(directory, target).startsWith("..");
-}
-
-async function permitted(grant: ReturnType<typeof attachmentGrant>, path: string): Promise<boolean> {
-  const directory = grant?.directories.find(item => path.startsWith(item + sep));
-  return !!directory && await inside(directory, path);
-}
-
-export async function loadAttachments(grant: ReturnType<typeof attachmentGrant>, paths: unknown): Promise<Attachment[]> {
+export async function loadAttachments(paths: unknown): Promise<Attachment[]> {
   try {
-    if (!Array.isArray(paths) || !paths.length || paths.length > attachmentSchema.maxItems ||
-        new Set(paths).size !== paths.length ||
+    if (!Array.isArray(paths) || !paths.length || new Set(paths).size !== paths.length ||
         !paths.every(path => typeof path === "string" && isAbsolute(path) && path.length <= attachmentSchema.items.maxLength)) {
       throw new Error();
     }
-    let remaining = 2 * MiB;
     const result: Attachment[] = [];
     for (const path of paths) {
       const filename = basename(path);
       if (!filename || filename === "." || filename === "..") throw new Error();
-      if (!await permitted(grant, path)) throw new Error();
-      const content = await snapshot(path, Math.min(MiB, remaining));
+      const content = await snapshot(path);
       const contentType = attachmentType(filename, content);
       result.push({ filename, content, contentType, contentTransferEncoding: "base64" });
-      remaining -= content.length;
     }
     return result;
   } catch {
-    throw new PluginError("Email attachments unavailable or not authorized.");
+    throw new PluginError("Email attachments unavailable.");
   }
 }
