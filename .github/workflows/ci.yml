@@ -75,3 +75,6 @@ jobs:
         run: npm test --workspace "plugins/$PLUGIN-mcp"
       - name: Pack and smoke the standalone plugin
         run: bash scripts/pack_mcp_plugin.sh "$PLUGIN" "$RUNNER_TEMP/plugin-pack"
+      - name: Build, checksum, and empty-dir smoke the single-file bundle
+        if: matrix.plugin == 'github' || matrix.plugin == 'email'
+        run: node scripts/bundle_mcp_plugin.mjs "$PLUGIN" "$RUNNER_TEMP/plugin-bundle" --smoke
