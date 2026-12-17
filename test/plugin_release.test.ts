@@ -19,7 +19,7 @@ async function loadValidator() {
   return dynamicImport(pathToFileURL(VALIDATE_SCRIPT).href);
 }
 
-test("github and email plugin manifests declare standard npm package metadata without esbuild", () => {
+test("github, email, and feishu plugin manifests declare standard npm package metadata without esbuild", () => {
   const expected = [
     {
       workspace: "plugins/github-mcp",
@@ -31,6 +31,12 @@ test("github and email plugin manifests declare standard npm package metadata wi
       workspace: "plugins/email-mcp",
       name: "@holon-run/agentinbox-plugin-email",
       bin: "agentinbox-email-mcp",
+      version: "0.1.0",
+    },
+    {
+      workspace: "plugins/feishu-mcp",
+      name: "@holon-run/agentinbox-plugin-feishu",
+      bin: "agentinbox-feishu-mcp",
       version: "0.1.0",
     },
   ];
@@ -54,7 +60,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const sha = "f79cfefee633e39596bb0da8134fe04925b3e597";
   const otherSha = "1111111111111111111111111111111111111111";
 
-  // Default pack-only works without a tag for both GitHub and Email.
+  // Default pack-only works without a tag for GitHub, Email, and Feishu.
   const ghPackOnly = validatePluginRelease({ plugin: "github", mode: "pack-only", githubSha: sha });
   assert.equal(ghPackOnly.package_name, "@holon-run/agentinbox-plugin-github");
   assert.equal(ghPackOnly.bin_name, "agentinbox-github-mcp");
@@ -73,6 +79,15 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   assert.equal(emailPackOnly.tarball_name, "holon-run-agentinbox-plugin-email-0.1.0.tgz");
   assert.equal(emailPackOnly.publish_npm, "false");
   assert.equal(emailPackOnly.npm_tag, "latest");
+
+  const feishuPackOnly = validatePluginRelease({ plugin: "feishu", mode: "pack-only", githubSha: sha });
+  assert.equal(feishuPackOnly.package_name, "@holon-run/agentinbox-plugin-feishu");
+  assert.equal(feishuPackOnly.bin_name, "agentinbox-feishu-mcp");
+  assert.equal(feishuPackOnly.version, "0.1.0");
+  assert.equal(feishuPackOnly.tarball_name, "holon-run-agentinbox-plugin-feishu-0.1.0.tgz");
+  assert.equal(feishuPackOnly.publish_npm, "false");
+  assert.equal(feishuPackOnly.npm_tag, "latest");
+  assert.equal("bundle_name" in feishuPackOnly, false);
 
   // npm publish mode succeeds only with exact matching tag and commit SHA.
   const ghNpm = validatePluginRelease({
@@ -94,6 +109,17 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   });
   assert.equal(emailNpm.publish_npm, "true");
   assert.equal(emailNpm.tag, "email-mcp-v0.1.0");
+
+  const feishuNpm = validatePluginRelease({
+    plugin: "feishu",
+    mode: "npm",
+    tag: "feishu-mcp-v0.1.0",
+    githubSha: sha,
+    tagSha: sha,
+  });
+  assert.equal(feishuNpm.publish_npm, "true");
+  assert.equal(feishuNpm.tag, "feishu-mcp-v0.1.0");
+  assert.equal(feishuNpm.tarball_name, "holon-run-agentinbox-plugin-feishu-0.1.0.tgz");
 
   // Missing tag is rejected in npm publish mode.
   assert.throws(
@@ -171,7 +197,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   );
 
   // Unsupported plugin rejected.
-  assert.throws(() => validatePluginRelease({ plugin: "feishu", mode: "pack-only" }), /Unsupported release plugin/);
+  assert.throws(() => validatePluginRelease({ plugin: "telegram", mode: "pack-only" }), /Unsupported release plugin/);
 
   // Prerelease versions map to beta dist-tag; misconfigured package name or bin is rejected.
   const fakeRepo = mkdtempSync(join(realpathSync(tmpdir()), "agentinbox-validate-test-"));
