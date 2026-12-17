@@ -19,7 +19,7 @@ async function loadValidator() {
   return dynamicImport(pathToFileURL(VALIDATE_SCRIPT).href);
 }
 
-test("github, email, and feishu plugin manifests declare standard npm package metadata without esbuild", () => {
+test("all MCP plugin manifests declare standard npm package metadata without esbuild", () => {
   const expected = [
     {
       workspace: "plugins/github-mcp",
@@ -37,6 +37,18 @@ test("github, email, and feishu plugin manifests declare standard npm package me
       workspace: "plugins/feishu-mcp",
       name: "@holon-run/agentinbox-plugin-feishu",
       bin: "agentinbox-feishu-mcp",
+      version: "0.1.0",
+    },
+    {
+      workspace: "plugins/ntfy-mcp",
+      name: "@holon-run/agentinbox-plugin-ntfy",
+      bin: "agentinbox-ntfy-mcp",
+      version: "0.1.0",
+    },
+    {
+      workspace: "plugins/telegram-mcp",
+      name: "@holon-run/agentinbox-plugin-telegram",
+      bin: "agentinbox-telegram-mcp",
       version: "0.1.0",
     },
   ];
@@ -60,7 +72,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const sha = "f79cfefee633e39596bb0da8134fe04925b3e597";
   const otherSha = "1111111111111111111111111111111111111111";
 
-  // Default pack-only works without a tag for GitHub, Email, and Feishu.
+  // Default pack-only works without a tag for every release plugin.
   const ghPackOnly = validatePluginRelease({ plugin: "github", mode: "pack-only", githubSha: sha });
   assert.equal(ghPackOnly.package_name, "@holon-run/agentinbox-plugin-github");
   assert.equal(ghPackOnly.bin_name, "agentinbox-github-mcp");
@@ -88,6 +100,26 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   assert.equal(feishuPackOnly.publish_npm, "false");
   assert.equal(feishuPackOnly.npm_tag, "latest");
   assert.equal("bundle_name" in feishuPackOnly, false);
+
+  const ntfyPackOnly = validatePluginRelease({ plugin: "ntfy", mode: "pack-only", githubSha: sha });
+  assert.equal(ntfyPackOnly.package_name, "@holon-run/agentinbox-plugin-ntfy");
+  assert.equal(ntfyPackOnly.bin_name, "agentinbox-ntfy-mcp");
+  assert.equal(ntfyPackOnly.version, "0.1.0");
+  assert.equal(ntfyPackOnly.tarball_name, "holon-run-agentinbox-plugin-ntfy-0.1.0.tgz");
+  assert.equal(ntfyPackOnly.publish_npm, "false");
+  assert.equal(ntfyPackOnly.npm_tag, "latest");
+
+  const telegramPackOnly = validatePluginRelease({
+    plugin: "telegram",
+    mode: "pack-only",
+    githubSha: sha,
+  });
+  assert.equal(telegramPackOnly.package_name, "@holon-run/agentinbox-plugin-telegram");
+  assert.equal(telegramPackOnly.bin_name, "agentinbox-telegram-mcp");
+  assert.equal(telegramPackOnly.version, "0.1.0");
+  assert.equal(telegramPackOnly.tarball_name, "holon-run-agentinbox-plugin-telegram-0.1.0.tgz");
+  assert.equal(telegramPackOnly.publish_npm, "false");
+  assert.equal(telegramPackOnly.npm_tag, "latest");
 
   // npm publish mode succeeds only with exact matching tag and commit SHA.
   const ghNpm = validatePluginRelease({
@@ -120,6 +152,26 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   assert.equal(feishuNpm.publish_npm, "true");
   assert.equal(feishuNpm.tag, "feishu-mcp-v0.1.0");
   assert.equal(feishuNpm.tarball_name, "holon-run-agentinbox-plugin-feishu-0.1.0.tgz");
+
+  const ntfyNpm = validatePluginRelease({
+    plugin: "ntfy",
+    mode: "npm",
+    tag: "ntfy-mcp-v0.1.0",
+    githubSha: sha,
+    tagSha: sha,
+  });
+  assert.equal(ntfyNpm.publish_npm, "true");
+  assert.equal(ntfyNpm.tag, "ntfy-mcp-v0.1.0");
+
+  const telegramNpm = validatePluginRelease({
+    plugin: "telegram",
+    mode: "npm",
+    tag: "telegram-mcp-v0.1.0",
+    githubSha: sha,
+    tagSha: sha,
+  });
+  assert.equal(telegramNpm.publish_npm, "true");
+  assert.equal(telegramNpm.tag, "telegram-mcp-v0.1.0");
 
   // Missing tag is rejected in npm publish mode.
   assert.throws(
@@ -197,7 +249,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   );
 
   // Unsupported plugin rejected.
-  assert.throws(() => validatePluginRelease({ plugin: "telegram", mode: "pack-only" }), /Unsupported release plugin/);
+  assert.throws(() => validatePluginRelease({ plugin: "slack", mode: "pack-only" }), /Unsupported release plugin/);
 
   // Prerelease versions map to beta dist-tag; misconfigured package name or bin is rejected.
   const fakeRepo = mkdtempSync(join(realpathSync(tmpdir()), "agentinbox-validate-test-"));

@@ -11,6 +11,8 @@ on:
           - github
           - email
           - feishu
+          - ntfy
+          - telegram
       mode:
         description: "pack-only builds and verifies the npm tarball without publishing"
         required: true
@@ -20,7 +22,7 @@ on:
           - pack-only
           - npm
       tag:
-        description: "Existing plugin tag on this main commit (required when mode=npm), e.g. github-mcp-v0.1.0, email-mcp-v0.1.0, or feishu-mcp-v0.1.0"
+        description: "Existing plugin tag on this main commit (required when mode=npm), e.g. github-mcp-v0.1.0, email-mcp-v0.1.0, feishu-mcp-v0.1.0, ntfy-mcp-v0.1.0, or telegram-mcp-v0.1.0"
         required: false
         type: string
         default: ""
