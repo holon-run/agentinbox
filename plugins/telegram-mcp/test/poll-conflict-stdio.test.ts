@@ -7,30 +7,42 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import conflictFixture from "./fixtures/get-updates-conflict.json";
 
-test("built Telegram MCP classifies only exhausted getUpdates HTTP conflicts over stdio", { timeout: 20_000 }, async (t) => {
+test("built Telegram MCP classifies exclusive events/collect conflicts and auth errors over stdio", { timeout: 20_000 }, async (t) => {
   const token = "123456:fake-stdio-test-token";
   const upstreamOnly = "private mock upstream description";
   const envelope = (id: number) => JSON.stringify({
     ok: true,
     result: [{ update_id: id, message: { date: Math.floor(Date.now() / 1000), message_id: id, chat: { id: 42, type: "private" }, text: "test" } }],
   });
-  const conflict = { status: 409 };
-  const responses: Array<{ status: number; body?: string }> = [
-    conflict, { status: 200, body: envelope(20) },
-    conflict, conflict, conflict, { status: 200, body: envelope(21) },
-    conflict, { status: 401 },
+  const getMeBody = JSON.stringify({ ok: true, result: { id: 123456, is_bot: true, username: "demo_bot" } });
+  const getUpdatesResponses: Array<{ status: number; body?: string }> = [
+    { status: 200, body: envelope(20) },
+    { status: 409 },
+    { status: 200, body: envelope(21) },
+    { status: 401 },
     { status: 200, body: JSON.stringify({ ok: false, error_code: 409, description: upstreamOnly }) },
     { status: 200 },
-    conflict, // sendMessage
   ];
-  const requests: Array<{ url: string | undefined; body: string }> = [];
+  const requests: Array<{ method: string; url: string | undefined; body: string }> = [];
+  let getUpdatesIdx = 0;
   const api = createServer((req, res) => {
     req.setEncoding("utf8");
     let body = "";
     req.on("data", (chunk: string) => { body += chunk; });
     req.on("end", () => {
-      const response = responses[requests.length] ?? { status: 500 };
-      requests.push({ url: req.url, body });
+      const method = req.url?.split("/").at(-1) ?? "";
+      requests.push({ method, url: req.url, body });
+      if (method === "getMe") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(getMeBody);
+        return;
+      }
+      if (method === "sendMessage") {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(`${upstreamOnly} ${token} ${req.url}`);
+        return;
+      }
+      const response = getUpdatesResponses[getUpdatesIdx++] ?? { status: 500 };
       res.writeHead(response.status, { "content-type": "application/json" });
       res.end(response.body ?? `${upstreamOnly} ${token} ${req.url}`);
     });
@@ -59,45 +71,59 @@ test("built Telegram MCP classifies only exhausted getUpdates HTTP conflicts ove
     assert.equal(reply.id, id);
     return reply;
   };
-  const poll = (id: number, cursor?: string) => rpc(id, "events/poll", {
-    name: "telegram.bot.updates", cursor, maxEvents: 2, arguments: { allowedUpdates: ["message"] },
+  const collect = (id: number, cursor: string | null) => rpc(id, "events/collect", {
+    schemaVersion: 1,
+    streamId: "updates",
+    intakeArguments: { allowedUpdates: ["message"] },
+    cursor,
+    maxEvents: 2,
   });
 
-  const first = await poll(1);
+  const first = await collect(1, null);
   assert.equal(first.error, undefined);
-  assert.deepEqual(first.result.events.map((event: { eventId: string }) => event.eventId), ["telegram:123456:20"]);
+  assert.deepEqual(first.result.events.map((event: { sourceEventId: string }) => event.sourceEventId), ["telegram:123456:20"]);
   const cursor = first.result.cursor;
   assert.equal(typeof cursor, "string");
-  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map((r) => r.method), ["getMe", "getUpdates"]);
 
-  assert.deepEqual(await poll(2, cursor), conflictFixture);
-  assert.equal(requests.length, 5);
-  const recovered = await poll(3, cursor);
+  // Immediate structured 409 conflict on events/collect so the host owns connection-level backoff.
+  assert.deepEqual(await collect(2, cursor), conflictFixture);
+  assert.equal(getUpdatesIdx, 2);
+
+  // Next collect with the same committed cursor recovers cleanly.
+  const recovered = await collect(3, cursor);
   assert.equal(recovered.error, undefined);
-  assert.deepEqual(recovered.result.events.map((event: { eventId: string }) => event.eventId), ["telegram:123456:21"]);
+  assert.deepEqual(recovered.result.events.map((event: { sourceEventId: string }) => event.sourceEventId), ["telegram:123456:21"]);
   assert.equal(typeof recovered.result.cursor, "string");
   assert.notEqual(recovered.result.cursor, cursor);
-  assert.equal(requests.length, 6);
+  assert.equal(getUpdatesIdx, 3);
 
-  for (const [id, message, count] of [
-    [4, "Telegram getUpdates failed (HTTP 401).", 8], // a 409 followed by a different status
-    [5, "Telegram getUpdates was rejected.", 9], // HTTP 200 with error_code=409
-    [6, "Telegram getUpdates returned invalid JSON.", 10],
+  // HTTP 401 -> structured AUTHENTICATION_FAILED.
+  const unauth = await collect(4, recovered.result.cursor);
+  assert.deepEqual(unauth.error, {
+    code: -32000,
+    message: "Telegram getUpdates failed (HTTP 401).",
+    data: { schemaVersion: 1, code: "AUTHENTICATION_FAILED", scope: "host", retryable: false },
+  });
+
+  // HTTP 200 ok:false (even with error_code 409) and invalid JSON MUST NOT be classified as GET_UPDATES_CONFLICT.
+  for (const [id, message] of [
+    [5, "Telegram getUpdates was rejected."],
+    [6, "Telegram getUpdates returned invalid JSON."],
   ] as const) {
-    const reply = await poll(id, recovered.result.cursor);
+    const reply = await collect(id, recovered.result.cursor);
     assert.equal(reply.result, undefined);
     assert.deepEqual(reply.error, { code: -32000, message });
-    assert.equal(requests.length, count);
   }
+
   const sent = await rpc(7, "tools/call", { name: "send_message", arguments: { chatId: 42, text: "test" } });
   assert.equal(sent.error, undefined);
   assert.deepEqual(sent.result, { isError: true, content: [{ type: "text", text: "Telegram sendMessage failed (HTTP 409)." }] });
-  assert.equal(requests.length, responses.length);
-  assert.deepEqual(requests.map(({ url }) => url?.split("/").at(-1)), [
-    ...Array(10).fill("getUpdates"), "sendMessage",
-  ]);
-  for (const [index, request] of requests.slice(0, 10).entries()) {
-    const offset = index < 2 ? {} : { offset: index < 6 ? 21 : 22 };
+
+  const updateReqs = requests.filter((r) => r.method === "getUpdates");
+  assert.equal(updateReqs.length, getUpdatesResponses.length);
+  for (const [index, request] of updateReqs.entries()) {
+    const offset = index === 0 ? {} : { offset: index < 3 ? 21 : 22 };
     assert.deepEqual(JSON.parse(request.body), { ...offset, limit: 2, timeout: 0, allowed_updates: ["message"] });
   }
 });

@@ -1,8 +1,9 @@
 # Telegram Bot MCP plugin
 
 This standalone stdio server exposes `telegram.bot.updates` through
-`io.modelcontextprotocol/events` and Telegram message and file tools. It does
-not require the AgentInbox daemon, SQLite, or UXC credentials.
+`io.modelcontextprotocol/events` (Exclusive Single-Consumer Contract v1) and
+Telegram message and file tools. It does not require the AgentInbox daemon,
+SQLite, or UXC credentials.
 
 Build from the repository root with `npm ci && npm run build`. Configure the
 MCP host to run `node /path/to/agentinbox/plugins/telegram-mcp/dist/src/server.js`.
@@ -12,33 +13,57 @@ only for a trusted Bot API server. The plugin connects directly to that
 endpoint and never follows redirects.
 File transfers work without configuration; see [File transfers](#file-transfers).
 
-## Inbound events
+## Inbound events (Exclusive Contract v1)
 
-- **Use one poll binding per bot.** A bot has one upstream queue. Do not run
-  independent pollers for different chats or agents, or run this poller in
-  parallel with the old AgentInbox source or a Telegram webhook. Fan out this
-  source's events in the host, using `data.chatId` to route them. `chatId` in the
-  event arguments filters the entire source, not a single agent subscription.
-- On the first poll, a null cursor reads Telegram's unconfirmed queue, not
-  chat history. Only pass a returned cursor back after durably committing the
-  page **and** cursor, even when no events matched. A crash before commit can
-  replay the page with the same event IDs. Never advance two independent
-  cursors against the same bot.
-- `allowedUpdates` controls the upstream update types (default: Telegram's
-  default set); `botUsername` enables immediate wake hints for `@` mentions in
-  groups. Private chats are immediate; other events are windowed. The poll
-  interval defaults to ten seconds; a full page asks for an immediate poll.
-- Telegram keeps pending updates for no more than 24 hours. An offset older
-  than that is not sent upstream; a poll that drops the offset reports
-  `truncated: true` to signal a possible replay gap, even if the queue is empty.
-  Telegram can choose a new update-ID sequence after a week without updates.
-  The plugin cannot backfill expired items.
-- When `getUpdates` still returns HTTP 409 after the poll's retries,
-  `events/poll` returns JSON-RPC `-32000` with
-  `error.data.code: "GET_UPDATES_CONFLICT"` and no cursor. This reports an
-  upstream conflict, not its cause. Hosts should match the structured code,
-  not the message; other errors (including interrupted retries) omit it.
-  See the [sanitized JSON-RPC response fixture](test/fixtures/get-updates-conflict.json).
+- **Exclusive single-bot collection (`offset` recovery):** `events/list`
+  declares `_meta["io.holon.consumption"] = { schemaVersion: 1, mode:
+  "exclusive_single_consumer", recovery: "offset" }`. One bot has one upstream
+  `getUpdates` queue. Never run competing pollers or a Telegram webhook
+  alongside this collector.
+- **Side-effect-free resolution (`events/resolve`):** Verifies bot identity
+  against upstream `getMe` and normalizes `TELEGRAM_API_BASE` without calling
+  `getUpdates` or advancing any offset. The exclusive host identity uses the
+  verified upstream environment and numeric bot ID—never the token, connector
+  alias, or chat ID.
+- **Installation scope vs. subscription routing:** Configure installation-wide
+  update types via `installationScope.allowedUpdates` or the
+  `TELEGRAM_ALLOWED_UPDATES` environment variable (default: `[]`, Telegram's
+  default set). Per-subscription `chatId`, `chatIds`, and `allowedUpdates`
+  compile into a bounded downstream `RoutePredicate` (`chat_id`, `update_type`)
+  evaluated by the host and never narrow upstream `getUpdates` for other
+  subscriptions.
+- **Transactional offset advancement (`events/collect`):** On the first collect
+  (`cursor: null`), the plugin reads Telegram's unconfirmed queue (not chat
+  history). Each `events/collect` issues at most one `getUpdates` call; it never
+  prefetches a second page before the host commits the batch and cursor. The
+  next request sends `offset = last_committed_update_id + 1` only after the host
+  durably commits the source-ingest transaction.
+- **Empty pages, retention expiry, and scope changes:**
+  - An empty page with an active cursor returns `cursor: ""` (explicitly
+    unchanged); with no cursor it returns `cursor: null`.
+  - Cursors older than Telegram's 24-hour pending-update retention window omit
+    the stale `offset` and return a structured non-replayable gap
+    (`kind: "upstream_retention_exceeded"`, `replayable: false`), clearing the
+    cursor to `null` when the queue is empty or advancing to a fresh update ID
+    sequence when new updates arrive.
+  - Legacy v1 per-chat cursors are rejected (`INVALID_CURSOR`) without
+    migration, as are cursors whose installation `allowedUpdates`, bot ID, or
+    upstream environment changed.
+- **Structured errors & 409 conflicts:** `events/resolve` and `events/collect`
+  return closed v1 `error.data` classifications (`GET_UPDATES_CONFLICT`,
+  `AUTHENTICATION_FAILED`, `PERMISSION_DENIED`, `RATE_LIMITED`,
+  `UPSTREAM_UNAVAILABLE`, `IDENTITY_UNAVAILABLE`, `INVALID_ARGUMENTS`,
+  `INVALID_CURSOR`, `UNSUPPORTED_CONTRACT_VERSION`) without leaking tokens,
+  URLs, or raw upstream bodies. On HTTP 409 from an external consumer,
+  `events/collect` returns `GET_UPDATES_CONFLICT` with `scope: "host"`,
+  `retryable: true`, and `retryAfterMs: 2000` so the host applies
+  connection-level backoff and recovery. See
+  [the sanitized conflict fixture](test/fixtures/get-updates-conflict.json).
+- **Wake hints:** Verified `getMe().username` enables immediate wake hints for
+  `@` mentions in groups. Private chats are immediate; other updates are
+  windowed. Installation poll interval defaults to 2 seconds and can be tuned
+  via `TELEGRAM_POLL_INTERVAL_SECS` (1–60) or `TELEGRAM_POLL_INTERVAL_MS`
+  (0–60000); a full page returns `hasMore: true` and `nextPollMs: 0`.
 
 ## Tools
 
