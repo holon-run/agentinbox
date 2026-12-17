@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const RELEASE_PLUGINS = new Set(["github", "email"]);
-export const RELEASE_MODES = new Set(["pack-only", "github-release", "npm", "both"]);
+export const RELEASE_MODES = new Set(["pack-only", "npm"]);
 
 const SEMVER_RE =
   /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
@@ -37,12 +37,18 @@ export function validatePluginRelease({
   if (typeof version !== "string" || !SEMVER_RE.test(version)) {
     throw new Error(`${workspace}/package.json has an invalid semver version: "${version}".`);
   }
+  const binName = `agentinbox-${plugin}-mcp`;
+  const expectedBinTarget = "dist/src/server.js";
+  if (pkg.bin?.[binName] !== expectedBinTarget) {
+    throw new Error(
+      `${workspace}/package.json bin mismatch: expected bin["${binName}"]="${expectedBinTarget}", got "${pkg.bin?.[binName] ?? ""}".`,
+    );
+  }
 
   const trimmedTag = (tag ?? "").trim();
-  const publishNpm = mode === "npm" || mode === "both";
-  const publishGithubRelease = mode === "github-release" || mode === "both";
+  const publishNpm = mode === "npm";
 
-  if ((publishNpm || publishGithubRelease) && !trimmedTag) {
+  if (publishNpm && !trimmedTag) {
     throw new Error(
       `Publishing (${mode}) requires an existing ${plugin}-mcp-v${version} tag pointing to the target main commit.`,
     );
@@ -78,22 +84,18 @@ export function validatePluginRelease({
 
   const isPrerelease = version.includes("-");
   const npmTag = isPrerelease ? "beta" : "latest";
-  const binName = `agentinbox-${plugin}-mcp`;
 
   return {
     plugin,
     mode,
     workspace,
     package_name: expectedPackageName,
+    bin_name: binName,
     tarball_name: `holon-run-agentinbox-plugin-${plugin}-${version}.tgz`,
-    bundle_name: `${binName}-v${version}.cjs`,
-    checksum_name: `${binName}-v${version}.cjs.sha256`,
     version,
     tag: trimmedTag,
     npm_tag: npmTag,
-    is_prerelease: isPrerelease ? "true" : "false",
     publish_npm: publishNpm ? "true" : "false",
-    publish_github_release: publishGithubRelease ? "true" : "false",
   };
 }
 
