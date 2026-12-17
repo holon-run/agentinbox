@@ -9,7 +9,13 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import test from "node:test";
 import { MAX_DOWNLOAD_BYTES, TelegramBotApi, record, type RecordValue } from "../src/bot_api";
-import { EVENT_NAME } from "../src/events";
+import {
+  computeIntakeScopeDigest,
+  computeStreamCursorScope,
+  encodeStreamCursor,
+  EVENT_NAME,
+  STREAM_ID,
+} from "../src/events";
 import { AttachmentStore, defaultAttachmentDir } from "../src/files";
 import { createServer } from "../src/server";
 
@@ -34,7 +40,16 @@ function setup(transport: typeof fetch, overrides: NodeJS.ProcessEnv = env, now 
   };
 }
 
-test("discovers the SEP events extension, tool, and legacy handshake without credentials", async () => {
+const BOT_ME = { id: 123456, is_bot: true, username: "bot_name" };
+
+function withGetMe(handler: typeof fetch, me: unknown = BOT_ME): typeof fetch {
+  return async (url, init) => {
+    if (String(url).endsWith("/getMe")) return envelope(me);
+    return handler(url, init);
+  };
+}
+
+test("discovers the SEP events extension, exclusive v1 consumption declaration, tools, and legacy handshake without credentials", async () => {
   const server = setup(async () => assert.fail("unexpected request"), {});
   const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
   assert.deepEqual((await server.call("server/discover")).result, {
@@ -46,13 +61,376 @@ test("discovers the SEP events extension, tool, and legacy handshake without cre
     protocolVersion: "2025-11-25", capabilities,
     serverInfo: { name: "agentinbox-telegram-mcp", version: "0.1.0" },
   });
-  assert.match(JSON.stringify(await server.call("events/list")), /telegram\.bot\.updates.*pending queue/);
+  const list = (await server.call("events/list")).result as any;
+  assert.equal(list.resultType, "complete");
+  assert.equal(list.events.length, 1);
+  assert.equal(list.events[0].name, EVENT_NAME);
+  assert.deepEqual(list.events[0]._meta, {
+    "io.holon.consumption": {
+      schemaVersion: 1,
+      mode: "exclusive_single_consumer",
+      recovery: "offset",
+    },
+  });
   const tools = ((await server.call("tools/list")).result as any).tools;
   assert.deepEqual(tools.map((tool: any) => tool.name), [
     "send_message", "edit_message", "delete_message", "get_chat",
     "set_message_reaction", "send_document", "download_file",
   ]);
   assert.equal((await server.call("events/poll", { name: "bad" })).error?.code, -32023);
+  const badVer = await server.call("events/resolve", { schemaVersion: 2, name: EVENT_NAME, arguments: {} });
+  assert.equal(badVer.error?.code, -32602);
+  assert.deepEqual(badVer.error?.data, {
+    schemaVersion: 1,
+    code: "UNSUPPORTED_CONTRACT_VERSION",
+    scope: "protocol",
+    retryable: false,
+  });
+});
+
+test("events/resolve verifies bot identity via getMe without consuming updates and compiles downstream routes", async () => {
+  const methods: string[] = [];
+  const api: typeof fetch = async (url) => {
+    const method = String(url).split("/").at(-1)!;
+    methods.push(method);
+    if (method === "getMe") return envelope({ id: 7700112233, is_bot: true, username: "Ops_Bot" });
+    return assert.fail(`events/resolve must never call ${method}`);
+  };
+
+  // Default Telegram API environment normalizes to "api.telegram.org".
+  const defaultServer = setup(api, { TELEGRAM_BOT_TOKEN: "7700112233:fake-token-secret" });
+  const resolvedChat = await defaultServer.call("events/resolve", {
+    schemaVersion: 1,
+    name: EVENT_NAME,
+    arguments: { chatId: "-1001001", allowedUpdates: ["message"], pollIntervalSecs: 5, botUsername: "@ignored" },
+    installationScope: { allowedUpdates: ["edited_message", "message"] },
+    _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+  });
+  assert.equal(resolvedChat.error, undefined);
+  assert.deepEqual(resolvedChat.result, {
+    schemaVersion: 1,
+    consumption: { mode: "exclusive_single_consumer", recovery: "offset" },
+    verifiedUpstream: {
+      environment: "api.telegram.org",
+      principalKind: "telegram_bot",
+      principalId: "7700112233",
+    },
+    stream: {
+      streamId: STREAM_ID,
+      intakeScopeDigest: computeIntakeScopeDigest(["edited_message", "message"]),
+      intakeArguments: { allowedUpdates: ["edited_message", "message"] },
+    },
+    route: {
+      schemaVersion: 1,
+      mode: "filtered",
+      anyOf: [
+        {
+          allOf: [
+            { key: "chat_id", op: "eq", values: ["-1001001"] },
+            { key: "update_type", op: "eq", values: ["message"] },
+          ],
+        },
+      ],
+    },
+  });
+
+  // Second subscription with different chatIds and no update filter shares exact same intakeArguments & digest.
+  const resolvedMulti = await defaultServer.call("events/resolve", {
+    schemaVersion: 1,
+    name: EVENT_NAME,
+    arguments: { chatIds: ["-1002002", -1001001] },
+    installationScope: { allowedUpdates: ["message", "edited_message"] },
+  });
+  assert.equal(resolvedMulti.error, undefined);
+  assert.deepEqual((resolvedMulti.result as any).stream, (resolvedChat.result as any).stream);
+  assert.deepEqual((resolvedMulti.result as any).route, {
+    schemaVersion: 1,
+    mode: "filtered",
+    anyOf: [
+      {
+        allOf: [{ key: "chat_id", op: "in", values: ["-1001001", "-1002002"] }],
+      },
+    ],
+  });
+
+  // Unfiltered subscription compiles to explicit match_all with anyOf omitted.
+  const resolvedAll = await defaultServer.call("events/resolve", {
+    schemaVersion: 1,
+    name: EVENT_NAME,
+    arguments: {},
+  });
+  assert.equal(resolvedAll.error, undefined);
+  assert.deepEqual((resolvedAll.result as any).route, { schemaVersion: 1, mode: "match_all" });
+  assert.equal(Object.hasOwn((resolvedAll.result as any).route, "anyOf"), false);
+
+  // Installation env TELEGRAM_ALLOWED_UPDATES drives stable intake scope when installationScope is omitted.
+  const envScoped = setup(api, {
+    TELEGRAM_BOT_TOKEN: "7700112233:fake-token-secret",
+    TELEGRAM_API_BASE: "https://api.telegram.org/test",
+    TELEGRAM_ALLOWED_UPDATES: "callback_query, message",
+  });
+  const testEnvRes = await envScoped.call("events/resolve", {
+    schemaVersion: 1,
+    name: EVENT_NAME,
+    arguments: { chatId: -1003 },
+  });
+  assert.equal((testEnvRes.result as any).verifiedUpstream.environment, "api.telegram.org/test");
+  assert.deepEqual((testEnvRes.result as any).stream, {
+    streamId: STREAM_ID,
+    intakeScopeDigest: computeIntakeScopeDigest(["callback_query", "message"]),
+    intakeArguments: { allowedUpdates: ["callback_query", "message"] },
+  });
+
+  // Subscription requesting an update type excluded by explicit installation scope fails closed.
+  const outOfScope = await envScoped.call("events/resolve", {
+    schemaVersion: 1,
+    name: EVENT_NAME,
+    arguments: { allowedUpdates: ["edited_message"] },
+  });
+  assert.equal(outOfScope.error?.code, -32602);
+  assert.deepEqual(outOfScope.error?.data, {
+    schemaVersion: 1,
+    code: "INVALID_ARGUMENTS",
+    scope: "subscription",
+    retryable: false,
+  });
+
+  // Rejects host-private keys, forbidden installationScope keys, both chatId+chatIds, and invalid getMe.
+  for (const params of [
+    { schemaVersion: 1, name: EVENT_NAME, arguments: {}, ownerAgentId: "agent_a" },
+    { schemaVersion: 1, name: EVENT_NAME, arguments: { chatId: "-1", chatIds: ["-2"] } },
+    { schemaVersion: 1, name: EVENT_NAME, arguments: {}, installationScope: { chatId: "-1" } },
+  ]) {
+    const err = await defaultServer.call("events/resolve", params);
+    assert.equal(err.error?.code, -32602);
+    assert.equal((err.error?.data as any)?.code, "INVALID_ARGUMENTS");
+  }
+
+  const badIdentity = await setup(async () => envelope({ id: 7700112233, is_bot: false }), env).call("events/resolve", {
+    schemaVersion: 1,
+    name: EVENT_NAME,
+    arguments: {},
+  });
+  assert.equal(badIdentity.error?.code, -32000);
+  assert.deepEqual(badIdentity.error?.data, {
+    schemaVersion: 1,
+    code: "IDENTITY_UNAVAILABLE",
+    scope: "host",
+    retryable: false,
+  });
+
+  assert.ok(methods.every((m) => m === "getMe"), `expected only getMe calls, got ${JSON.stringify(methods)}`);
+});
+
+test("events/collect advances offset only via committed cursor, handles empty/full/expired pages, and rejects scope changes or legacy cursors", async () => {
+  let queue = [
+    message(31, -8, "supergroup", "a message"),
+    message(32, -8, "supergroup", "😀 @Bot_Name", {
+      entities: [{ type: "mention", offset: 3, length: 9 }], message_thread_id: 7,
+    }),
+    message(33, 99, "private", "private message"),
+  ];
+  const requests: Record<string, unknown>[] = [];
+  const api = withGetMe(async (url, init) => {
+    assert.equal(url, `http://localhost:3415/bot-api/bot${TOKEN}/getUpdates`);
+    const body = JSON.parse(String(init?.body));
+    requests.push(body);
+    if (body.offset !== undefined) queue = queue.filter((update) => update.update_id >= body.offset);
+    return envelope(queue.slice(0, body.limit));
+  });
+  const baseParams = {
+    schemaVersion: 1,
+    streamId: STREAM_ID,
+    intakeArguments: { allowedUpdates: [] },
+    maxEvents: 2,
+  };
+
+  // First collect starts from unconfirmed queue (offset undefined), single getUpdates call.
+  const s1 = setup(api);
+  const first = (await s1.call("events/collect", { ...baseParams, cursor: null })).result as any;
+  assert.deepEqual(requests[0], { limit: 2, timeout: 0, allowed_updates: [] });
+  assert.equal(first.schemaVersion, 1);
+  assert.equal(first.streamId, STREAM_ID);
+  assert.equal(first.gap, null);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextPollMs, 0);
+  assert.deepEqual(first.events.map((e: any) => e.sourceEventId), ["telegram:123456:31", "telegram:123456:32"]);
+  assert.deepEqual(first.events.map((e: any) => e.inboxHints.wakeClass), ["windowed", "immediate"]);
+  assert.deepEqual(first.events[1].routingKeys, {
+    update_type: ["message"],
+    chat_id: ["-8"],
+    chat_type: ["supergroup"],
+    message_thread_id: ["7"],
+  });
+  assert.deepEqual(first.events[1].eligibleDescriptors, [EVENT_NAME]);
+  assert.equal(first.events[1].inboxHints.groupKey, "chat:-8");
+  assert.equal(first.events[1].payload.messageThreadId, 7);
+  assert.equal(first.events[1].payload.messageId, 320);
+
+  // Re-collecting with null cursor (simulated pre-commit crash) replays identically without advancing upstream.
+  const replay = (await setup(api).call("events/collect", { ...baseParams, cursor: null })).result as any;
+  assert.deepEqual(replay, first);
+  assert.equal(queue.length, 3);
+
+  // Only after committed cursor is returned does offset = 33 get sent upstream.
+  const resumed = (await s1.call("events/collect", { ...baseParams, cursor: first.cursor })).result as any;
+  assert.equal(requests[2].offset, 33);
+  assert.equal(resumed.events.length, 1);
+  assert.equal(resumed.events[0].sourceEventId, "telegram:123456:33");
+  assert.equal(resumed.events[0].inboxHints.wakeClass, "immediate");
+  assert.equal(resumed.hasMore, false);
+  assert.equal(resumed.nextPollMs, 2000);
+  assert.equal(resumed.gap, null);
+
+  // Empty page with prior cursor returns "" (explicitly unchanged).
+  const drained = (await s1.call("events/collect", { ...baseParams, cursor: resumed.cursor })).result as any;
+  assert.equal(requests[3].offset, 34);
+  assert.deepEqual(drained.events, []);
+  assert.equal(drained.cursor, "");
+  assert.equal(drained.gap, null);
+
+  // Empty page with no prior cursor returns null.
+  const freshEmpty = (await setup(withGetMe(async () => envelope([]))).call("events/collect", {
+    ...baseParams,
+    cursor: null,
+  })).result as any;
+  assert.deepEqual(freshEmpty.events, []);
+  assert.equal(freshEmpty.cursor, null);
+  assert.equal(freshEmpty.gap, null);
+
+  // Zero budget makes no getUpdates call and preserves cursor.
+  const reqCountBeforeZero = requests.length;
+  const zeroBudget = (await s1.call("events/collect", { ...baseParams, cursor: resumed.cursor, maxEvents: 0 })).result as any;
+  assert.equal(requests.length, reqCountBeforeZero);
+  assert.equal(zeroBudget.cursor, "");
+  assert.equal(zeroBudget.gap, null);
+
+  // Rejects per-subscription filter keys in intakeArguments.
+  const badIntake = await s1.call("events/collect", {
+    ...baseParams,
+    intakeArguments: { chatId: "-8" },
+    cursor: null,
+  });
+  assert.equal(badIntake.error?.code, -32602);
+  assert.equal((badIntake.error?.data as any)?.code, "INVALID_ARGUMENTS");
+
+  // Rejects legacy v1 per-chat cursor (no migration!) and installation scope change with INVALID_CURSOR.
+  const legacyV1Cursor = Buffer.from(JSON.stringify([1, "legacy-scope", 33, NOW])).toString("base64url");
+  const legacyRejected = await s1.call("events/collect", { ...baseParams, cursor: legacyV1Cursor });
+  assert.equal(legacyRejected.error?.code, -32602);
+  assert.deepEqual(legacyRejected.error?.data, {
+    schemaVersion: 1,
+    code: "INVALID_CURSOR",
+    scope: "stream",
+    retryable: false,
+  });
+
+  const scopeChanged = await s1.call("events/collect", {
+    ...baseParams,
+    intakeArguments: { allowedUpdates: ["message"] },
+    cursor: resumed.cursor,
+  });
+  assert.equal(scopeChanged.error?.code, -32602);
+  assert.deepEqual(scopeChanged.error?.data, {
+    schemaVersion: 1,
+    code: "INVALID_CURSOR",
+    scope: "stream",
+    retryable: false,
+  });
+
+  // Retention expired (>= 24h): omits offset, emits non-replayable gap, clears cursor to null on empty page,
+  // and accepts a brand-new update_id sequence when updates arrive.
+  const expiredEmpty = (await setup(withGetMe(async (_url, init) => {
+    assert.equal(JSON.parse(String(init?.body)).offset, undefined);
+    return envelope([]);
+  }), env, NOW + 24 * 60 * 60 * 1000).call("events/collect", {
+    ...baseParams,
+    cursor: resumed.cursor,
+  })).result as any;
+  assert.deepEqual(expiredEmpty.events, []);
+  assert.equal(expiredEmpty.cursor, null);
+  assert.deepEqual(expiredEmpty.gap, {
+    kind: "upstream_retention_exceeded",
+    replayable: false,
+    reason: "checkpoint_older_than_24h_retention",
+    sinceCursor: resumed.cursor,
+    observedAt: new Date(NOW + 24 * 60 * 60 * 1000).toISOString(),
+  });
+
+  const expiredWithNewSeq = (await setup(withGetMe(async (_url, init) => {
+    assert.equal(JSON.parse(String(init?.body)).offset, undefined);
+    return envelope([message(1, 42, "private", "new sequence")]);
+  }), env, NOW + 7 * 24 * 60 * 60 * 1000).call("events/collect", {
+    ...baseParams,
+    cursor: resumed.cursor,
+  })).result as any;
+  assert.equal(expiredWithNewSeq.events[0].sourceEventId, "telegram:123456:1");
+  assert.equal(expiredWithNewSeq.gap.kind, "upstream_retention_exceeded");
+  assert.equal(expiredWithNewSeq.gap.replayable, false);
+  assert.equal(typeof expiredWithNewSeq.cursor, "string");
+  assert.notEqual(expiredWithNewSeq.cursor, resumed.cursor);
+});
+
+test("events/collect classifies 401, 403, 409, 429, 503, and transport failures without leaking secrets", async () => {
+  const secretBase = "http://localhost:3415/secret-path/";
+  const secretEnv = { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_BASE: secretBase };
+  const cases: Array<{ label: string; transport: typeof fetch; expectedData: Record<string, unknown> }> = [
+    {
+      label: "409 conflict",
+      transport: withGetMe(async () => new Response(TOKEN, { status: 409 })),
+      expectedData: { schemaVersion: 1, code: "GET_UPDATES_CONFLICT", scope: "host", retryable: true, retryAfterMs: 2000 },
+    },
+    {
+      label: "401 auth",
+      transport: withGetMe(async () => new Response(TOKEN, { status: 401 })),
+      expectedData: { schemaVersion: 1, code: "AUTHENTICATION_FAILED", scope: "host", retryable: false },
+    },
+    {
+      label: "403 permission",
+      transport: withGetMe(async () => new Response(TOKEN, { status: 403 })),
+      expectedData: { schemaVersion: 1, code: "PERMISSION_DENIED", scope: "host", retryable: false },
+    },
+    {
+      label: "429 rate limited",
+      transport: withGetMe(async () => new Response(TOKEN, { status: 429, headers: { "retry-after": "7" } })),
+      expectedData: { schemaVersion: 1, code: "RATE_LIMITED", scope: "host", retryable: true, retryAfterMs: 7000 },
+    },
+    {
+      label: "503 unavailable",
+      transport: withGetMe(async () => new Response(TOKEN, { status: 503 })),
+      expectedData: { schemaVersion: 1, code: "UPSTREAM_UNAVAILABLE", scope: "host", retryable: true },
+    },
+    {
+      label: "transport error",
+      transport: withGetMe(async () => { throw new Error(`${secretBase}${TOKEN}`); }),
+      expectedData: { schemaVersion: 1, code: "UPSTREAM_UNAVAILABLE", scope: "host", retryable: true },
+    },
+  ];
+  for (const { label, transport, expectedData } of cases) {
+    const res = await setup(transport, secretEnv).call("events/collect", {
+      schemaVersion: 1,
+      streamId: STREAM_ID,
+      intakeArguments: { allowedUpdates: [] },
+      cursor: null,
+    });
+    assert.equal(res.error?.code, -32000, label);
+    assert.deepEqual(res.error?.data, expectedData, label);
+    assert.ok(!JSON.stringify(res).includes(TOKEN), label);
+    assert.ok(!JSON.stringify(res).includes(secretBase), label);
+  }
+});
+
+test("legacy events/poll rejects per-chat filters and legacy v1 cursors while preserving smoke compatibility", async () => {
+  const api: typeof fetch = async () => envelope([]);
+  const server = setup(api);
+  const perChat = await server.call("events/poll", { name: EVENT_NAME, arguments: { chatId: "-8" } });
+  assert.equal(perChat.error?.code, -32602);
+  const legacyCursor = Buffer.from(JSON.stringify([1, "legacy", 10, NOW])).toString("base64url");
+  assert.equal((await server.call("events/poll", { name: EVENT_NAME, cursor: legacyCursor })).error?.code, -32602);
+  const validScope = computeStreamCursorScope("localhost:3415/bot-api", "123456", []);
+  const v2Cursor = encodeStreamCursor(validScope, 10, NOW);
+  const ok = (await server.call("events/poll", { name: EVENT_NAME, cursor: v2Cursor })).result as any;
+  assert.equal(ok.cursor, v2Cursor);
 });
 
 test("replays an uncommitted page across restart and acknowledges only a resumed cursor", async () => {
@@ -126,27 +504,26 @@ test("an empty page after a non-empty page keeps the real checkpoint", async () 
   assert.equal(follower.cursor, first.cursor);
 });
 
-test("filters entries locally but advances through filtered pages and rejects scope changes", async () => {
+test("events/poll rejects scope changes across allowedUpdates and bot changes", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const api: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body));
     requests.push(body);
     return envelope(body.offset
       ? [{ update_id: 11, callback_query: { message: message(11, -8, "group", "callback").message } }]
-      : [{ ...message(8, -8, "group", "wrong type") }, { ...message(9, -9, "group", "wrong chat") }]);
+      : [message(8, -8, "group", "first"), message(9, -9, "group", "second")]);
   };
-  const args = { allowedUpdates: ["callback_query", "edited_message"], chatId: "-8" };
+  const args = { allowedUpdates: ["callback_query", "edited_message"] };
   const poll = { name: EVENT_NAME, arguments: args, maxEvents: 2 };
   const server = setup(api);
   const first = (await server.call("events/poll", poll)).result as any;
   assert.deepEqual(requests[0].allowed_updates, args.allowedUpdates);
-  assert.deepEqual(first.events, []);
   assert.equal(first.hasMore, true);
   const second = (await server.call("events/poll", { ...poll, cursor: first.cursor })).result as any;
   assert.equal(requests[1].offset, 10);
   assert.equal(second.events[0].data.updateType, "callback_query");
   assert.equal(second.events[0].data.chatId, "-8");
-  assert.equal((await server.call("events/poll", { ...poll, arguments: { ...args, chatId: "-9" }, cursor: second.cursor })).error?.code, -32602);
+  assert.equal((await server.call("events/poll", { ...poll, arguments: { allowedUpdates: ["message"] }, cursor: second.cursor })).error?.code, -32602);
   assert.equal((await setup(api, { ...env, TELEGRAM_BOT_TOKEN: "987:other-test-token" })
     .call("events/poll", { ...poll, cursor: second.cursor })).error?.code, -32602);
   assert.equal(requests.length, 2);
@@ -187,7 +564,7 @@ test("reports a gap when polling with an expired cursor and accepts a new Telegr
   assert.equal(noBudget.truncated, false);
   const empty = (await afterRetention.call("events/poll", poll)).result as any;
   assert.deepEqual(empty.events, []);
-  assert.equal(empty.cursor, first.cursor);
+  assert.equal(empty.cursor, undefined);
   assert.equal(empty.truncated, true);
   const resumed = (await setup(async (_url, init) => {
     assert.equal(JSON.parse(String(init?.body)).offset, undefined);
@@ -327,7 +704,9 @@ test("bounds persistent conflicts, redacts the error and releases the bot queue"
   assert.equal(attempts, 3);
   assert.equal(attemptsAtNextPoll, 3, "the replacement must wait through conflict retries");
   assert.deepEqual(failure.error, {
-    code: -32000, message: "Telegram getUpdates failed (HTTP 409).", data: { code: "GET_UPDATES_CONFLICT" },
+    code: -32000,
+    message: "Telegram getUpdates failed (HTTP 409).",
+    data: { schemaVersion: 1, code: "GET_UPDATES_CONFLICT", scope: "host", retryable: true, retryAfterMs: 2000 },
   });
   assert.equal(success.error, undefined);
 });

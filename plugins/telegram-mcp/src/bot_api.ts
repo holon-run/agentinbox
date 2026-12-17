@@ -6,9 +6,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 const REQUEST_TIMEOUT_MS = 10_000;
 const TRANSFER_TIMEOUT_MS = 120_000;
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_RETRY_AFTER_MS = 600_000;
 const POLL_CONFLICT_DELAYS_MS = [1_000, 2_000] as const;
 
 export type RecordValue = Record<string, unknown>;
+
+export interface VerifiedBotIdentity {
+  id: string;
+  username?: string;
+}
 
 export function record(value: unknown): RecordValue | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : undefined;
@@ -20,12 +26,30 @@ export class BotApiError extends Error {
   }
 }
 
+export class BotApiAuthError extends BotApiError {
+  constructor(message: string, status?: number) {
+    super(message, status);
+  }
+}
+
+export class BotApiTransportError extends BotApiError {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export class BotApiIdentityError extends BotApiError {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 type BotMethod =
-  | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
+  | "getMe" | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
   | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "getFile";
 
-class BotApiHttpError extends BotApiError {
-  constructor(readonly method: BotMethod, status: number) {
+export class BotApiHttpError extends BotApiError {
+  constructor(readonly method: BotMethod, status: number, readonly retryAfterMs?: number) {
     super(`Telegram ${method} failed (HTTP ${status}).`, status);
   }
 }
@@ -37,18 +61,42 @@ export class GetUpdatesConflictError extends BotApiHttpError {
   }
 }
 
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const seconds = Number(trimmed);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+}
+
+function normalizeEnvironment(base: URL): string {
+  const host = base.host.toLowerCase();
+  const path = base.pathname.replace(/\/+$/, "");
+  const schemePrefix = base.protocol === "http:" && base.port === "" ? "http:" : "";
+  const environment = `${schemePrefix}${host}${path}`;
+  if (!environment || Buffer.byteLength(environment, "utf8") > 128 || /[\s@?#\x00-\x1f\x7f]/.test(environment)) {
+    throw new BotApiError("TELEGRAM_API_BASE is invalid.");
+  }
+  return environment;
+}
+
 /** Standalone Bot API adapter, derived from src/sources/telegram.ts. Never expose upstream error text. */
 export class TelegramBotApi {
   readonly botId: string;
+  readonly environment: string;
   readonly scope: string;
+  readonly authScope: string;
+  readonly env: NodeJS.ProcessEnv;
   readonly #base: string;
   readonly #token: string;
 
   constructor(env: NodeJS.ProcessEnv = process.env, private readonly transport: typeof fetch = fetch) {
+    this.env = env;
     const token = env.TELEGRAM_BOT_TOKEN;
     const match = token?.match(/^([1-9]\d*):[A-Za-z0-9_-]+$/);
     if (!token || !match) {
-      throw new BotApiError("TELEGRAM_BOT_TOKEN is missing or invalid.");
+      throw new BotApiAuthError("TELEGRAM_BOT_TOKEN is missing or invalid.");
     }
     this.botId = match[1];
     this.#token = token;
@@ -58,10 +106,12 @@ export class TelegramBotApi {
         throw new Error();
       }
       this.#base = base.href.replace(/\/+$/, "");
+      this.environment = normalizeEnvironment(base);
     } catch {
       throw new BotApiError("TELEGRAM_API_BASE is invalid.");
     }
     this.scope = createHash("sha256").update(JSON.stringify([this.#base, this.botId])).digest("base64url");
+    this.authScope = createHash("sha256").update(JSON.stringify([this.#base, this.#token])).digest("base64url");
   }
 
   async #post(method: BotMethod, body: string | FormData, contentType: string | undefined,
@@ -76,11 +126,12 @@ export class TelegramBotApi {
         signal,
       });
     } catch {
-      throw new BotApiError(`Telegram ${method} transport failed.`);
+      throw new BotApiTransportError(`Telegram ${method} transport failed.`);
     }
     if (!response.ok) {
+      const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : undefined;
       await response.body?.cancel().catch(() => undefined);
-      throw new BotApiHttpError(method, response.status);
+      throw new BotApiHttpError(method, response.status, retryAfterMs);
     }
     let result: RecordValue | undefined;
     try {
@@ -99,7 +150,37 @@ export class TelegramBotApi {
     return this.#post(method, JSON.stringify(body), "application/json", signal);
   }
 
-  async getUpdates(offset: number | undefined, limit: number, allowedUpdates: string[]): Promise<RecordValue[]> {
+  /** Side-effect-free upstream identity verification against Telegram Bot API `getMe`. */
+  async getMe(): Promise<VerifiedBotIdentity> {
+    let raw: unknown;
+    try {
+      raw = await this.#request("getMe", {});
+    } catch (error) {
+      if (error instanceof BotApiHttpError || error instanceof BotApiTransportError) {
+        throw error;
+      }
+      throw new BotApiIdentityError("Telegram getMe did not return a verified bot identity.");
+    }
+    const result = record(raw);
+    const id = result?.id;
+    if (!result || result.is_bot !== true || typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
+      throw new BotApiIdentityError("Telegram getMe returned an invalid bot identity.");
+    }
+    const username = typeof result.username === "string" && /^[A-Za-z0-9_]+$/.test(result.username)
+      ? result.username.toLowerCase()
+      : undefined;
+    return {
+      id: String(id),
+      ...(username === undefined ? {} : { username }),
+    };
+  }
+
+  async getUpdates(
+    offset: number | undefined,
+    limit: number,
+    allowedUpdates: string[],
+    options?: { conflictDelaysMs?: readonly number[] },
+  ): Promise<RecordValue[]> {
     const body = {
       ...(offset === undefined ? {} : { offset }),
       limit,
@@ -107,6 +188,7 @@ export class TelegramBotApi {
       // An omitted value reuses the previous server-side selection, including a legacy poller's.
       allowed_updates: allowedUpdates,
     };
+    const conflictDelays = options?.conflictDelaysMs ?? POLL_CONFLICT_DELAYS_MS;
     const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     let result: unknown;
     for (let attempt = 0; ; attempt++) {
@@ -115,7 +197,7 @@ export class TelegramBotApi {
         break;
       } catch (error) {
         if (!(error instanceof BotApiHttpError) || error.method !== "getUpdates" || error.status !== 409) throw error;
-        const delay = POLL_CONFLICT_DELAYS_MS[attempt];
+        const delay = conflictDelays[attempt];
         if (delay === undefined) {
           if (signal.aborted) throw error;
           throw new GetUpdatesConflictError();
@@ -242,7 +324,7 @@ export class TelegramBotApi {
         signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
       });
     } catch {
-      throw new BotApiError("Telegram file download transport failed.");
+      throw new BotApiTransportError("Telegram file download transport failed.");
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
@@ -257,7 +339,7 @@ export class TelegramBotApi {
     try {
       bytes = await response.arrayBuffer();
     } catch {
-      throw new BotApiError("Telegram file download failed.");
+      throw new BotApiTransportError("Telegram file download failed.");
     }
     if (bytes.byteLength > MAX_DOWNLOAD_BYTES) throw new BotApiError("Telegram file download exceeded the 20 MiB limit.");
     return new Uint8Array(bytes);

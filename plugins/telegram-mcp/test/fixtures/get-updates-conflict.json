@@ -4,6 +4,12 @@
   "error": {
     "code": -32000,
     "message": "Telegram getUpdates failed (HTTP 409).",
-    "data": { "code": "GET_UPDATES_CONFLICT" }
+    "data": {
+      "schemaVersion": 1,
+      "code": "GET_UPDATES_CONFLICT",
+      "scope": "host",
+      "retryable": true,
+      "retryAfterMs": 2000
+    }
   }
 }
