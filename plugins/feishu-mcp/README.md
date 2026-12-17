@@ -14,21 +14,26 @@ Inject secrets via the MCP host's environment configuration; never put them in t
 | `FEISHU_TENANT_ACCESS_TOKEN` | Alternative for tools only, not for WebSocket events. Set either this token or the app pair. Replace the injected token when it expires. |
 | `FEISHU_API_BASE` | Defaults to `https://open.feishu.cn/open-apis`. For Lark, use `https://open.larksuite.com/open-apis`. |
 | `FEISHU_ATTACHMENT_DIR` | Existing absolute host-controlled directory. Required to upload local files or save attachments. Set it to a dedicated directory not writable by untrusted processes. |
+| `FEISHU_POLL_INTERVAL_MS` / `FEISHU_POLL_INTERVAL_SECS` | Optional host collect cadence hint (`nextPollMs`, default `2000` ms). |
+| `FEISHU_LIVE_BUFFER_CAPACITY` | Optional in-process live ring buffer size (default `512`, range `1`–`10000`). |
+| `FEISHU_CURSOR_TTL_MS` | Optional live cursor expiration window in milliseconds (default `86400000` / 24h). |
 
 Enable the app's bot, configure **Receive events through a persistent connection**, and subscribe to `im.message.receive_v1`. Add the bot to the target chats and grant the app permissions for the actions you use. History, message resources, wiki nodes and Drive exports also require access to the relevant messages or documents.
 
-## Events
+## Events (Exclusive Single-Consumer Contract v1, `live_only`)
 
-Both descriptors support `events/poll` (`delivery: ["poll"]`). The first poll starts a WebSocket; keep the stdio process alive between polls.
+Both descriptors declare `_meta["io.holon.consumption"] = { schemaVersion: 1, mode: "exclusive_single_consumer", recovery: "live_only" }` and share one app-wide live stream (`streamId: "live_events"`):
 
-- `feishu.mentions`: `openId?` defaults to the current bot's `open_id`. Optional `chatId` limits the match. These events have `wakeClass: "immediate"`.
-- `feishu.chat.messages`: choose exactly one of `chatId`, a non-empty allowlist such as `chatIds: ["oc_a", "oc_b"]`, or `allChats: true` (including visible direct messages). Prefer the narrowest scope. Omitted or empty selections never imply all chats. Reordering the same list preserves its cursor; changing scope requires a new baseline. `eventTypes?` defaults to `["im.message.receive_v1"]`, the only supported type. Direct messages wake immediately; group messages use the `windowed` class. Optional `pollIntervalSecs` on either descriptor suggests when to poll again.
+- `feishu.mentions`: `openId?` defaults to the current bot's verified `open_id`. Optional `chatId` or `chatIds` (mutually exclusive, up to 128 unique IDs) narrows the match. Compiled as a bounded `filtered` predicate over `event_type`, optional `chat_id`, and `mention_open_id`. Receives `descriptorHints["feishu.mentions"].wakeClass = "immediate"`.
+- `feishu.chat.messages`: choose exactly one of `chatId`, `chatIds` (1–128 unique IDs), or `allChats: true`. Omitted or empty selections fail closed and never relax to all chats. `allChats: true` compiles to `mode: "match_all"` (subject to Holon's authorization intersection and receive filters; never grants permission). `eventTypes?` defaults to `["im.message.receive_v1"]`, the only supported type. Direct messages (`p2p`) use `wakeClass: "immediate"`; group messages use `windowed`.
 
-A null cursor starts at the current live buffer tail, not historical chat content. Persist the returned cursor to continue within the same process. `hasMore` means another page is available under `maxEvents`. Optional `maxAgeMs` skips older messages and advances the cursor past them; the event's `timestamp` uses the message creation time, or the receipt time if unavailable.
+### Side-Effect-Free Resolution (`events/resolve`) and Single-App Collection (`events/collect`)
 
-The latest 512 received events are kept in memory; they are not durable and Feishu does not provide upstream replay for this plugin. `truncated` reports a possible replay gap after disconnect, restart, or buffer overflow, even on an empty page. Connection status and warning codes are also available under `_meta["io.holon.feishu"]`; the Holon #4857 poll worker records the gap flag but does not surface the detailed page metadata as inbox items.
-
-Feishu can distribute an event to only one of several connections using the same app. Use **one upstream event collector per app**, not separate stdio event processes for each chat or recipient. Per-user routing must happen downstream of that collector; a second subscription that starts a separate stdio process is not a fan-out mechanism. Do not run this as a second production collector alongside an existing long-connection collector for the same app.
+- `events/resolve` verifies app credentials and upstream environment (`open.feishu.cn` vs `open.larksuite.com`) via read-only `GET /open-apis/bot/v3/info` and compiles the subscription's `RoutePredicate` **without** opening a WebSocket or consuming events. `tools/call` likewise never starts an event receiver.
+- `events/collect` lazily opens at most one Feishu WebSocket receiver per process for the verified `(environment, feishu_app, appId)` identity and emits internal `CollectedEvent` envelopes carrying `sourceEventId`, `eventType`, `eligibleDescriptors`, `routingKeys`, `payload`, `inboxHints`, and optional `descriptorHints`.
+- Legacy per-binding `events/poll` is rejected so competing per-subscription collectors cannot split a Feishu app's live event stream.
+- **Identity & deduplication**: `sourceEventId` prefers upstream `event_id` (`feishu:event:<event_id>`) and allows a namespaced fallback (`feishu:message:<message_id>`) only for `im.message.receive_v1`. Events without a safe identity are quarantined and diagnosed without fabricating random IDs. Incoming events are deduplicated once at the source; each authorized matching subscription receives its own host-projected copy.
+- **At-least-once boundary & non-replayable gaps**: Feishu long connections provide no upstream historical replay. At-least-once delivery applies only after Holon durably commits a collected batch into `inbox.db`. Disconnect/reconnect (`live_disconnect`), in-process ring buffer overflow (`buffer_overflow`), process/epoch restart (`process_restart`), and expired live cursors (`cursor_expired`) return a structured sanitized `gap` object with `replayable: false` and never fabricate replay or exact dropped counts.
 
 ## Tools
 
@@ -67,4 +72,4 @@ All four tools use the configured bot identity. Group discovery requires access 
 
 ## Verification
 
-`npm run test:plugins` includes loopback fixtures for the official SDK's WebSocket and REST paths, MCP discovery, live paging, drop/reconnect warnings, original-message replies, and file handling. These fixtures do not use a real Feishu tenant or verify Holon credential injection or Inbox delivery. Production migration requires an isolated Holon test and explicit cutover; existing connectors and production configs are unchanged.
+`npm run test:plugins` includes loopback fixtures for the official SDK's WebSocket and REST paths, MCP discovery, exclusive `events/resolve` and `events/collect`, multi-connection competition vs single-receiver collection, cross-descriptor routing/deduplication, non-replayable gap reporting (`live_disconnect`, `buffer_overflow`, `process_restart`, `cursor_expired`), unidentifiable event diagnostics, original-message replies, and file handling. These fixtures do not use a real Feishu tenant or verify Holon credential injection or Inbox delivery. Production migration requires an isolated Holon test and explicit cutover; existing connectors and production configs are unchanged.

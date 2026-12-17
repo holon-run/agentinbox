@@ -7,12 +7,39 @@ import { FeishuError, nonEmpty, record, type RecordValue } from "./common";
 
 export const MESSAGE_EVENT = "im.message.receive_v1";
 const DEFAULT_BASE = "https://open.feishu.cn/open-apis";
+const MAX_RETRY_AFTER_MS = 600_000;
 const silentLogger: Logger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
+
+const AUTH_API_CODES = new Set([10003, 10014, 99991661, 99991663, 99991664, 99991668, 99991671, 99991677]);
+const PERMISSION_API_CODES = new Set([99991672, 99991679]);
+const CREDENTIAL_MARKERS = ["token", "secret", "bearer", "password", "api_key", "api-key", "apikey"];
+
+export class FeishuAuthError extends FeishuError {}
+export class FeishuPermissionError extends FeishuError {}
+export class FeishuIdentityError extends FeishuError {}
+export class FeishuTransportError extends FeishuError {}
+export class FeishuRateLimitError extends FeishuError {
+  constructor(message: string, readonly retryAfterMs?: number) {
+    super(message);
+  }
+}
+
+export interface VerifiedAppIdentity {
+  appId: string;
+  environment: string;
+  botOpenId: string;
+}
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "failed";
 export interface LiveFeed {
   start(receive: (event: unknown) => void, transition: (status: ConnectionState) => void): void;
   close(): void;
+}
+
+export interface AppIdentityApi {
+  readonly env: NodeJS.ProcessEnv;
+  readonly environment: string;
+  verifyAppIdentity(): Promise<VerifiedAppIdentity>;
 }
 
 export interface Outbound {
@@ -40,26 +67,82 @@ export interface MessageApi {
   exportDocument(type: ExportType, token: string, format: ExportFormat, subId?: string): Promise<Readable>;
 }
 
-export class FeishuClient implements LiveFeed, Outbound, MessageApi {
+export function validatePrincipalId(value: string): boolean {
+  if (!value || Buffer.byteLength(value, "utf8") > 128 || /[\s@?#\x00-\x1f\x7f]/.test(value)) {
+    return false;
+  }
+  const lower = value.toLowerCase();
+  return !CREDENTIAL_MARKERS.some((marker) => lower.includes(marker));
+}
+
+function parseRetryAfterMs(headers: RecordValue | undefined): number | undefined {
+  const raw = headers?.["retry-after"] ?? headers?.["Retry-After"];
+  if (typeof raw !== "string" && typeof raw !== "number") return undefined;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const seconds = Number(trimmed);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+}
+
+function classifyUpstreamFailure(error: unknown): never {
+  if (
+    error instanceof FeishuAuthError ||
+    error instanceof FeishuPermissionError ||
+    error instanceof FeishuIdentityError ||
+    error instanceof FeishuRateLimitError ||
+    error instanceof FeishuTransportError
+  ) {
+    throw error;
+  }
+  const errObj = record(error);
+  const response = record(errObj?.response);
+  const status = typeof response?.status === "number" ? response.status : undefined;
+  const data = record(response?.data);
+  const apiCode = typeof data?.code === "number" ? data.code : undefined;
+
+  if (status === 401 || (apiCode !== undefined && AUTH_API_CODES.has(apiCode))) {
+    throw new FeishuAuthError("Feishu authentication failed.");
+  }
+  if (status === 403 || (apiCode !== undefined && PERMISSION_API_CODES.has(apiCode))) {
+    throw new FeishuPermissionError("Feishu permission denied.");
+  }
+  if (status === 429) {
+    throw new FeishuRateLimitError("Feishu upstream rate limited.", parseRetryAfterMs(record(response?.headers)));
+  }
+  if ((status !== undefined && status >= 500) || status === undefined) {
+    throw new FeishuTransportError("Feishu upstream is unavailable.");
+  }
+  throw new FeishuIdentityError("Could not verify Feishu app identity.");
+}
+
+export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, MessageApi {
+  readonly env: NodeJS.ProcessEnv;
+  readonly environment: string;
   private readonly domain: string;
   private readonly appId?: string;
   private readonly appSecret?: string;
   private readonly token?: string;
   private readonly api: Client;
   private botIdentity?: Promise<string>;
+  private verifiedApp?: Promise<VerifiedAppIdentity>;
   private ws?: WSClient;
+  private closed = false;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
+    this.env = env;
     this.appId = nonEmpty(env.FEISHU_APP_ID);
     this.appSecret = nonEmpty(env.FEISHU_APP_SECRET);
     this.token = nonEmpty(env.FEISHU_TENANT_ACCESS_TOKEN);
     if (this.token && (this.appId || this.appSecret)) {
-      throw new FeishuError("Configure either a Feishu app credential pair or a tenant token, not both.");
+      throw new FeishuAuthError("Configure either a Feishu app credential pair or a tenant token, not both.");
     }
     if ((!this.appId || !this.appSecret) && !this.token) {
-      throw new FeishuError("Configure FEISHU_APP_ID and FEISHU_APP_SECRET, or FEISHU_TENANT_ACCESS_TOKEN for tools only.");
+      throw new FeishuAuthError("Configure FEISHU_APP_ID and FEISHU_APP_SECRET, or FEISHU_TENANT_ACCESS_TOKEN for tools only.");
     }
-    this.domain = parseDomain(env.FEISHU_API_BASE);
+    const parsed = parseDomain(env.FEISHU_API_BASE);
+    this.domain = parsed.domain;
+    this.environment = parsed.environment;
     this.api = new Client({
       // SDK construction requires an app pair even with token exchange disabled.
       // These sentinels are never sent; options supplies the explicit bearer token.
@@ -73,40 +156,99 @@ export class FeishuClient implements LiveFeed, Outbound, MessageApi {
   }
 
   start(receive: (event: unknown) => void, transition: (status: ConnectionState) => void): void {
-    if (!this.appId || !this.appSecret) throw new FeishuError("Live Feishu events require FEISHU_APP_ID and FEISHU_APP_SECRET.");
-    if (this.ws) return;
+    if (!this.appId || !this.appSecret) {
+      throw new FeishuAuthError("Live Feishu events require FEISHU_APP_ID and FEISHU_APP_SECRET.");
+    }
+    if (this.closed || this.ws) return;
+    const safeReceive = (event: unknown) => {
+      if (this.closed) return;
+      const obj = record(event);
+      if (obj && !nonEmpty(obj.event_type) && !nonEmpty(record(obj.header)?.event_type)) {
+        receive({ ...obj, event_type: MESSAGE_EVENT });
+        return;
+      }
+      receive(event);
+    };
+    const safeTransition = (status: ConnectionState) => {
+      if (this.closed) return;
+      transition(status);
+    };
     const eventDispatcher = new EventDispatcher({ logger: silentLogger }).register({
-      [MESSAGE_EVENT]: async (event) => { receive(event); },
+      [MESSAGE_EVENT]: async (event) => { safeReceive(event); },
     });
     const ws = new WSClient({
       appId: this.appId, appSecret: this.appSecret, domain: this.domain, logger: silentLogger,
       autoReconnect: true, handshakeTimeoutMs: 10_000, wsConfig: { pingTimeout: 45 },
-      onReady: () => transition("connected"),
-      onReconnecting: () => transition("reconnecting"),
-      onReconnected: () => transition("connected"),
-      onError: () => transition("failed"),
+      onReady: () => safeTransition("connected"),
+      onReconnecting: () => safeTransition("reconnecting"),
+      onReconnected: () => safeTransition("connected"),
+      onError: () => safeTransition("failed"),
     });
     this.ws = ws;
-    transition("connecting");
-    void ws.start({ eventDispatcher }).catch(() => transition("failed"));
+    safeTransition("connecting");
+    void ws.start({ eventDispatcher }).catch(() => safeTransition("failed"));
   }
 
   close(): void {
-    this.ws?.close({ force: true });
+    this.closed = true;
+    const ws = this.ws;
+    this.ws = undefined;
+    ws?.close({ force: true });
+  }
+
+  /**
+   * Side-effect-free upstream app and environment verification for `events/resolve`
+   * and `events/collect`. Verifies app credentials via `GET /open-apis/bot/v3/info`
+   * without opening a WebSocket or consuming events.
+   */
+  verifyAppIdentity(): Promise<VerifiedAppIdentity> {
+    if (!this.appId || !this.appSecret) {
+      return Promise.reject(new FeishuAuthError("Live Feishu events require FEISHU_APP_ID and FEISHU_APP_SECRET."));
+    }
+    if (!validatePrincipalId(this.appId)) {
+      return Promise.reject(new FeishuIdentityError("FEISHU_APP_ID is invalid."));
+    }
+    const appId = this.appId;
+    this.verifiedApp ??= this.fetchBotOpenId()
+      .then((botOpenId) => ({ appId, environment: this.environment, botOpenId }))
+      .catch((error) => {
+        this.verifiedApp = undefined;
+        throw error;
+      });
+    return this.verifiedApp;
   }
 
   botOpenId(): Promise<string> {
-    this.botIdentity ??= this.resolveBot().catch(() => {
+    this.botIdentity ??= this.fetchBotOpenId().catch(() => {
       this.botIdentity = undefined;
       throw new FeishuError("Could not resolve the Feishu bot open_id.");
     });
     return this.botIdentity;
   }
 
-  private async resolveBot(): Promise<string> {
-    const response = record(await this.api.request({ method: "GET", url: "/open-apis/bot/v3/info" }, this.options));
-    const id = nonEmpty(record(response?.bot ?? record(response?.data)?.bot)?.open_id);
-    if (response?.code !== 0 || !id) throw new FeishuError("Could not resolve the Feishu bot open_id.");
+  private async fetchBotOpenId(): Promise<string> {
+    let raw: unknown;
+    try {
+      raw = await this.api.request({ method: "GET", url: "/open-apis/bot/v3/info" }, this.options);
+    } catch (error) {
+      classifyUpstreamFailure(error);
+    }
+    const response = record(raw);
+    const code = response?.code;
+    if (typeof code === "number" && code !== 0) {
+      if (AUTH_API_CODES.has(code)) {
+        throw new FeishuAuthError("Feishu authentication failed.");
+      }
+      if (PERMISSION_API_CODES.has(code)) {
+        throw new FeishuPermissionError("Feishu permission denied.");
+      }
+      throw new FeishuIdentityError("Could not verify Feishu app identity.");
+    }
+    const bot = record(response?.bot ?? record(response?.data)?.bot);
+    const id = nonEmpty(bot?.open_id);
+    if (code !== 0 || !id) {
+      throw new FeishuIdentityError("Could not resolve the Feishu bot open_id.");
+    }
     return id;
   }
 
@@ -244,7 +386,7 @@ export async function apiResult(message: string, request: () => Promise<unknown>
   throw new FeishuError(message);
 }
 
-function parseDomain(raw: string | undefined): string {
+function parseDomain(raw: string | undefined): { domain: string; environment: string } {
   try {
     const url = new URL(raw ?? DEFAULT_BASE);
     if (url.username || url.password || url.search || url.hash ||
@@ -252,7 +394,13 @@ function parseDomain(raw: string | undefined): string {
         (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
       throw new Error();
     }
-    return url.origin;
+    const host = url.host.toLowerCase();
+    const schemePrefix = url.protocol === "http:" && url.port === "" ? "http:" : "";
+    const environment = `${schemePrefix}${host}`;
+    if (!environment || Buffer.byteLength(environment, "utf8") > 128 || /[\s@?#\x00-\x1f\x7f]/.test(environment)) {
+      throw new Error();
+    }
+    return { domain: url.origin, environment };
   } catch {
     throw new FeishuError("FEISHU_API_BASE must be an HTTPS origin or its /open-apis base (HTTP only for localhost tests).");
   }
