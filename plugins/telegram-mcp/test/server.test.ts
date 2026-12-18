@@ -155,6 +155,8 @@ test("events/stream validates parameters, installation scope bounds, and identit
       ["bad-param", { name: EVENT_NAME, arguments: {}, ownerAgentId: "agent_a" }, "INVALID_ARGUMENTS"],
       ["both-chats", { name: EVENT_NAME, arguments: { chatId: 1, chatIds: [2] } }, "INVALID_ARGUMENTS"],
       ["empty-chatIds", { name: EVENT_NAME, arguments: { chatIds: [] } }, "INVALID_ARGUMENTS"],
+      ["dup-chatIds", { name: EVENT_NAME, arguments: { chatIds: [100, "100"] } }, "INVALID_ARGUMENTS"],
+      ["dup-allowed", { name: EVENT_NAME, arguments: { allowedUpdates: ["message", "message"] } }, "INVALID_ARGUMENTS"],
       ["bad-poll-secs", { name: EVENT_NAME, arguments: { pollIntervalSecs: 99 } }, "INVALID_ARGUMENTS"],
       ["bad-bot-user", { name: EVENT_NAME, arguments: { botUsername: "bad name!" } }, "INVALID_ARGUMENTS"],
       ["bad-cursor", { name: EVENT_NAME, arguments: {}, cursor: "not valid!" }, "INVALID_CURSOR"],
@@ -432,6 +434,7 @@ test("stops batch prefix at failed update without skipping, backs off on 429/503
     const termIdx = ctx.frames.indexOf(terminal);
     assert.equal(ctx.frames.slice(termIdx + 1).length, 0);
     assert.equal(ctx.server.diagnostics()?.maxInFlightPolls, 1);
+    assert.equal(ctx.server.diagnostics()?.failedBatchCount, 1);
   } finally {
     ctx.server.close();
   }
@@ -473,24 +476,34 @@ test("supports same-epoch cursor catch-up, maxAgeMs truncation, heartbeats, and 
     assert.equal(hb.params._meta[SUBSCRIPTION_ID_META_KEY], "s1");
     assert.equal(typeof hb.params.cursor, "string");
 
-    // Same-epoch catch-up from cursorAfter1 -> delivers 2 and 3
+    // Same-epoch catch-up from cursorAfter1 -> delivers 2 and 3; active cursor stays at cursorAfter1 without skipping ahead!
     assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: { chatId: 100 }, cursor: cursorAfter1 }, "s2"), null);
+    const s2Active = ctx.frames.find((f) => f.method === "notifications/events/active" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s2") as any;
+    assert.equal(s2Active.params.truncated, false);
+    const s2ActiveDecoded = JSON.parse(Buffer.from(s2Active.params.cursor, "base64url").toString("utf8"));
+    assert.equal(s2ActiveDecoded[3], 1, "active.cursor must remain at submitted sequence 1 before replay frames");
     const s2Events = ctx.frames
       .filter((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s2")
       .map((f) => (f.params as any).eventId);
     assert.deepEqual(s2Events, ["telegram:123456:2", "telegram:123456:3"]);
 
-    // Same-epoch catch-up with maxAgeMs=1000 truncates mid-2, sets active.truncated=true, and delivers only fresh-3
+    // Same-epoch catch-up with maxAgeMs=1000 truncates mid-2, sets active.truncated=true,
+    // preserves active.cursor at submitted sequence 1, and delivers only fresh-3.
     assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: { chatId: 100 }, cursor: cursorAfter1, maxAgeMs: 1000 }, "s3"), null);
     const s3Active = ctx.frames.find((f) => f.method === "notifications/events/active" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s3") as any;
     assert.equal(s3Active.params.truncated, true);
+    const s3ActiveDecoded = JSON.parse(Buffer.from(s3Active.params.cursor, "base64url").toString("utf8"));
+    assert.equal(s3ActiveDecoded[3], 1, "truncated active.cursor must stay at submitted resume sequence 1");
     const s3Events = ctx.frames
       .filter((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s3")
       .map((f) => (f.params as any).eventId);
     assert.deepEqual(s3Events, ["telegram:123456:3"]);
 
-    // Same-epoch stream with cursor: null starts at registration boundary (receives NO prior buffered events).
+    // Same-epoch stream with cursor: null advances active.cursor to registration boundary (seq 3) and receives NO prior buffered events.
     assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: { chatId: 100 }, cursor: null }, "s-boundary"), null);
+    const sBoundaryActive = ctx.frames.find((f) => f.method === "notifications/events/active" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s-boundary") as any;
+    const sBoundaryDecoded = JSON.parse(Buffer.from(sBoundaryActive.params.cursor, "base64url").toString("utf8"));
+    assert.equal(sBoundaryDecoded[3], 3, "fresh stream active.cursor must match registration boundary sequence");
     const sBoundaryEvents = ctx.frames
       .filter((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s-boundary");
     assert.deepEqual(sBoundaryEvents, []);
@@ -964,4 +977,258 @@ test("FairStdioWriter handles write backpressure, round-robin fairness, and drai
   timedWriter.sendControl({ kind: "stuck" });
   await waitUntil(() => failed);
   assert.equal(timedWriter.isHealthy(), false);
+
+  // Control queue overflow triggers failure callback and marks writer unhealthy.
+  const overflowOut = new MockWritable();
+  let overflowFailed = false;
+  const smallCtrlWriter = new FairStdioWriter(overflowOut as unknown as NodeJS.WritableStream, {
+    maxControlQueue: 2,
+    onFailure: () => { overflowFailed = true; },
+  });
+  smallCtrlWriter.sendControl({ kind: "c1" });
+  smallCtrlWriter.sendControl({ kind: "c2" });
+  assert.equal(overflowFailed, false);
+  smallCtrlWriter.sendControl({ kind: "c3-overflow" });
+  assert.equal(overflowFailed, true);
+  assert.equal(smallCtrlWriter.isHealthy(), false);
+});
+
+test("cancelling an opening stream during in-flight getMe aborts getMe and emits nothing", async () => {
+  let getMeAborted = false;
+  let getUpdatesCalled = false;
+  const getMeStarted = createAbortableGate<void>();
+
+  const transport: typeof fetch = async (url, init) => {
+    const method = String(url).split("/").at(-1)!;
+    if (method === "getUpdates") {
+      getUpdatesCalled = true;
+      return envelope([]);
+    }
+    assert.equal(method, "getMe");
+    getMeStarted.resolve();
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        getMeAborted = true;
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    });
+  };
+
+  const ctx = setup(transport, env);
+  try {
+    const openingPromise = ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "open-cancel");
+    await getMeStarted.promise;
+    await ctx.notify("notifications/cancelled", { requestId: "open-cancel" });
+    const response = await openingPromise;
+    assert.equal(response, null);
+    await waitUntil(() => getMeAborted);
+    assert.equal(getUpdatesCalled, false);
+    assert.deepEqual(ctx.frames, []);
+  } finally {
+    ctx.server.close();
+  }
+});
+
+test("same-process last-stream cancel and immediate reopen drains prior poll, preserves nextOffset, and tolerates transient post-abort 409", async () => {
+  const firstPollGate = createAbortableGate<Response>();
+  const offsets: Array<number | undefined> = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let pollStep = 0;
+
+  const transport = withGetMe(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    offsets.push(body.offset);
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    pollStep++;
+    try {
+      if (pollStep === 1) {
+        return envelope([message(50, 100, "private", "before-cancel")]);
+      }
+      if (pollStep === 2) {
+        // Hold second poll (ignoring abort until manually released) to prove single-flight drain!
+        return await firstPollGate.promise;
+      }
+      if (pollStep === 3) {
+        // Simulate transient upstream 409 right after local abort -> must retry within grace window.
+        return new Response("draining previous long-poll", { status: 409 });
+      }
+      if (pollStep === 4) {
+        return envelope([message(51, 100, "private", "after-reopen")]);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    } finally {
+      inFlight--;
+    }
+  });
+
+  const ctx = setup(transport, env, { postAbortConflictDelaysMs: [10, 15] });
+  try {
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "s-1"), null);
+    await waitUntil(() => pollStep === 2);
+
+    // Cancel last stream while poll #2 is in-flight, then immediately reopen s-2 BEFORE poll #2 finishes!
+    await ctx.notify("notifications/cancelled", { requestId: "s-1" });
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "s-2"), null);
+    await sleep(25);
+    assert.equal(pollStep, 2, "new epoch must wait for prior in-flight poll to unwind before issuing getUpdates");
+    assert.equal(maxInFlight, 1);
+
+    // Release prior poll #2 -> new epoch runs poll #3 (transient 409 -> retried!) then poll #4 (msg 51).
+    firstPollGate.resolve(envelope([]));
+    await waitUntil(() =>
+      ctx.frames.some((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s-2" && (f.params as any).eventId === "telegram:123456:51"),
+    );
+
+    assert.equal(maxInFlight, 1, "strictly at most 1 in-flight getUpdates across cancel/reopen");
+    assert.equal(ctx.server.diagnostics()?.maxInFlightPolls, 1);
+    // Offset preserved at 51 across clean cancel/reopen so msg 50 is NOT redelivered!
+    assert.deepEqual(offsets.slice(0, 4), [undefined, 51, 51, 51]);
+    const s2EventIds = ctx.frames
+      .filter((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s-2")
+      .map((f) => (f.params as any).eventId);
+    assert.deepEqual(s2EventIds, ["telegram:123456:51"]);
+  } finally {
+    ctx.server.close();
+  }
+});
+
+test("429 Retry-After greater than backoffMaxMs is respected rather than truncated", async () => {
+  const timestamps: number[] = [];
+  let attempt = 0;
+
+  const transport = withGetMe(async (_url, init) => {
+    timestamps.push(Date.now());
+    attempt++;
+    if (attempt === 1) {
+      return new Response("flood wait", { status: 429, headers: { "retry-after": "1" } });
+    }
+    if (attempt === 2) {
+      return envelope([message(70, 42, "private", "after-flood-wait")]);
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  });
+
+  // backoffMaxMs=30ms is far smaller than Retry-After: 1 (1000ms).
+  const ctx = setup(transport, env, { backoffInitialMs: 10, backoffMaxMs: 30 });
+  try {
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "s-429"), null);
+    await waitUntil(() =>
+      ctx.frames.some((f) => f.method === "notifications/events/event" && (f.params as any).eventId === "telegram:123456:70"),
+    );
+    const elapsedMs = timestamps[1] - timestamps[0];
+    assert.ok(elapsedMs >= 850, `expected Retry-After (~1000ms) not truncated to 30ms, got ${elapsedMs}ms`);
+  } finally {
+    ctx.server.close();
+  }
+});
+
+test("empty TELEGRAM_ALLOWED_UPDATES forwards [] upstream, filters default types locally, and rejects opt-in types unless configured", async () => {
+  const upstreamAllowed: string[][] = [];
+  let step = 0;
+
+  const transport = withGetMe(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    upstreamAllowed.push(body.allowed_updates);
+    step++;
+    if (step === 1) {
+      return envelope([
+        message(80, 100, "group", "plain message"),
+        { update_id: 81, edited_message: { edit_date: Math.floor(NOW / 1000), message_id: 810, chat: { id: 100, type: "group" }, text: "edited" } },
+      ]);
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  });
+
+  // TELEGRAM_ALLOWED_UPDATES intentionally unset -> upstream receives [].
+  const ctx = setup(transport, env);
+  try {
+    // Opt-in-only Telegram update types excluded by default MUST fail closed when TELEGRAM_ALLOWED_UPDATES is empty.
+    for (const optIn of ["chat_member", "message_reaction", "message_reaction_count"]) {
+      const rejected = await ctx.call("events/stream", { name: EVENT_NAME, arguments: { allowedUpdates: [optIn] } }, `opt-${optIn}`);
+      assert.equal(rejected?.error?.code, -32602, optIn);
+      assert.deepEqual(rejected?.error?.data, {
+        schemaVersion: 1,
+        code: "INVALID_ARGUMENTS",
+        scope: "subscription",
+        retryable: false,
+      }, optIn);
+    }
+
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: { allowedUpdates: ["message"] } }, "s-msg-only"), null);
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "s-all"), null);
+    await waitUntil(() =>
+      ctx.frames.filter((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s-all").length === 2,
+    );
+    assert.deepEqual(upstreamAllowed[0], []);
+    assert.deepEqual(
+      ctx.frames
+        .filter((f) => f.method === "notifications/events/event" && (f.params as any)._meta[SUBSCRIPTION_ID_META_KEY] === "s-msg-only")
+        .map((f) => (f.params as any).eventId),
+      ["telegram:123456:80"],
+    );
+  } finally {
+    ctx.server.close();
+  }
+
+  // Explicitly listing opt-in types in TELEGRAM_ALLOWED_UPDATES allows subscribing to them.
+  const optInAllowed = setup(withGetMe(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+  })), { ...env, TELEGRAM_ALLOWED_UPDATES: "message,chat_member" });
+  try {
+    assert.equal(await optInAllowed.call("events/stream", { name: EVENT_NAME, arguments: { allowedUpdates: ["chat_member"] } }, "s-opt-ok"), null);
+    assert.equal(optInAllowed.frames[0]?.method, "notifications/events/active");
+  } finally {
+    optInAllowed.server.close();
+  }
+});
+
+test("exhausted post-abort 409 grace retries still report GET_UPDATES_CONFLICT and stop polling without deleteWebhook", async () => {
+  const methods: string[] = [];
+  let pollStep = 0;
+
+  const transport: typeof fetch = async (url, init) => {
+    const method = String(url).split("/").at(-1)!;
+    methods.push(method);
+    if (method === "getMe") return envelope(BOT_ME);
+    pollStep++;
+    if (pollStep === 1) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    }
+    return new Response("external consumer holds lock", { status: 409 });
+  };
+
+  const ctx = setup(transport, env, { postAbortConflictDelaysMs: [5, 10] });
+  try {
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "s-first"), null);
+    await waitUntil(() => pollStep === 1);
+    await ctx.notify("notifications/cancelled", { requestId: "s-first" });
+
+    assert.equal(await ctx.call("events/stream", { name: EVENT_NAME, arguments: {} }, "s-second"), null);
+    await waitUntil(() => ctx.frames.some((f) => f.id === "s-second" && "error" in f));
+    await sleep(30);
+
+    // 1 aborted initial poll + 1 initial attempt + 2 grace retries = 4 total getUpdates calls, then stopped!
+    assert.equal(pollStep, 4);
+    assert.equal(methods.includes("deleteWebhook"), false);
+    const err = ctx.frames.find((f) => f.id === "s-second" && "error" in f) as any;
+    assert.deepEqual(err.error.data, {
+      schemaVersion: 1,
+      code: "GET_UPDATES_CONFLICT",
+      scope: "host",
+      retryable: true,
+      retryAfterMs: 2000,
+    });
+  } finally {
+    ctx.server.close();
+  }
 });

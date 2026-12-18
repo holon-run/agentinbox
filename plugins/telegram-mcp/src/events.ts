@@ -3,7 +3,6 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   BotApiAbortedError,
   BotApiAuthError,
-  BotApiError,
   BotApiHttpError,
   GetUpdatesConflictError,
   MAX_RETRY_AFTER_MS,
@@ -39,10 +38,22 @@ const DEFAULT_BACKOFF_INITIAL_MS = 500;
 const MAX_BACKOFF_INITIAL_MS = 60_000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const MAX_BACKOFF_MAX_MS = 300_000;
+const DEFAULT_POST_ABORT_CONFLICT_DELAYS_MS: readonly number[] = [1_000, 2_000];
+const MAX_POST_ABORT_CONFLICT_RETRIES = 4;
+const MAX_POST_ABORT_CONFLICT_DELAY_MS = 10_000;
 const MAX_CHAT_IDS = 128;
 const MAX_ROUTING_VALUE_BYTES = 256;
 const MAX_CURSOR_BYTES = 256;
 const UPDATE_TYPE_RE = /^[a-z][a-z0-9_]*$/;
+/**
+ * Update types excluded from Telegram Bot API's default `allowed_updates: []` set
+ * unless explicitly listed in installation-level `TELEGRAM_ALLOWED_UPDATES`.
+ */
+const DEFAULT_EXCLUDED_UPDATE_TYPES = new Set<string>([
+  "chat_member",
+  "message_reaction",
+  "message_reaction_count",
+]);
 
 const STREAM_PARAM_KEYS = new Set(["name", "arguments", "cursor", "maxAgeMs", "heartbeatMs", "_meta"]);
 
@@ -59,16 +70,26 @@ export const EVENT_DESCRIPTOR = {
     type: "object",
     additionalProperties: false,
     properties: {
-      allowedUpdates: { type: "array", items: { type: "string", minLength: 1 } },
+      allowedUpdates: { type: "array", maxItems: MAX_CHAT_IDS, uniqueItems: true, items: { type: "string", minLength: 1 } },
       chatId: { anyOf: [{ type: "string", minLength: 1 }, { type: "integer" }] },
       chatIds: {
         type: "array",
         minItems: 1,
         maxItems: MAX_CHAT_IDS,
+        uniqueItems: true,
         items: { anyOf: [{ type: "string", minLength: 1 }, { type: "integer" }] },
       },
-      botUsername: { type: "string", pattern: "^@?[A-Za-z0-9_]+$" },
-      pollIntervalSecs: { type: "integer", minimum: 1, maximum: 60, default: 10 },
+      botUsername: {
+        type: "string",
+        pattern: "^@?[A-Za-z0-9_]+$",
+        description: "Accepted for compatibility only; never used as an identity credential.",
+      },
+      pollIntervalSecs: {
+        type: "integer",
+        minimum: 1,
+        maximum: 60,
+        description: "Deprecated/ignored legacy option; does not control shared long-polling.",
+      },
     },
   },
   payloadSchema: {
@@ -153,8 +174,8 @@ export interface TelegramEventsOptions {
   getUpdatesLimit?: number;
   backoffInitialMs?: number;
   backoffMaxMs?: number;
+  postAbortConflictDelaysMs?: readonly number[];
   now?: () => number;
-  onBeforeProcessUpdate?: (update: RecordValue) => void;
 }
 
 export interface TelegramLiveDiagnostics {
@@ -171,6 +192,7 @@ export interface TelegramLiveDiagnostics {
   pollCount: number;
   conflictCount: number;
   backoffCount: number;
+  failedBatchCount: number;
 }
 
 interface StreamEntry {
@@ -218,6 +240,7 @@ function parseAllowedUpdatesList(
   value: unknown,
   scope: "host" | "stream" | "subscription",
   fieldName = "allowedUpdates",
+  requireUnique = false,
 ): string[] {
   if (value === undefined) return [];
   if (
@@ -239,7 +262,17 @@ function parseAllowedUpdatesList(
       false,
     );
   }
-  return [...new Set<string>(value)].sort();
+  const unique = new Set<string>(value);
+  if (requireUnique && unique.size !== value.length) {
+    throw new StructuredRpcError(
+      -32602,
+      `${fieldName} must not contain duplicate update types.`,
+      "INVALID_ARGUMENTS",
+      scope,
+      false,
+    );
+  }
+  return [...unique].sort();
 }
 
 export function parseEnvAllowedUpdates(env: NodeJS.ProcessEnv): string[] {
@@ -322,6 +355,63 @@ function parseEnvInt(
     );
   }
   return value;
+}
+
+function parsePostAbortConflictDelays(env: NodeJS.ProcessEnv): readonly number[] {
+  const raw = env.TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS;
+  if (raw === undefined) return DEFAULT_POST_ABORT_CONFLICT_DELAYS_MS;
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const parts = trimmed.split(",").map((part) => part.trim()).filter((part) => part.length > 0);
+  if (parts.length > MAX_POST_ABORT_CONFLICT_RETRIES) {
+    throw new StructuredRpcError(
+      -32602,
+      `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS allows at most ${MAX_POST_ABORT_CONFLICT_RETRIES} delays.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  return parts.map((part) => {
+    if (!/^\d+$/.test(part)) {
+      throw new StructuredRpcError(
+        -32602,
+        `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS values must be integers between 0 and ${MAX_POST_ABORT_CONFLICT_DELAY_MS}.`,
+        "INVALID_ARGUMENTS",
+        "host",
+        false,
+      );
+    }
+    const ms = Number(part);
+    if (!Number.isSafeInteger(ms) || ms < 0 || ms > MAX_POST_ABORT_CONFLICT_DELAY_MS) {
+      throw new StructuredRpcError(
+        -32602,
+        `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS values must be integers between 0 and ${MAX_POST_ABORT_CONFLICT_DELAY_MS}.`,
+        "INVALID_ARGUMENTS",
+        "host",
+        false,
+      );
+    }
+    return ms;
+  });
+}
+
+async function raceWithAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 export function computeSubscriptionCursorScope(
@@ -477,10 +567,24 @@ export function parseStreamRequest(params: RecordValue): ParsedStreamRequest {
         false,
       );
     }
-    chatIds = [...new Set(args.chatIds.map((entry) => normalizeChatIdValue(entry, "subscription")))].sort();
+    const unique = new Set<string>();
+    for (const entry of args.chatIds) {
+      const normalized = normalizeChatIdValue(entry, "subscription");
+      if (unique.has(normalized)) {
+        throw new StructuredRpcError(
+          -32602,
+          "chatIds must contain unique valid chat IDs.",
+          "INVALID_ARGUMENTS",
+          "subscription",
+          false,
+        );
+      }
+      unique.add(normalized);
+    }
+    chatIds = [...unique].sort();
   }
 
-  const allowedUpdates = parseAllowedUpdatesList(args.allowedUpdates, "subscription");
+  const allowedUpdates = parseAllowedUpdatesList(args.allowedUpdates, "subscription", "allowedUpdates", true);
 
   // Validate legacy fields for input hygiene; never treat botUsername as identity
   // and never let pollIntervalSecs control shared collection.
@@ -542,10 +646,19 @@ export function assertAllowedUpdatesWithinScope(
   subscriptionAllowedUpdates: string[],
   installAllowedUpdates: string[],
 ): void {
-  if (
-    installAllowedUpdates.length > 0 &&
-    subscriptionAllowedUpdates.some((kind) => !installAllowedUpdates.includes(kind))
-  ) {
+  if (installAllowedUpdates.length === 0) {
+    if (subscriptionAllowedUpdates.some((kind) => DEFAULT_EXCLUDED_UPDATE_TYPES.has(kind))) {
+      throw new StructuredRpcError(
+        -32602,
+        "Subscription allowedUpdates requests opt-in update types excluded by Telegram default scope; configure TELEGRAM_ALLOWED_UPDATES explicitly.",
+        "INVALID_ARGUMENTS",
+        "subscription",
+        false,
+      );
+    }
+    return;
+  }
+  if (subscriptionAllowedUpdates.some((kind) => !installAllowedUpdates.includes(kind))) {
     throw new StructuredRpcError(
       -32602,
       "Subscription allowedUpdates exceeds installation scope.",
@@ -776,8 +889,8 @@ export class TelegramEvents {
   private readonly getUpdatesLimit: number;
   private readonly backoffInitialMs: number;
   private readonly backoffMaxMs: number;
+  private readonly postAbortConflictDelaysMs: readonly number[];
   private readonly now: () => number;
-  private readonly onBeforeProcessUpdate?: (update: RecordValue) => void;
 
   private epoch: string | null = null;
   private liveGeneration = 0;
@@ -785,11 +898,14 @@ export class TelegramEvents {
   private sequence = 0;
   private nextOffset: number | undefined;
   private pollAbort: AbortController | null = null;
+  private activePollTask: Promise<void> | null = null;
+  private pendingPostAbortGrace = false;
   private inFlightPolls = 0;
   private maxInFlightPolls = 0;
   private pollCount = 0;
   private conflictCount = 0;
   private backoffCount = 0;
+  private failedBatchCount = 0;
   private backoffAttempt = 0;
   private closed = false;
 
@@ -826,8 +942,8 @@ export class TelegramEvents {
       options.backoffMaxMs ??
       parseEnvInt(env, "TELEGRAM_BACKOFF_MAX_MS", 1, MAX_BACKOFF_MAX_MS, DEFAULT_BACKOFF_MAX_MS);
     this.backoffMaxMs = Math.max(configuredBackoffMax, this.backoffInitialMs);
+    this.postAbortConflictDelaysMs = options.postAbortConflictDelaysMs ?? parsePostAbortConflictDelays(env);
     this.now = options.now ?? Date.now;
-    this.onBeforeProcessUpdate = options.onBeforeProcessUpdate;
     this.dispatcher.setStreamPuller((streamKey) => this.pullStreamFrame(streamKey));
   }
 
@@ -882,9 +998,11 @@ export class TelegramEvents {
 
       const epoch = randomBytes(16).toString("hex");
       const generation = ++this.liveGeneration;
+      const priorPoll = this.activePollTask;
+      const usePostAbortGrace = this.pendingPostAbortGrace;
+      this.pendingPostAbortGrace = false;
       this.epoch = epoch;
       this.sequence = 0;
-      this.nextOffset = undefined;
       this.backoffAttempt = 0;
       this.buffer.length = 0;
       this.seenIds.clear();
@@ -909,7 +1027,13 @@ export class TelegramEvents {
       this.streams.set(key, entry);
       this.armHeartbeat(entry);
       this.dispatcher.notifyStreamReady(key);
-      void this.runPollLoop(generation, identity, controller);
+      const task = this.runPollLoop(generation, identity, controller, priorPoll, usePostAbortGrace);
+      const tracked = task.finally(() => {
+        if (this.activePollTask === tracked) {
+          this.activePollTask = null;
+        }
+      });
+      this.activePollTask = tracked;
       return;
     }
 
@@ -1017,7 +1141,7 @@ export class TelegramEvents {
     if (!entry) return false;
     this.cleanupStreamEntry(entry);
     if (this.streams.size === 0 && this.epoch !== null) {
-      this.stopEpoch();
+      this.stopEpoch({ resetOffset: false });
     }
     return true;
   }
@@ -1028,7 +1152,7 @@ export class TelegramEvents {
     for (const entry of [...this.streams.values()]) {
       this.cleanupStreamEntry(entry);
     }
-    this.stopEpoch();
+    this.stopEpoch({ resetOffset: true });
   }
 
   diagnostics(): TelegramLiveDiagnostics {
@@ -1046,6 +1170,7 @@ export class TelegramEvents {
       pollCount: this.pollCount,
       conflictCount: this.conflictCount,
       backoffCount: this.backoffCount,
+      failedBatchCount: this.failedBatchCount,
     };
   }
 
@@ -1084,8 +1209,22 @@ export class TelegramEvents {
     generation: number,
     identity: VerifiedBotIdentity,
     controller: AbortController,
+    priorPoll: Promise<void> | null,
+    usePostAbortGrace: boolean,
   ): Promise<void> {
     const { signal } = controller;
+    if (priorPoll !== null) {
+      // Single-flight drain: never start a replacement getUpdates while the previous
+      // generation's aborted request is still unwinding locally.
+      await raceWithAbort(priorPoll, signal);
+      if (!this.isGenerationActive(generation, signal)) {
+        return;
+      }
+    }
+
+    let postAbortGraceActive = usePostAbortGrace;
+    let postAbortConflictAttempt = 0;
+
     while (this.isGenerationActive(generation, signal)) {
       this.liveStatus = "polling";
       this.pollCount++;
@@ -1109,6 +1248,17 @@ export class TelegramEvents {
         }
         const fatalError = this.classifyFatalPollError(error);
         if (fatalError) {
+          if (
+            fatalError.data.code === "GET_UPDATES_CONFLICT" &&
+            postAbortGraceActive &&
+            postAbortConflictAttempt < this.postAbortConflictDelaysMs.length
+          ) {
+            const delayMs = this.postAbortConflictDelaysMs[postAbortConflictAttempt++]!;
+            this.backoffCount++;
+            this.liveStatus = "backoff";
+            await sleep(delayMs, undefined, { signal }).catch(() => undefined);
+            continue;
+          }
           if (fatalError.data.code === "GET_UPDATES_CONFLICT") {
             this.conflictCount++;
           }
@@ -1123,6 +1273,7 @@ export class TelegramEvents {
       }
 
       this.inFlightPolls--;
+      postAbortGraceActive = false;
       if (!this.isGenerationActive(generation, signal)) {
         return;
       }
@@ -1133,6 +1284,7 @@ export class TelegramEvents {
       }
 
       if (!batchOk) {
+        this.failedBatchCount++;
         const delayMs = this.nextBackoffDelayMs(undefined);
         this.backoffCount++;
         this.liveStatus = "backoff";
@@ -1182,7 +1334,6 @@ export class TelegramEvents {
       const receivedAt = this.now();
       let event: NormalizedTelegramEvent;
       try {
-        this.onBeforeProcessUpdate?.(item);
         event = extractUpdateFields(item, id, identity.id, identity.username, receivedAt);
       } catch {
         return false;
@@ -1226,7 +1377,7 @@ export class TelegramEvents {
       this.nextOffset = Math.max(this.nextOffset ?? 0, id + 1);
 
       if (this.streams.size === 0 && this.epoch !== null) {
-        this.stopEpoch();
+        this.stopEpoch({ resetOffset: false });
         return true;
       }
     }
@@ -1277,7 +1428,7 @@ export class TelegramEvents {
       error.retryAfterMs !== undefined &&
       error.retryAfterMs > 0
     ) {
-      return Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS, this.backoffMaxMs);
+      return Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS);
     }
     return expDelay;
   }
@@ -1285,7 +1436,7 @@ export class TelegramEvents {
   private failEpoch(generation: number, terminalError: StructuredRpcError): void {
     if (this.closed || generation !== this.liveGeneration || this.epoch === null) return;
     const affected = [...this.streams.values()];
-    this.stopEpoch();
+    this.stopEpoch({ resetOffset: true });
     for (const entry of affected) {
       this.cleanupStreamEntry(entry);
       this.dispatcher.sendControl(buildTerminalErrorFrame(entry.requestId, terminalError));
@@ -1322,21 +1473,25 @@ export class TelegramEvents {
     this.dispatcher.removeStream(entry.key);
   }
 
-  private stopEpoch(): void {
+  private stopEpoch(options: { resetOffset?: boolean } = {}): void {
+    const hadInFlight = this.inFlightPolls > 0;
     this.liveGeneration++;
     this.epoch = null;
     this.liveStatus = "idle";
     this.sequence = 0;
-    this.nextOffset = undefined;
+    if (options.resetOffset) {
+      this.nextOffset = undefined;
+    }
     this.backoffAttempt = 0;
     this.buffer.length = 0;
     this.seenIds.clear();
     if (this.pollAbort !== null) {
+      if (hadInFlight && !options.resetOffset) {
+        this.pendingPostAbortGrace = true;
+      }
       const controller = this.pollAbort;
       this.pollAbort = null;
       controller.abort();
     }
   }
 }
-
-export { BotApiError };

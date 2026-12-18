@@ -25,7 +25,7 @@ see [File transfers](#file-transfers).
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Required for `events/stream` and tools. Identifies one Bot per plugin instance. |
 | `TELEGRAM_API_BASE` | Optional trusted Bot API base URL (default `https://api.telegram.org`). |
-| `TELEGRAM_ALLOWED_UPDATES` | Optional installation-level upstream `allowed_updates` scope (JSON array or comma-separated Telegram update types; default `[]`, Telegram's default set). Fixed per instance; subscriptions can only narrow to a subset. |
+| `TELEGRAM_ALLOWED_UPDATES` | Optional installation-level upstream `allowed_updates` scope (JSON array or comma-separated Telegram update types; default `[]`, which forwards `allowed_updates: []` for Telegram's default update set—excluding opt-in types like `chat_member`, `message_reaction`, and `message_reaction_count` unless explicitly listed). Fixed per instance; subscriptions can only narrow to a subset. |
 | `TELEGRAM_ATTACHMENT_DIR` | Optional existing absolute host-controlled directory for `send_document` and `download_file`. |
 | `TELEGRAM_LONG_POLL_TIMEOUT_SECS` | Optional `getUpdates` long-poll `timeout` in seconds (default `25`, range `0`–`50`). |
 | `TELEGRAM_GET_UPDATES_LIMIT` | Optional `getUpdates` batch limit (default `100`, range `1`–`100`). |
@@ -34,7 +34,8 @@ see [File transfers](#file-transfers).
 | `TELEGRAM_CURSOR_TTL_MS` | Optional in-process cursor expiration window in milliseconds (default `86400000` / 24h). |
 | `TELEGRAM_HEARTBEAT_MS` | Optional default push heartbeat interval in milliseconds (default `30000`, range `20`–`300000`). |
 | `TELEGRAM_BACKOFF_INITIAL_MS` | Optional initial retry backoff in milliseconds for 429/5xx/transient failures (default `500`, range `1`–`60000`). |
-| `TELEGRAM_BACKOFF_MAX_MS` | Optional maximum retry backoff in milliseconds (default `30000`, range `1`–`300000`). |
+| `TELEGRAM_BACKOFF_MAX_MS` | Optional maximum exponential retry backoff in milliseconds for 5xx/transient failures (default `30000`, range `1`–`300000`). Explicit Telegram 429 `Retry-After` / `parameters.retry_after` values take precedence up to 600000 ms. |
+| `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS` | Optional comma-separated bounded retry delays in milliseconds (default `1000,2000`, max 4 entries) used only on the first `getUpdates` after a local last-stream abort to tolerate upstream drain races before reporting `GET_UPDATES_CONFLICT`. |
 | `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout in milliseconds (default `30000`, range `1`–`2147483647`) when stdout remains backpressured without `drain`. |
 
 ## Multi-Bot Topology
@@ -64,18 +65,23 @@ standard `events/stream(name, arguments, cursor?, maxAgeMs?, heartbeatMs?)` and
 cancel them idempotently with `notifications/cancelled`:
 
 - **Installation scope vs. subscription filters:** `TELEGRAM_ALLOWED_UPDATES`
-  fixes the upstream `getUpdates` `allowed_updates` list. A subscription may
-  omit `allowedUpdates` (inheriting installation scope) or specify a subset;
-  requesting an update type outside `TELEGRAM_ALLOWED_UPDATES` is rejected with
-  `INVALID_ARGUMENTS` (`scope: "subscription"`, `retryable: false`) and never
-  rewrites upstream `allowed_updates`.
+  fixes the upstream `getUpdates` `allowed_updates` list. When unset/empty,
+  `getUpdates` sends `allowed_updates: []` (Telegram's default update set, which
+  excludes opt-in types `chat_member`, `message_reaction`, and
+  `message_reaction_count`). A subscription may omit `allowedUpdates`
+  (inheriting installation scope) or specify a subset of the effective upstream
+  scope; requesting an update type outside `TELEGRAM_ALLOWED_UPDATES`—or
+  requesting an opt-in type while `TELEGRAM_ALLOWED_UPDATES` is empty—is
+  rejected with `INVALID_ARGUMENTS` (`scope: "subscription"`, `retryable: false`)
+  and never rewrites upstream `allowed_updates`.
 - **Local fan-out & matching:** Each update is normalized once (`eventId`:
   `telegram:<botId>:<updateId>`), deduplicated through a bounded seen set,
   stored in a bounded ring buffer, and fanned out locally to every matching
-  stream (never consumed by a single stream). `chatId` and `chatIds` (1–128) are
-  mutually exclusive; updates missing required routing fields (such as `chatId`
-  for a chat-filtered stream) are not delivered. `botUsername` is not an
-  identity credential, and legacy `pollIntervalSecs` does not control collection.
+  stream (never consumed by a single stream). `chatId` and `chatIds` (1–128
+  unique IDs) are mutually exclusive; updates missing required routing fields
+  (such as `chatId` for a chat-filtered stream) are not delivered. `botUsername`
+  is not an identity credential, and legacy `pollIntervalSecs` is accepted as a
+  deprecated/ignored option that does not control collection.
 - **Notification order & routing:** Every stream receives
   `notifications/events/active` first, followed by `notifications/events/event`
   and periodic `notifications/events/heartbeat`, routed via
@@ -116,14 +122,20 @@ semantics explicitly:
   collection epoch and ring buffer window replays missed matching events up to
   the registration boundary before switching to live updates (supporting optional
   `maxAgeMs` truncation).
-- **409 conflicts & transient backoff:** On HTTP 409 from `getUpdates`, the
-  plugin stops polling immediately, never calls `deleteWebhook`, and terminates
-  active streams with `GET_UPDATES_CONFLICT` (`scope: "host"`, `retryable: true`,
+- **409 conflicts & transient backoff:** A replacement epoch drains any
+  previous locally aborted `getUpdates` promise before issuing a new request
+  (preserving single-flight `<= 1` in-flight polling and `nextOffset` across
+  clean same-process cancel/reopen) and allows bounded post-abort grace retries
+  (`TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS`, default `1000,2000`) on the first
+  request only. On any steady-state HTTP 409 or exhausted conflict, the plugin
+  stops polling immediately, never calls `deleteWebhook`, and terminates active
+  streams with `GET_UPDATES_CONFLICT` (`scope: "host"`, `retryable: true`,
   `retryAfterMs: 2000`; see
   [the sanitized conflict fixture](test/fixtures/get-updates-conflict.json)).
-  HTTP 429 (`Retry-After` / `parameters.retry_after`), 5xx, transport errors,
-  and unclassified `ok: false` responses use bounded backoff while keeping at
-  most one in-flight `getUpdates` request.
+  HTTP 429 (`Retry-After` / `parameters.retry_after`, honored up to 600s without
+  truncation by `TELEGRAM_BACKOFF_MAX_MS`), 5xx, transport errors, and
+  unclassified `ok: false` responses use bounded backoff while keeping at most
+  one in-flight `getUpdates` request.
 
 ### Structured Terminal Errors
 

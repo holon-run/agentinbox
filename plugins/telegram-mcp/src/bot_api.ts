@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import { basename } from "node:path";
 
@@ -99,8 +98,6 @@ function normalizeEnvironment(base: URL): string {
 export class TelegramBotApi {
   readonly botId: string;
   readonly environment: string;
-  readonly scope: string;
-  readonly authScope: string;
   readonly env: NodeJS.ProcessEnv;
   readonly #base: string;
   readonly #token: string;
@@ -124,8 +121,6 @@ export class TelegramBotApi {
     } catch {
       throw new BotApiError("TELEGRAM_API_BASE is invalid.");
     }
-    this.scope = createHash("sha256").update(JSON.stringify([this.#base, this.botId])).digest("base64url");
-    this.authScope = createHash("sha256").update(JSON.stringify([this.#base, this.#token])).digest("base64url");
   }
 
   async #post(method: BotMethod, body: string | FormData, contentType: string | undefined,
@@ -218,7 +213,7 @@ export class TelegramBotApi {
       ...(offset === undefined ? {} : { offset }),
       limit,
       timeout: timeoutSecs,
-      // An omitted value reuses the previous server-side selection, including a legacy poller's.
+      // Always send allowed_updates explicitly so Telegram does not reuse a stale server-side selection.
       allowed_updates: allowedUpdates,
     };
     const httpTimeoutMs = Math.max(REQUEST_TIMEOUT_MS, (timeoutSecs + 10) * 1000);

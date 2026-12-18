@@ -859,3 +859,94 @@ test("built stdio: same-epoch catch-up, invalid cursor, restart out-of-window, a
 
   assert.equal(await proc2.closeClean(), 0);
 });
+
+test("built stdio: broken stdout pipe (EPIPE) with an active stream aborts in-flight getUpdates and exits 0", { timeout: 20_000 }, async (t) => {
+  const token = "600001:fake-epipe-bot";
+  const hub = await startMockBotHub([{ token, botId: 600001, username: "epipe_bot" }]);
+  t.after(() => hub.close());
+
+  const client = new BuiltStdioClient({
+    TELEGRAM_API_BASE: hub.baseUrl,
+    TELEGRAM_BOT_TOKEN: token,
+  });
+  t.after(() => client.kill());
+
+  client.send({ jsonrpc: "2.0", id: "epipe-1", method: "events/stream", params: { name: EVENT_NAME, arguments: {} } });
+  await client.waitFor((fs) => fs.some((f) => f.method === "notifications/events/active"));
+  await hub.waitForHeldPoll(token);
+
+  // Drop reader side of stdout while a long-poll getUpdates is in flight, then trigger an event write.
+  client.child.stdout.destroy();
+  hub.enqueueUpdate(token, makeTextUpdate(601, 42, "hits broken stdout"));
+  client.child.stdin.end();
+
+  const [code] = await Promise.race([
+    once(client.child, "exit") as Promise<[number | null, NodeJS.Signals | null]>,
+    new Promise<never>((_r, reject) => setTimeout(() => reject(new Error("server did not exit after EPIPE")), 10_000)),
+  ]);
+  assert.equal(code, 0, "server must exit cleanly with code 0 on stdout EPIPE during active stream");
+  assert.ok(!client.stderr.includes("EPIPE"));
+  assert.ok(!client.stderr.includes(token));
+});
+
+test("built stdio contract: terminal errors use original events/stream request id with closed error.data and emit no /error or /terminated notifications", { timeout: 20_000 }, async (t) => {
+  const token = "700001:fake-contract-bot";
+  const hub = await startMockBotHub([{ token, botId: 700001, username: "contract_bot" }]);
+  t.after(() => hub.close());
+
+  const client = new BuiltStdioClient({
+    TELEGRAM_API_BASE: hub.baseUrl,
+    TELEGRAM_BOT_TOKEN: token,
+    TELEGRAM_STREAM_QUEUE_CAPACITY: "1",
+  });
+  t.after(() => client.kill());
+
+  // 1. Opening rejection (INVALID_CURSOR / subscription, retryable: false).
+  client.send({ jsonrpc: "2.0", id: "open-invalid", method: "events/stream", params: { name: EVENT_NAME, arguments: {}, cursor: "bad!" } });
+  await client.waitFor((fs) => fs.some((f) => f.id === "open-invalid"));
+  const openInvalid = client.frames.find((f) => f.id === "open-invalid")!;
+  assertClosedTerminalError(openInvalid, "open-invalid", "INVALID_CURSOR", "subscription", false);
+  assert.deepEqual(Object.keys((openInvalid.error as any).data).sort(), ["code", "retryable", "schemaVersion", "scope"]);
+
+  // 2. Active-stream single-stream overflow termination (CURSOR_EXPIRED / subscription, retryable: false),
+  // followed by fatal host auth error on sibling stream (AUTHENTICATION_FAILED / host, retryable: false).
+  client.send({ jsonrpc: "2.0", id: "active-overflow", method: "events/stream", params: { name: EVENT_NAME, arguments: {} } });
+  client.send({ jsonrpc: "2.0", id: "active-sibling", method: "events/stream", params: { name: EVENT_NAME, arguments: { chatId: 999 } } });
+  await client.waitFor((fs) => fs.filter((f) => f.method === "notifications/events/active").length === 2);
+  await hub.waitForHeldPoll(token);
+
+  hub.enqueueScriptedReply(token, {
+    status: 200,
+    body: {
+      ok: true,
+      result: [
+        makeTextUpdate(701, 100, "fills-queue-1"),
+        makeTextUpdate(702, 100, "overflows-active-overflow"),
+      ],
+    },
+  });
+  hub.enqueueScriptedReply(token, { status: 401, rawBody: "revoked" });
+
+  await client.waitFor(
+    (fs) =>
+      fs.some((f) => f.id === "active-overflow" && "error" in f) &&
+      fs.some((f) => f.id === "active-sibling" && "error" in f),
+  );
+
+  const overflowErr = client.frames.find((f) => f.id === "active-overflow" && "error" in f)!;
+  assertClosedTerminalError(overflowErr, "active-overflow", "CURSOR_EXPIRED", "subscription", false);
+  assert.deepEqual(Object.keys((overflowErr.error as any).data).sort(), ["code", "retryable", "schemaVersion", "scope"]);
+
+  const authErr = client.frames.find((f) => f.id === "active-sibling" && "error" in f)!;
+  assertClosedTerminalError(authErr, "active-sibling", "AUTHENTICATION_FAILED", "host", false);
+  assert.deepEqual(Object.keys((authErr.error as any).data).sort(), ["code", "retryable", "schemaVersion", "scope"]);
+
+  // Contract invariant (#379/#382): only active/event/heartbeat notifications exist;
+  // never emit notifications/events/error or notifications/events/terminated.
+  const forbiddenMethods = client.frames
+    .map((f) => f.method)
+    .filter((m) => m === "notifications/events/error" || m === "notifications/events/terminated");
+  assert.deepEqual(forbiddenMethods, []);
+
+  assert.equal(await client.closeClean(), 0);
+});

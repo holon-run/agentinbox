@@ -299,7 +299,7 @@ async function checkRecovery(plugin, rpc, serve) {
       break;
     }
     case "telegram":
-      // Push-only stream (#382): no replayable events/poll; workspace suite checks push delivery and gaps.
+      // Push-only stream (Issue #382): no replayable events/poll; workspace suite checks push delivery and gaps.
       return;
     case "feishu":
       // Live socket only: the workspace suite checks restart gaps, not replay.
