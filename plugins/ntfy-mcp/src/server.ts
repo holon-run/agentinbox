@@ -25,8 +25,27 @@ import {
 } from "./contract";
 import { descriptor, NTFY_MESSAGE_EVENT, pollNtfyEvents } from "./events";
 import { NtfyApi, NtfyError, NtfyRateLimitError } from "./ntfy_api";
-import { asRecord, asString, isJsonRpcRequest } from "./shared";
+import { asRecord, asString, digest, isJsonRpcRequest } from "./shared";
 import { callNtfyTool, listNtfyTools } from "./tools";
+
+const MAX_SHARED_CLIENTS = 8;
+const sharedClients = new Map<string, NtfyApi>();
+
+/**
+ * One HTTP client per service URL and credential boundary, so equivalent polls
+ * share one coordinator. The key is a digest; a rotated token maps to a new
+ * client and never reuses results read under the previous credential.
+ */
+function clientFor(loaded: Config): NtfyApi {
+  const key = digest(JSON.stringify([loaded.base.href, loaded.token ?? null]));
+  let client = sharedClients.get(key);
+  if (!client) {
+    while (sharedClients.size >= MAX_SHARED_CLIENTS) sharedClients.delete(sharedClients.keys().next().value!);
+    client = new NtfyApi({ base: loaded.base, token: loaded.token });
+    sharedClients.set(key, client);
+  }
+  return client;
+}
 
 export interface ServerOptions {
   config?: Config;
@@ -51,7 +70,7 @@ export async function handleRpcMessage(value: unknown, options: ServerOptions = 
   if (request.id === undefined) return null;
   const env = options.env ?? process.env;
   const config = (): Config => options.config ?? loadConfig(env);
-  const api = (loaded: Config): NtfyApi => options.api ?? new NtfyApi({ base: loaded.base, token: loaded.token });
+  const api = (loaded: Config): NtfyApi => options.api ?? clientFor(loaded);
   try {
     const result = await dispatchMethod(request, config, api);
     return { jsonrpc: "2.0", id: request.id ?? null, result };

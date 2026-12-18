@@ -4,7 +4,12 @@
  * Only the documented poll mode (`/topic/json?poll=1&since=...`) and the JSON
  * publish endpoint are used. Error bodies are never surfaced or logged: they
  * can echo publisher data and are not needed for diagnosis.
+ *
+ * Equivalent poll queries are coalesced and briefly cached per service URL and
+ * credential boundary; see ntfy_requests.ts.
  */
+
+import { NtfyRequests, ntfyRequests, pollKey } from "./ntfy_requests";
 
 const REPLAY_BYTE_LIMIT = 12 * 1024 * 1024;
 const PUBLISH_BYTE_LIMIT = 64 * 1024;
@@ -75,11 +80,13 @@ export class NtfyApi {
   private readonly base: URL;
   private readonly token?: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly requests: NtfyRequests;
 
   constructor(options: ApiOptions) {
     this.base = new URL(options.base.toString());
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.requests = ntfyRequests(this.fetchImpl);
   }
 
   private endpoint(topic: string, suffix: string): URL {
@@ -95,15 +102,30 @@ export class NtfyApi {
     return headers;
   }
 
-  async poll(topic: string, since: string): Promise<PollReplay> {
+  /**
+   * Shared history read: identical (service, credential, topic, since) queries
+   * within the process are fetched once and the verified replay is reused for
+   * READ_TTL_MS. Each caller gets its own copy.
+   */
+  async poll(topic: string, since: string, now: () => number = Date.now, signal?: AbortSignal): Promise<PollReplay> {
     const url = this.endpoint(topic, "/json");
     url.searchParams.set("poll", "1");
     url.searchParams.set("since", since);
-    const response = await this.request(url, { method: "GET", headers: this.headers("application/x-ndjson") }, REPLAY_BYTE_LIMIT);
-    return {
-      messages: parseReplay(response.bytes),
-      truncated: response.headers.get("x-messages-truncated") === "1",
-    };
+    return this.requests.read(
+      pollKey(this.base, this.token, topic, since),
+      now,
+      async () => {
+        const response = await this.request(url, { method: "GET", headers: this.headers("application/x-ndjson") }, REPLAY_BYTE_LIMIT);
+        return {
+          replay: {
+            messages: parseReplay(response.bytes),
+            truncated: response.headers.get("x-messages-truncated") === "1",
+          },
+          bytes: response.bytes.byteLength,
+        };
+      },
+      signal,
+    );
   }
 
   async publish(topic: string, body: PublishBody): Promise<{ id: string; time: number }> {
