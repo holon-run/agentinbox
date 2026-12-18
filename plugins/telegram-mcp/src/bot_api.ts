@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import { basename } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const TRANSFER_TIMEOUT_MS = 120_000;
+const DEFAULT_LONG_POLL_TIMEOUT_SECS = 25;
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 export const MAX_RETRY_AFTER_MS = 600_000;
-const POLL_CONFLICT_DELAYS_MS = [1_000, 2_000] as const;
 
 export type RecordValue = Record<string, unknown>;
 
@@ -54,20 +53,35 @@ export class BotApiHttpError extends BotApiError {
   }
 }
 
-/** Raised only when the last getUpdates attempt still received HTTP 409. */
+/** Raised when a Telegram Bot API call is aborted by the caller's AbortSignal. */
+export class BotApiAbortedError extends BotApiError {
+  constructor(method: BotMethod) {
+    super(`Telegram ${method} was aborted.`);
+  }
+}
+
+/** Raised when getUpdates receives HTTP 409 conflict. */
 export class GetUpdatesConflictError extends BotApiHttpError {
   constructor() {
     super("getUpdates", 409);
   }
 }
 
+function parseRetryAfterSeconds(seconds: number): number | undefined {
+  if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+}
+
 function parseRetryAfterMs(header: string | null): number | undefined {
   if (!header) return undefined;
   const trimmed = header.trim();
   if (!/^\d+$/.test(trimmed)) return undefined;
-  const seconds = Number(trimmed);
-  if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
-  return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  return parseRetryAfterSeconds(Number(trimmed));
+}
+
+function composeSignal(timeoutMs: number, external?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return external ? AbortSignal.any([external, timeoutSignal]) : timeoutSignal;
 }
 
 function normalizeEnvironment(base: URL): string {
@@ -115,7 +129,7 @@ export class TelegramBotApi {
   }
 
   async #post(method: BotMethod, body: string | FormData, contentType: string | undefined,
-    signal: AbortSignal): Promise<unknown> {
+    signal: AbortSignal, callerSignal?: AbortSignal): Promise<unknown> {
     let response: Response;
     try {
       response = await this.transport(`${this.#base}/bot${this.#token}/${method}`, {
@@ -126,17 +140,35 @@ export class TelegramBotApi {
         signal,
       });
     } catch {
+      if (callerSignal?.aborted) {
+        throw new BotApiAbortedError(method);
+      }
       throw new BotApiTransportError(`Telegram ${method} transport failed.`);
     }
     if (!response.ok) {
-      const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : undefined;
-      await response.body?.cancel().catch(() => undefined);
+      let retryAfterMs = response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : undefined;
+      if (response.status === 429 && retryAfterMs === undefined) {
+        try {
+          const parsed = record(await response.json());
+          const params = record(parsed?.parameters);
+          if (typeof params?.retry_after === "number") {
+            retryAfterMs = parseRetryAfterSeconds(params.retry_after);
+          }
+        } catch {
+          // Ignore malformed 429 bodies; never leak upstream text.
+        }
+      } else {
+        await response.body?.cancel().catch(() => undefined);
+      }
       throw new BotApiHttpError(method, response.status, retryAfterMs);
     }
     let result: RecordValue | undefined;
     try {
       result = record(await response.json());
     } catch {
+      if (callerSignal?.aborted) {
+        throw new BotApiAbortedError(method);
+      }
       throw new BotApiError(`Telegram ${method} returned invalid JSON.`);
     }
     if (result?.ok !== true) {
@@ -146,17 +178,17 @@ export class TelegramBotApi {
   }
 
   async #request(method: BotMethod, body: RecordValue,
-    signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)): Promise<unknown> {
-    return this.#post(method, JSON.stringify(body), "application/json", signal);
+    signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS), callerSignal?: AbortSignal): Promise<unknown> {
+    return this.#post(method, JSON.stringify(body), "application/json", signal, callerSignal);
   }
 
   /** Side-effect-free upstream identity verification against Telegram Bot API `getMe`. */
-  async getMe(): Promise<VerifiedBotIdentity> {
+  async getMe(signal?: AbortSignal): Promise<VerifiedBotIdentity> {
     let raw: unknown;
     try {
-      raw = await this.#request("getMe", {});
+      raw = await this.#request("getMe", {}, composeSignal(REQUEST_TIMEOUT_MS, signal), signal);
     } catch (error) {
-      if (error instanceof BotApiHttpError || error instanceof BotApiTransportError) {
+      if (error instanceof BotApiAbortedError || error instanceof BotApiHttpError || error instanceof BotApiTransportError) {
         throw error;
       }
       throw new BotApiIdentityError("Telegram getMe did not return a verified bot identity.");
@@ -179,36 +211,28 @@ export class TelegramBotApi {
     offset: number | undefined,
     limit: number,
     allowedUpdates: string[],
-    options?: { conflictDelaysMs?: readonly number[] },
-  ): Promise<RecordValue[]> {
+    options?: { timeoutSecs?: number; signal?: AbortSignal },
+  ): Promise<unknown[]> {
+    const timeoutSecs = options?.timeoutSecs ?? DEFAULT_LONG_POLL_TIMEOUT_SECS;
     const body = {
       ...(offset === undefined ? {} : { offset }),
       limit,
-      timeout: 0,
+      timeout: timeoutSecs,
       // An omitted value reuses the previous server-side selection, including a legacy poller's.
       allowed_updates: allowedUpdates,
     };
-    const conflictDelays = options?.conflictDelaysMs ?? POLL_CONFLICT_DELAYS_MS;
-    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const httpTimeoutMs = Math.max(REQUEST_TIMEOUT_MS, (timeoutSecs + 10) * 1000);
+    const signal = composeSignal(httpTimeoutMs, options?.signal);
     let result: unknown;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        result = await this.#request("getUpdates", body, signal);
-        break;
-      } catch (error) {
-        if (!(error instanceof BotApiHttpError) || error.method !== "getUpdates" || error.status !== 409) throw error;
-        const delay = conflictDelays[attempt];
-        if (delay === undefined) {
-          if (signal.aborted) throw error;
-          throw new GetUpdatesConflictError();
-        }
-        // A previous request may still be active upstream after a local abort. Keep the same
-        // offset and deadline; an abort during backoff is not an exhausted retry sequence.
-        await sleep(delay, undefined, { signal }).catch(() => { throw error; });
-        if (signal.aborted) throw error;
+    try {
+      result = await this.#request("getUpdates", body, signal, options?.signal);
+    } catch (error) {
+      if (error instanceof BotApiHttpError && error.method === "getUpdates" && error.status === 409) {
+        throw new GetUpdatesConflictError();
       }
+      throw error;
     }
-    if (!Array.isArray(result) || !result.every((item) => record(item))) {
+    if (!Array.isArray(result)) {
       throw new BotApiError("Telegram getUpdates returned an invalid batch.");
     }
     return result;

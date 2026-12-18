@@ -1,69 +1,155 @@
 # Telegram Bot MCP plugin
 
-This standalone stdio server exposes `telegram.bot.updates` through
-`io.modelcontextprotocol/events` (Exclusive Single-Consumer Contract v1) and
+This standalone stdio server exposes `telegram.bot.updates` over standard MCP
+Events Push (`events/stream`, `delivery: ["push"]`) backed by one shared
+Telegram Bot API `getUpdates` long-polling loop per bot instance, alongside
 Telegram message and file tools. It does not require the AgentInbox daemon,
 SQLite, or UXC credentials.
 
-Build from the repository root with `npm ci && npm run build`. Configure the
-MCP host to run `node /path/to/agentinbox/plugins/telegram-mcp/dist/src/server.js`.
-Inject `TELEGRAM_BOT_TOKEN` from the host's secret store, not from tool
-arguments. `TELEGRAM_API_BASE` defaults to `https://api.telegram.org`; set it
-only for a trusted Bot API server. The plugin connects directly to that
-endpoint and never follows redirects.
-File transfers work without configuration; see [File transfers](#file-transfers).
+Build from the repository root with `npm ci && npm run build`, or inside
+`plugins/telegram-mcp` with `npm run build`. Configure the MCP host to run
+`node /path/to/agentinbox/plugins/telegram-mcp/dist/src/server.js`.
+Discovery (`server/discover`, `initialize`, `events/list`, `tools/list`, `ping`)
+works without credentials and never starts `getUpdates`; tool calls do not start
+`getUpdates` either.
 
-## Inbound events (Exclusive Contract v1)
+Inject `TELEGRAM_BOT_TOKEN` from the host's secret store, never from tool or
+stream arguments. `TELEGRAM_API_BASE` defaults to `https://api.telegram.org`;
+set it only for a trusted Bot API server. The plugin connects directly to that
+endpoint and never follows redirects. File transfers work without configuration;
+see [File transfers](#file-transfers).
 
-- **Exclusive single-bot collection (`offset` recovery):** `events/list`
-  declares `_meta["io.holon.consumption"] = { schemaVersion: 1, mode:
-  "exclusive_single_consumer", recovery: "offset" }`. One bot has one upstream
-  `getUpdates` queue. Never run competing pollers or a Telegram webhook
-  alongside this collector.
-- **Side-effect-free resolution (`events/resolve`):** Verifies bot identity
-  against upstream `getMe` and normalizes `TELEGRAM_API_BASE` without calling
-  `getUpdates` or advancing any offset. The exclusive host identity uses the
-  verified upstream environment and numeric bot ID—never the token, connector
-  alias, or chat ID.
-- **Installation scope vs. subscription routing:** Configure installation-wide
-  update types via `installationScope.allowedUpdates` or the
-  `TELEGRAM_ALLOWED_UPDATES` environment variable (default: `[]`, Telegram's
-  default set). Per-subscription `chatId`, `chatIds`, and `allowedUpdates`
-  compile into a bounded downstream `RoutePredicate` (`chat_id`, `update_type`)
-  evaluated by the host and never narrow upstream `getUpdates` for other
-  subscriptions.
-- **Transactional offset advancement (`events/collect`):** On the first collect
-  (`cursor: null`), the plugin reads Telegram's unconfirmed queue (not chat
-  history). Each `events/collect` issues at most one `getUpdates` call; it never
-  prefetches a second page before the host commits the batch and cursor. The
-  next request sends `offset = last_committed_update_id + 1` only after the host
-  durably commits the source-ingest transaction.
-- **Empty pages, retention expiry, and scope changes:**
-  - An empty page with an active cursor returns `cursor: ""` (explicitly
-    unchanged); with no cursor it returns `cursor: null`.
-  - Cursors older than Telegram's 24-hour pending-update retention window omit
-    the stale `offset` and return a structured non-replayable gap
-    (`kind: "upstream_retention_exceeded"`, `replayable: false`), clearing the
-    cursor to `null` when the queue is empty or advancing to a fresh update ID
-    sequence when new updates arrive.
-  - Legacy v1 per-chat cursors are rejected (`INVALID_CURSOR`) without
-    migration, as are cursors whose installation `allowedUpdates`, bot ID, or
-    upstream environment changed.
-- **Structured errors & 409 conflicts:** `events/resolve` and `events/collect`
-  return closed v1 `error.data` classifications (`GET_UPDATES_CONFLICT`,
-  `AUTHENTICATION_FAILED`, `PERMISSION_DENIED`, `RATE_LIMITED`,
-  `UPSTREAM_UNAVAILABLE`, `IDENTITY_UNAVAILABLE`, `INVALID_ARGUMENTS`,
-  `INVALID_CURSOR`, `UNSUPPORTED_CONTRACT_VERSION`) without leaking tokens,
-  URLs, or raw upstream bodies. On HTTP 409 from an external consumer,
-  `events/collect` returns `GET_UPDATES_CONFLICT` with `scope: "host"`,
-  `retryable: true`, and `retryAfterMs: 2000` so the host applies
-  connection-level backoff and recovery. See
-  [the sanitized conflict fixture](test/fixtures/get-updates-conflict.json).
-- **Wake hints:** Verified `getMe().username` enables immediate wake hints for
-  `@` mentions in groups. Private chats are immediate; other updates are
-  windowed. Installation poll interval defaults to 2 seconds and can be tuned
-  via `TELEGRAM_POLL_INTERVAL_SECS` (1–60) or `TELEGRAM_POLL_INTERVAL_MS`
-  (0–60000); a full page returns `hasMore: true` and `nextPollMs: 0`.
+## Environment
+
+| Environment | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Required for `events/stream` and tools. Identifies one Bot per plugin instance. |
+| `TELEGRAM_API_BASE` | Optional trusted Bot API base URL (default `https://api.telegram.org`). |
+| `TELEGRAM_ALLOWED_UPDATES` | Optional installation-level upstream `allowed_updates` scope (JSON array or comma-separated Telegram update types; default `[]`, Telegram's default set). Fixed per instance; subscriptions can only narrow to a subset. |
+| `TELEGRAM_ATTACHMENT_DIR` | Optional existing absolute host-controlled directory for `send_document` and `download_file`. |
+| `TELEGRAM_LONG_POLL_TIMEOUT_SECS` | Optional `getUpdates` long-poll `timeout` in seconds (default `25`, range `0`–`50`). |
+| `TELEGRAM_GET_UPDATES_LIMIT` | Optional `getUpdates` batch limit (default `100`, range `1`–`100`). |
+| `TELEGRAM_LIVE_BUFFER_CAPACITY` | Optional in-process ring buffer size for same-epoch catch-up (default `512`, range `1`–`10000`). |
+| `TELEGRAM_STREAM_QUEUE_CAPACITY` | Optional per-stream outbound event queue bound (default `512`, range `1`–`10000`). |
+| `TELEGRAM_CURSOR_TTL_MS` | Optional in-process cursor expiration window in milliseconds (default `86400000` / 24h). |
+| `TELEGRAM_HEARTBEAT_MS` | Optional default push heartbeat interval in milliseconds (default `30000`, range `20`–`300000`). |
+| `TELEGRAM_BACKOFF_INITIAL_MS` | Optional initial retry backoff in milliseconds for 429/5xx/transient failures (default `500`, range `1`–`60000`). |
+| `TELEGRAM_BACKOFF_MAX_MS` | Optional maximum retry backoff in milliseconds (default `30000`, range `1`–`300000`). |
+| `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout in milliseconds (default `30000`, range `1`–`2147483647`) when stdout remains backpressured without `drain`. |
+
+## Multi-Bot Topology
+
+Run **one dedicated plugin instance per Bot** with its own injected
+`TELEGRAM_BOT_TOKEN`:
+
+```text
+Bot A -> 1 getUpdates long-poll loop -> plugin instance A -> 1 MCP stdio connection -> streams 1..N
+Bot B -> 1 getUpdates long-poll loop -> plugin instance B -> 1 MCP stdio connection -> streams 1..M
+```
+
+- Identity comes solely from verified `getMe` (`(environment, botId)`), never
+  from `botUsername` or tool/stream arguments.
+- Within one Bot instance, the first valid `events/stream` starts the single
+  `getUpdates` long-polling loop (at most one in-flight `getUpdates` request at
+  any time). Never run competing pollers or a Telegram webhook for the same Bot.
+- Cancelling the last active stream immediately aborts any in-flight
+  `getUpdates` request, ignores late responses, and stops polling; closing stdio
+  cleans up all streams, timers, and in-flight requests.
+
+## Inbound Events (Standard MCP Events Push, Best-Effort)
+
+`events/list` declares `telegram.bot.updates` with `delivery: ["push"]` only
+(without legacy `io.holon.consumption` metadata). Open subscriptions with
+standard `events/stream(name, arguments, cursor?, maxAgeMs?, heartbeatMs?)` and
+cancel them idempotently with `notifications/cancelled`:
+
+- **Installation scope vs. subscription filters:** `TELEGRAM_ALLOWED_UPDATES`
+  fixes the upstream `getUpdates` `allowed_updates` list. A subscription may
+  omit `allowedUpdates` (inheriting installation scope) or specify a subset;
+  requesting an update type outside `TELEGRAM_ALLOWED_UPDATES` is rejected with
+  `INVALID_ARGUMENTS` (`scope: "subscription"`, `retryable: false`) and never
+  rewrites upstream `allowed_updates`.
+- **Local fan-out & matching:** Each update is normalized once (`eventId`:
+  `telegram:<botId>:<updateId>`), deduplicated through a bounded seen set,
+  stored in a bounded ring buffer, and fanned out locally to every matching
+  stream (never consumed by a single stream). `chatId` and `chatIds` (1–128) are
+  mutually exclusive; updates missing required routing fields (such as `chatId`
+  for a chat-filtered stream) are not delivered. `botUsername` is not an
+  identity credential, and legacy `pollIntervalSecs` does not control collection.
+- **Notification order & routing:** Every stream receives
+  `notifications/events/active` first, followed by `notifications/events/event`
+  and periodic `notifications/events/heartbeat`, routed via
+  `_meta["io.modelcontextprotocol/subscriptionId"]` matching the original
+  `events/stream` request `id`. Existing payload fields, grouping
+  (`groupKey: "chat:<chatId>"`), and wake hints (`private` chats and verified
+  `@username` mentions -> `"immediate"`, others -> `"windowed"`) are preserved.
+- **Serialized writer & backpressure:** Ordinary RPC responses, terminal stream
+  errors, and stream notifications share one serialized line writer
+  (`src/writer.ts`) with `write() === false` / `drain` handling and round-robin
+  fairness across streams.
+
+### Reliability Changes & Confirmation Boundary (Best-Effort)
+
+Moving from host-driven Resolve/Collect to plugin-owned Push changes delivery
+semantics explicitly:
+
+- **No downstream commit wait:** A new loop starts without a negative offset.
+  For each ordered batch, the plugin advances the contiguous handled prefix:
+  once an update is buffered and queued to matching streams (or an overflowing
+  stream is terminated, or no stream matches), the next `getUpdates` sends
+  `offset = last_processed_update_id + 1`. A failing item mid-batch stops prefix
+  advancement without skipping past it. **The plugin does not wait for Holon
+  durable storage or Agent ACK** and adds no confirmation RPC, database, or
+  persistent queue.
+- **Unrecoverable loss window & duplicates:** **If the plugin or host crashes
+  after an offset has been confirmed to Telegram and before Holon durably
+  commits the event, those messages can be permanently lost.** Conversely, a
+  crash before Telegram confirms an offset can cause duplicates on restart. This
+  plugin provides **best-effort** delivery, **not** at-least-once delivery.
+  Upstream Telegram `offset` is not the subscription `cursor` and is never
+  rewound by a single subscription; Holon remains responsible for per-subscription
+  inbox ingestion, deduplication, and checkpoint commit.
+- **Cursor binding & recovery:** A stream opened with `cursor: null` receives
+  updates collected after its registration boundary. Each cursor binds
+  `(environment, botId, TELEGRAM_ALLOWED_UPDATES, eventName, canonicalFilter,
+  collectionEpoch, sequence, observedAtMs)`. Resuming within the same active
+  collection epoch and ring buffer window replays missed matching events up to
+  the registration boundary before switching to live updates (supporting optional
+  `maxAgeMs` truncation).
+- **409 conflicts & transient backoff:** On HTTP 409 from `getUpdates`, the
+  plugin stops polling immediately, never calls `deleteWebhook`, and terminates
+  active streams with `GET_UPDATES_CONFLICT` (`scope: "host"`, `retryable: true`,
+  `retryAfterMs: 2000`; see
+  [the sanitized conflict fixture](test/fixtures/get-updates-conflict.json)).
+  HTTP 429 (`Retry-After` / `parameters.retry_after`), 5xx, transport errors,
+  and unclassified `ok: false` responses use bounded backoff while keeping at
+  most one in-flight `getUpdates` request.
+
+### Structured Terminal Errors
+
+Stream rejections and active-stream terminations return one JSON-RPC error with
+the original `events/stream` request `id` and closed `error.data`
+(`schemaVersion: 1`, `code`, `scope`, `retryable`), with zero residual
+notifications afterward:
+
+| Condition | `code` / `scope` | `retryable` | Behavior |
+| --- | --- | --- | --- |
+| Malformed, ahead-of-sequence, cross-Bot, cross-scope, or filter-mismatched cursor | `INVALID_CURSOR` / `subscription` | `false` | Rejects the request without falling back to `cursor: null`. |
+| Process restart, reopen after last-stream stop, old epoch, TTL expiry, or out-of-window cursor | `CURSOR_EXPIRED` / `stream` | `false` | Rejects the cursor without silently skipping gaps. |
+| Single-stream outbound queue overflow | `CURSOR_EXPIRED` / `subscription` | `false` | Terminates only the overflowing stream; sibling streams and the shared loop continue. |
+| Competing `getUpdates` consumer (HTTP 409) | `GET_UPDATES_CONFLICT` / `host` | `true` | Stops polling immediately without deleting webhooks; terminates active streams. |
+| Invalid token / HTTP 401 or HTTP 403 | `AUTHENTICATION_FAILED` or `PERMISSION_DENIED` / `host` | `false` | Stops polling and terminates active streams without leaking secrets. |
+
+### Version Isolation & Cutover Boundary
+
+- This Push version registers **only** standard `events/list` (`delivery: ["push"]`),
+  `events/stream`, and `notifications/cancelled` alongside the existing tools.
+  Legacy `events/resolve`, `events/collect`, `events/poll`, and non-standard
+  `events/push` are not registered (`-32601 Method not found.`).
+- Host exclusivity, migration, and cross-repository integration are tracked in
+  `holon-run/holon#5579`. During transition, isolate Resolve/Collect vs. Push
+  installations strictly by plugin version; **never dual-read** the same Bot
+  token from two versions or competing consumers simultaneously.
 
 ## Tools
 
@@ -114,5 +200,20 @@ component. Tool errors and download results report the resolved directory path.
 The plugin rejects host paths outside this directory and never reports the bot
 token in an error.
 
-`npm run test --workspace @holon-run/agentinbox-plugin-telegram` covers the
-wire contract and a loopback mock Bot API; no actual bot token is needed.
+## Verification
+
+Run inside `plugins/telegram-mcp` (no live bot token required):
+
+```sh
+npm run build
+npm test
+```
+
+The unit and built-process stdio suites (`test/server.test.ts`,
+`test/push_stdio.test.ts`, `test/poll-conflict-stdio.test.ts`) verify the Push
+wire contract, 10-stream shared long-polling, multi-Bot isolation, cross-filtering,
+scope enforcement, deduplication, independent cancellation, slow-stream overflow,
+last-stream abort, 409 stop without `deleteWebhook`, 429/5xx bounded backoff,
+contiguous offset progression, same-epoch catch-up, invalid/expired cursors, the
+best-effort unrecoverable crash window, and all message/file tools against a
+loopback mock Bot API.

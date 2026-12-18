@@ -5,9 +5,10 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { EVENT_NAME } from "../src/events";
 import conflictFixture from "./fixtures/get-updates-conflict.json";
 
-test("built Telegram MCP classifies exclusive events/collect conflicts and auth errors over stdio", { timeout: 20_000 }, async (t) => {
+test("built Telegram MCP classifies Push 409 conflicts, 401 auth errors, and redacts secrets over stdio", { timeout: 20_000 }, async (t) => {
   const token = "123456:fake-stdio-test-token";
   const upstreamOnly = "private mock upstream description";
   const envelope = (id: number) => JSON.stringify({
@@ -18,10 +19,9 @@ test("built Telegram MCP classifies exclusive events/collect conflicts and auth 
   const getUpdatesResponses: Array<{ status: number; body?: string }> = [
     { status: 200, body: envelope(20) },
     { status: 409 },
+    { status: 200, body: JSON.stringify({ ok: false, error_code: 409, description: upstreamOnly }) },
     { status: 200, body: envelope(21) },
     { status: 401 },
-    { status: 200, body: JSON.stringify({ ok: false, error_code: 409, description: upstreamOnly }) },
-    { status: 200 },
   ];
   const requests: Array<{ method: string; url: string | undefined; body: string }> = [];
   let getUpdatesIdx = 0;
@@ -54,76 +54,71 @@ test("built Telegram MCP classifies exclusive events/collect conflicts and auth 
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}/upstream`;
   const child = spawn(process.execPath, [join(__dirname, "../dist/src/server.js")], {
-    env: { ...process.env, TELEGRAM_API_BASE: base, TELEGRAM_BOT_TOKEN: token },
+    env: {
+      ...process.env,
+      TELEGRAM_API_BASE: base,
+      TELEGRAM_BOT_TOKEN: token,
+      TELEGRAM_ALLOWED_UPDATES: '["message"]',
+      TELEGRAM_BACKOFF_INITIAL_MS: "10",
+      TELEGRAM_BACKOFF_MAX_MS: "20",
+      TELEGRAM_LONG_POLL_TIMEOUT_SECS: "5",
+    },
   });
   const stdout = createInterface({ input: child.stdout, crlfDelay: Infinity });
   t.after(() => { stdout.close(); child.kill(); });
   const lines = stdout[Symbol.asyncIterator]();
-  const rpc = async (id: number, method: string, params: Record<string, unknown>) => {
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+
+  const nextFrame = async () => {
     const line = await lines.next();
-    assert.ok(!line.done, `server exited before answering request ${id}`);
+    assert.ok(!line.done, "server exited unexpectedly");
     for (const secret of [token, base, "/upstream", upstreamOnly]) {
-      assert.ok(!line.value.includes(secret), "response must not include upstream request or body data");
+      assert.ok(!line.value.includes(secret), "frame must not include upstream request or body data");
     }
-    const reply = JSON.parse(line.value);
-    assert.equal(reply.jsonrpc, "2.0");
-    assert.equal(reply.id, id);
-    return reply;
+    return JSON.parse(line.value) as Record<string, any>;
   };
-  const collect = (id: number, cursor: string | null) => rpc(id, "events/collect", {
-    schemaVersion: 1,
-    streamId: "updates",
-    intakeArguments: { allowedUpdates: ["message"] },
-    cursor,
-    maxEvents: 2,
-  });
 
-  const first = await collect(1, null);
-  assert.equal(first.error, undefined);
-  assert.deepEqual(first.result.events.map((event: { sourceEventId: string }) => event.sourceEventId), ["telegram:123456:20"]);
-  const cursor = first.result.cursor;
-  assert.equal(typeof cursor, "string");
-  assert.deepEqual(requests.map((r) => r.method), ["getMe", "getUpdates"]);
-
-  // Immediate structured 409 conflict on events/collect so the host owns connection-level backoff.
-  assert.deepEqual(await collect(2, cursor), conflictFixture);
+  // Stream id=2 receives active, update 20, then HTTP 409 terminal error matching fixture.
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "events/stream", params: { name: EVENT_NAME, arguments: {} } })}\n`);
+  const active1 = await nextFrame();
+  assert.equal(active1.method, "notifications/events/active");
+  const evt20 = await nextFrame();
+  assert.equal(evt20.method, "notifications/events/event");
+  assert.equal(evt20.params.eventId, "telegram:123456:20");
+  const conflict = await nextFrame();
+  assert.deepEqual(conflict, conflictFixture);
   assert.equal(getUpdatesIdx, 2);
 
-  // Next collect with the same committed cursor recovers cleanly.
-  const recovered = await collect(3, cursor);
-  assert.equal(recovered.error, undefined);
-  assert.deepEqual(recovered.result.events.map((event: { sourceEventId: string }) => event.sourceEventId), ["telegram:123456:21"]);
-  assert.equal(typeof recovered.result.cursor, "string");
-  assert.notEqual(recovered.result.cursor, cursor);
-  assert.equal(getUpdatesIdx, 3);
-
-  // HTTP 401 -> structured AUTHENTICATION_FAILED.
-  const unauth = await collect(4, recovered.result.cursor);
-  assert.deepEqual(unauth.error, {
-    code: -32000,
-    message: "Telegram getUpdates failed (HTTP 401).",
-    data: { schemaVersion: 1, code: "AUTHENTICATION_FAILED", scope: "host", retryable: false },
+  // Reopen stream id=3: HTTP 200 ok:false (error_code 409) backs off instead of 409 conflict,
+  // recovers update 21, then HTTP 401 terminates with AUTHENTICATION_FAILED.
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "events/stream", params: { name: EVENT_NAME, arguments: {} } })}\n`);
+  const active2 = await nextFrame();
+  assert.equal(active2.method, "notifications/events/active");
+  const evt21 = await nextFrame();
+  assert.equal(evt21.method, "notifications/events/event");
+  assert.equal(evt21.params.eventId, "telegram:123456:21");
+  const unauth = await nextFrame();
+  assert.deepEqual(unauth, {
+    jsonrpc: "2.0",
+    id: 3,
+    error: {
+      code: -32000,
+      message: "Telegram getUpdates failed (HTTP 401).",
+      data: { schemaVersion: 1, code: "AUTHENTICATION_FAILED", scope: "host", retryable: false },
+    },
   });
 
-  // HTTP 200 ok:false (even with error_code 409) and invalid JSON MUST NOT be classified as GET_UPDATES_CONFLICT.
-  for (const [id, message] of [
-    [5, "Telegram getUpdates was rejected."],
-    [6, "Telegram getUpdates returned invalid JSON."],
-  ] as const) {
-    const reply = await collect(id, recovered.result.cursor);
-    assert.equal(reply.result, undefined);
-    assert.deepEqual(reply.error, { code: -32000, message });
-  }
-
-  const sent = await rpc(7, "tools/call", { name: "send_message", arguments: { chatId: 42, text: "test" } });
-  assert.equal(sent.error, undefined);
+  // send_message tool error never leaks token or upstream body.
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "send_message", arguments: { chatId: 42, text: "test" } } })}\n`);
+  const sent = await nextFrame();
+  assert.equal(sent.id, 7);
   assert.deepEqual(sent.result, { isError: true, content: [{ type: "text", text: "Telegram sendMessage failed (HTTP 409)." }] });
 
+  // Never called deleteWebhook; every getUpdates carried installation allowed_updates.
+  assert.equal(requests.some((r) => r.method === "deleteWebhook"), false);
   const updateReqs = requests.filter((r) => r.method === "getUpdates");
   assert.equal(updateReqs.length, getUpdatesResponses.length);
-  for (const [index, request] of updateReqs.entries()) {
-    const offset = index === 0 ? {} : { offset: index < 3 ? 21 : 22 };
-    assert.deepEqual(JSON.parse(request.body), { ...offset, limit: 2, timeout: 0, allowed_updates: ["message"] });
+  assert.deepEqual(updateReqs.map((r) => JSON.parse(r.body).offset), [undefined, 21, undefined, undefined, 22]);
+  for (const r of updateReqs) {
+    assert.deepEqual(JSON.parse(r.body).allowed_updates, ["message"]);
   }
 });

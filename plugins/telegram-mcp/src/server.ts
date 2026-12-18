@@ -14,22 +14,47 @@ import {
 } from "./bot_api";
 import { AttachmentError, InvalidParams, StructuredRpcError, type StructuredErrorData } from "./errors";
 import {
-  collectEvents,
+  assertAllowedUpdatesWithinScope,
+  bindSubscription,
   DEFAULT_CONFLICT_RETRY_AFTER_MS,
   EVENT_DESCRIPTOR,
-  EVENT_NAME,
-  pollEvents,
-  resolveEvent,
+  parseEnvAllowedUpdates,
+  parseStreamRequest,
+  requestIdKey,
+  TelegramEvents,
+  type StreamRequestId,
+  type TelegramEventsOptions,
 } from "./events";
 import { AttachmentStore } from "./files";
 import { callTool, TOOL_BY_NAME, TOOLS, type ToolName } from "./tools";
+import {
+  DirectFrameDispatcher,
+  FairStdioWriter,
+  MAX_DRAIN_TIMEOUT_MS,
+  MIN_DRAIN_TIMEOUT_MS,
+  type FairStdioWriterOptions,
+  type FrameDispatcher,
+} from "./writer";
 
 const VERSION = "2026-07-28";
 const LEGACY_VERSION = "2025-11-25";
+const jsonrpc = "2.0";
 const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
 const serverInfo = { name: "agentinbox-telegram-mcp", version: "0.1.0" };
 // Modern discovery carries server identity in `_meta`; `initialize` keeps the top-level field.
 const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
+
+export interface ServerRuntimeOptions {
+  dispatcher?: FrameDispatcher;
+  onStreamFrame?: (frame: RecordValue) => void;
+}
+
+export interface RunStdioOptions {
+  apiFactory?: () => TelegramBotApi;
+  filesFactory?: () => AttachmentStore;
+  eventOptions?: TelegramEventsOptions;
+  writerOptions?: Omit<FairStdioWriterOptions, "onFailure">;
+}
 
 function errorText(error: unknown): string {
   // Only trusted, constant messages and HTTP status codes get propagated.
@@ -41,8 +66,7 @@ function errorText(error: unknown): string {
     : "Internal Telegram plugin error.";
 }
 
-function classifyExclusiveError(
-  method: "events/resolve" | "events/collect",
+function classifyStreamError(
   error: unknown,
 ): { code: number; message: string; data?: StructuredErrorData } {
   if (error instanceof StructuredRpcError) {
@@ -55,7 +79,7 @@ function classifyExclusiveError(
       data: {
         schemaVersion: 1,
         code: "INVALID_ARGUMENTS",
-        scope: method === "events/resolve" ? "subscription" : "stream",
+        scope: "subscription",
         retryable: false,
       },
     };
@@ -169,64 +193,154 @@ function classifyExclusiveError(
   return { code: -32603, message: "Internal Telegram plugin error." };
 }
 
-interface RpcResponse {
+function isStreamRequestId(value: unknown): value is StreamRequestId {
+  return typeof value === "string" || (typeof value === "number" && Number.isFinite(value));
+}
+
+export function parseDrainTimeoutMs(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env.TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS?.trim();
+  if (!raw) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new StructuredRpcError(
+      -32602,
+      `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS must be an integer between ${MIN_DRAIN_TIMEOUT_MS} and ${MAX_DRAIN_TIMEOUT_MS}.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_DRAIN_TIMEOUT_MS || parsed > MAX_DRAIN_TIMEOUT_MS) {
+    throw new StructuredRpcError(
+      -32602,
+      `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS must be an integer between ${MIN_DRAIN_TIMEOUT_MS} and ${MAX_DRAIN_TIMEOUT_MS}.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  return parsed;
+}
+
+export type RpcResponse = {
   jsonrpc: "2.0";
   id: string | number | null;
   result?: unknown;
   error?: { code: number; message: string; data?: RecordValue };
-}
-
-export interface PollCoordinator {
-  /** Runs one poll per bot scope at a time, even if a caller stops waiting for its result. */
-  enqueue<T>(scope: string, task: () => Promise<T>): Promise<T>;
-}
-
-export function createPollCoordinator(): PollCoordinator {
-  const tails = new Map<string, Promise<void>>();
-  return {
-    enqueue<T>(scope: string, task: () => Promise<T>): Promise<T> {
-      const run = (tails.get(scope) ?? Promise.resolve()).then(task);
-      const tail = run.then(() => undefined, () => undefined);
-      tails.set(scope, tail);
-      void tail.then(() => {
-        if (tails.get(scope) === tail) tails.delete(scope);
-      });
-      return run;
-    },
-  };
-}
-
-// A replacement server in this process must wait for the old server's poll to drain.
-const processPollCoordinator = createPollCoordinator();
+};
 
 export function createServer(
   apiFactory = () => new TelegramBotApi(),
-  now = Date.now,
-  coordinator: PollCoordinator = processPollCoordinator,
   filesFactory = () => new AttachmentStore(),
+  eventOptions: TelegramEventsOptions = {},
+  runtimeOptions: ServerRuntimeOptions = {},
 ) {
-  // Per-server cache of verified bot identity for `events/collect` so each long-lived
-  // Source Host connection verifies `getMe` once rather than on every collect cycle.
-  const verifiedIdentities = new Map<string, VerifiedBotIdentity>();
+  const dispatcher = runtimeOptions.dispatcher ?? new DirectFrameDispatcher(runtimeOptions.onStreamFrame);
+  const openingStreams = new Map<string, { cancelled: boolean }>();
+  let client: TelegramBotApi | undefined;
+  let events: TelegramEvents | undefined;
+  let verifiedIdentity: VerifiedBotIdentity | undefined;
+  let verifyingIdentity: Promise<VerifiedBotIdentity> | undefined;
+  let verifyingAbort: AbortController | undefined;
+  let streamsClosed = false;
+  let serverClosed = false;
 
-  async function ensureVerifiedIdentity(api: TelegramBotApi): Promise<VerifiedBotIdentity> {
-    const cached = verifiedIdentities.get(api.authScope);
-    if (cached) return cached;
-    const verified = await api.getMe();
-    verifiedIdentities.set(api.authScope, verified);
-    return verified;
+  const api = () => (client ??= apiFactory());
+
+  function abortPendingIdentityVerification(): void {
+    if (!verifyingAbort) return;
+    const controller = verifyingAbort;
+    verifyingAbort = undefined;
+    verifyingIdentity = undefined;
+    controller.abort();
   }
 
-  return async (value: unknown): Promise<RpcResponse | null> => {
+  async function ensureVerifiedIdentity(botApi: TelegramBotApi): Promise<VerifiedBotIdentity> {
+    if (verifiedIdentity) return verifiedIdentity;
+    if (!verifyingIdentity) {
+      const controller = new AbortController();
+      verifyingAbort = controller;
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(new BotApiTransportError("Telegram identity verification aborted."));
+          return;
+        }
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(new BotApiTransportError("Telegram identity verification aborted.")),
+          { once: true },
+        );
+      });
+      const lookup = Promise.race([botApi.getMe(controller.signal), abortPromise]).then(
+        (identity) => {
+          verifiedIdentity = identity;
+          if (verifyingIdentity === lookup) {
+            verifyingIdentity = undefined;
+            verifyingAbort = undefined;
+          }
+          return identity;
+        },
+        (error) => {
+          if (verifyingIdentity === lookup) {
+            verifyingIdentity = undefined;
+            verifyingAbort = undefined;
+          }
+          throw error;
+        },
+      );
+      // Avoid unhandled rejection if all callers cancel before the race settles.
+      lookup.catch(() => undefined);
+      verifyingIdentity = lookup;
+    }
+    return verifyingIdentity;
+  }
+
+  function ensureEvents(botApi: TelegramBotApi, installAllowedUpdates: string[]): TelegramEvents {
+    return (events ??= new TelegramEvents(botApi, dispatcher, installAllowedUpdates, botApi.env, eventOptions));
+  }
+
+  function cancelStreamById(targetId: StreamRequestId): void {
+    const key = requestIdKey(targetId);
+    const opening = openingStreams.get(key);
+    if (opening) {
+      opening.cancelled = true;
+      openingStreams.delete(key);
+      if (openingStreams.size === 0 && !verifiedIdentity) {
+        abortPendingIdentityVerification();
+      }
+    }
+    events?.cancelStream(targetId);
+  }
+
+  function closeStreams(): void {
+    streamsClosed = true;
+    for (const opening of openingStreams.values()) {
+      opening.cancelled = true;
+    }
+    openingStreams.clear();
+    abortPendingIdentityVerification();
+    events?.close();
+  }
+
+  async function handle(value: unknown): Promise<RpcResponse | null> {
     const request = record(value);
     const id = request?.id;
     const validId =
-      id === undefined || id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
-    const jsonrpc = "2.0";
+      id === undefined || id === null || isStreamRequestId(id);
     if (!request || request.jsonrpc !== jsonrpc || typeof request.method !== "string" || !validId) {
       return { jsonrpc, id: null, error: { code: -32600, message: "Invalid JSON-RPC request." } };
     }
-    if (id === undefined) return null;
+
+    if (id === undefined) {
+      if (request.method === "notifications/cancelled") {
+        const cancelParams = record(request.params);
+        if (cancelParams && isStreamRequestId(cancelParams.requestId)) {
+          cancelStreamById(cancelParams.requestId);
+        }
+      }
+      return null;
+    }
+
     const params = record(request.params);
     const ok = (result: unknown): RpcResponse => ({ jsonrpc, id, result });
     const fail = (code: number, message: string, data?: RecordValue | StructuredErrorData): RpcResponse => ({
@@ -234,6 +348,7 @@ export function createServer(
       id,
       error: { code, message, ...(data === undefined ? {} : { data: data as RecordValue }) },
     });
+
     try {
       if (request.params !== undefined && !params) throw new InvalidParams("params must be an object.");
       switch (request.method) {
@@ -249,46 +364,62 @@ export function createServer(
           return ok({});
         case "events/list":
           return ok({ resultType: "complete", events: [EVENT_DESCRIPTOR] });
-        case "events/resolve": {
-          const resolveParams = params ?? {};
-          if (typeof resolveParams.schemaVersion !== "number" || resolveParams.schemaVersion !== 1) {
+        case "events/stream": {
+          if (!isStreamRequestId(id)) {
             throw new StructuredRpcError(
               -32602,
-              "Unsupported exclusive event contract version.",
-              "UNSUPPORTED_CONTRACT_VERSION",
+              "events/stream requires a non-null request id.",
+              "INVALID_ARGUMENTS",
               "protocol",
               false,
             );
           }
-          const api = apiFactory();
-          const { result, identity } = await resolveEvent(api, resolveParams);
-          verifiedIdentities.set(api.authScope, identity);
-          return ok(result);
-        }
-        case "events/collect": {
-          const collectParams = params ?? {};
-          if (typeof collectParams.schemaVersion !== "number" || collectParams.schemaVersion !== 1) {
+          if (streamsClosed || serverClosed || !dispatcher.isHealthy()) {
+            throw new StructuredRpcError(
+              -32000,
+              "Telegram event server is closed.",
+              "UPSTREAM_UNAVAILABLE",
+              "host",
+              true,
+            );
+          }
+          const key = requestIdKey(id);
+          if (openingStreams.has(key) || events?.hasStream(id)) {
             throw new StructuredRpcError(
               -32602,
-              "Unsupported exclusive event contract version.",
-              "UNSUPPORTED_CONTRACT_VERSION",
+              "Duplicate active events/stream request id.",
+              "INVALID_ARGUMENTS",
               "protocol",
               false,
             );
           }
-          const api = apiFactory();
-          return ok(
-            await coordinator.enqueue(api.scope, async () => {
-              const identity = await ensureVerifiedIdentity(api);
-              return collectEvents(api, collectParams, identity, now());
-            }),
-          );
-        }
-        case "events/poll": {
-          if (typeof params?.name !== "string") throw new InvalidParams("events/poll requires params.name.");
-          if (params.name !== EVENT_NAME) return fail(-32023, "Unknown Telegram event.", { kind: "event" });
-          const api = apiFactory();
-          return ok(await coordinator.enqueue(api.scope, () => pollEvents(api, params, now())));
+          const parsed = parseStreamRequest(params ?? {});
+          const opening = { cancelled: false };
+          openingStreams.set(key, opening);
+          try {
+            const botApi = api();
+            const installAllowedUpdates = parseEnvAllowedUpdates(botApi.env);
+            assertAllowedUpdatesWithinScope(parsed.allowedUpdates, installAllowedUpdates);
+            const identity = await ensureVerifiedIdentity(botApi);
+            if (opening.cancelled || streamsClosed || serverClosed || !dispatcher.isHealthy()) {
+              return null;
+            }
+            const bound = bindSubscription(parsed, identity, botApi.environment, installAllowedUpdates);
+            ensureEvents(botApi, installAllowedUpdates).openStream(id, bound, identity);
+            return null;
+          } catch (error) {
+            if (opening.cancelled || streamsClosed || serverClosed || !dispatcher.isHealthy()) {
+              return null;
+            }
+            throw error;
+          } finally {
+            if (openingStreams.get(key) === opening) {
+              openingStreams.delete(key);
+            }
+            if (openingStreams.size === 0 && !verifiedIdentity) {
+              abortPendingIdentityVerification();
+            }
+          }
         }
         case "tools/list":
           return ok({ tools: TOOLS });
@@ -299,7 +430,7 @@ export function createServer(
           try {
             const args = record(params.arguments);
             if (!args) throw new InvalidParams("Telegram tool requires arguments.");
-            const result = await callTool(params.name as ToolName, args, apiFactory(), filesFactory());
+            const result = await callTool(params.name as ToolName, args, api(), filesFactory());
             return ok({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
           } catch (error) {
             return ok({ isError: true, content: [{ type: "text", text: errorText(error) }] });
@@ -308,18 +439,9 @@ export function createServer(
           return fail(-32601, "Method not found.");
       }
     } catch (error) {
-      if (request.method === "events/resolve" || request.method === "events/collect") {
-        const classified = classifyExclusiveError(request.method, error);
+      if (request.method === "events/stream") {
+        const classified = classifyStreamError(error);
         return fail(classified.code, classified.message, classified.data);
-      }
-      if (request.method === "events/poll" && error instanceof GetUpdatesConflictError) {
-        return fail(-32000, errorText(error), {
-          schemaVersion: 1,
-          code: "GET_UPDATES_CONFLICT",
-          scope: "host",
-          retryable: true,
-          retryAfterMs: DEFAULT_CONFLICT_RETRY_AFTER_MS,
-        });
       }
       if (error instanceof StructuredRpcError) {
         return fail(error.rpcCode, error.message, error.data);
@@ -329,41 +451,75 @@ export function createServer(
         errorText(error),
       );
     }
+  }
+
+  return {
+    handle,
+    diagnostics: () => events?.diagnostics() ?? null,
+    closeStreams,
+    close: () => {
+      if (serverClosed) return;
+      serverClosed = true;
+      closeStreams();
+    },
   };
 }
 
-export async function runStdio(input: NodeJS.ReadableStream, output: NodeJS.WritableStream) {
-  const handle = createServer();
-  const pending = new Set<Promise<void>>();
-  // A closed client surfaces an asynchronous EPIPE 'error' on the writable, which no promise
-  // `.catch` can observe. Swallow it here so a dying client ends this process with code 0.
+export async function runStdio(
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream,
+  options: RunStdioOptions = {},
+) {
   let closed = false;
-  const onOutputError = () => { closed = true; };
-  output.on?.("error", onOutputError);
-  function write(response: unknown) {
-    if (response === null || closed) return;
-    try {
-      output.write(`${JSON.stringify(response)}\n`);
-    } catch {
+  let listener: ReturnType<typeof createInterface> | undefined;
+  let server: ReturnType<typeof createServer> | undefined;
+
+  const envDrainTimeout = parseDrainTimeoutMs(process.env);
+  const writer = new FairStdioWriter(output, {
+    ...(envDrainTimeout === undefined ? {} : { drainTimeoutMs: envDrainTimeout }),
+    ...options.writerOptions,
+    onFailure: () => {
       closed = true;
-    }
-  }
-  const listener = createInterface({ input, crlfDelay: Infinity });
+      server?.close();
+      listener?.close();
+    },
+  });
+
+  server = createServer(
+    options.apiFactory ?? (() => new TelegramBotApi()),
+    options.filesFactory ?? (() => new AttachmentStore()),
+    options.eventOptions ?? {},
+    { dispatcher: writer },
+  );
+
+  const pending = new Set<Promise<void>>();
+  listener = createInterface({ input, crlfDelay: Infinity });
   listener.on("line", (line) => {
     if (closed || !line.trim()) return;
     let value: unknown;
     try {
       value = JSON.parse(line);
     } catch {
-      write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON." } });
+      writer.sendControl({ jsonrpc, id: null, error: { code: -32700, message: "Invalid JSON." } });
       return;
     }
-    const task = handle(value).then(write).catch(() => undefined).finally(() => pending.delete(task));
+    const task = server!
+      .handle(value)
+      .then((response) => {
+        if (response !== null && !closed) {
+          writer.sendControl(response);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => pending.delete(task));
     pending.add(task);
   });
-  await new Promise<void>((resolve) => listener.once("close", resolve));
+
+  await new Promise<void>((complete) => listener!.once("close", complete));
+  server.closeStreams();
   await Promise.all(pending);
-  output.off?.("error", onOutputError);
+  await writer.flushAndClose();
+  server.close();
 }
 
 if (require.main === module) {
