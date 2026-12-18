@@ -37,6 +37,7 @@ export interface Route {
 export interface FakeTransport {
   api: NtfyApi;
   requests: Array<{ url: URL; init: RequestInit }>;
+  fetchImpl: typeof fetch;
 }
 
 export function transport(routes: Route[], options: { token?: string; base?: URL } = {}): FakeTransport {
@@ -53,6 +54,7 @@ export function transport(routes: Route[], options: { token?: string; base?: URL
   return {
     api: new NtfyApi({ base: options.base ?? new URL("https://ntfy.test"), token: options.token, fetchImpl }),
     requests,
+    fetchImpl,
   };
 }
 

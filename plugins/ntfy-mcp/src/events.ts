@@ -149,6 +149,9 @@ export async function pollNtfyEvents(
   const since = initial
     ? (initialFetchLimit === 0 ? "latest" : "all")
     : previous.anchor.id ?? String(previous.anchor.time);
+  // The raw history read may be shared with equivalent polls; everything below
+  // (filters, paging, deduplication, cursor progress) is per request. The
+  // shared cache runs on the wall clock; `now` only timestamps events.
   const replay = await api.poll(topic, since);
   const ordered = replay.messages
     .filter((message) => message.event === "message" || message.event === "message_delete" || message.event === "message_clear")
