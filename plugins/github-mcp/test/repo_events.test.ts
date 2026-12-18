@@ -11,6 +11,20 @@ function pullsRoute(pulls: Array<Record<string, unknown>>) {
 }
 
 test("first poll with no cursor establishes the baseline without replaying history", async () => {
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("100"), repoEvent("101")]) },
+    pullsRoute([]),
+  ]);
+  const outcome = await pollRepoEvents(api, { repo: REPO }, null, {});
+  assert.deepEqual(outcome.events, []);
+  assert.equal(outcome.hasMore, false);
+  assert.equal(outcome.nextPollMs, 30000);
+  const state = decodeCursorJson(outcome.cursor);
+  assert.equal(state.kind, "repo.events");
+  assert.equal(state.v, 2);
+  assert.deepEqual(state.seenEventIds, ["100", "101"]);
+  assert.ok(typeof state.pullsWatermark === "string");
+});
 
 test("#376: a cursor scoped to different arguments fails closed with wrong_scope", async () => {
   const api = createFakeApi([
@@ -46,20 +60,6 @@ test("#376: a legacy cursor from another repo falls back to a fresh activation, 
   assert.deepEqual(state.seenEventIds, ["100"]);
   assert.deepEqual(state.seenPrOpened, []);
   assert.equal(state.repo, REPO);
-});
-  const api = createFakeApi([
-    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("100"), repoEvent("101")]) },
-    pullsRoute([]),
-  ]);
-  const outcome = await pollRepoEvents(api, { repo: REPO }, null, {});
-  assert.deepEqual(outcome.events, []);
-  assert.equal(outcome.hasMore, false);
-  assert.equal(outcome.nextPollMs, 30000);
-  const state = decodeCursorJson(outcome.cursor);
-  assert.equal(state.kind, "repo.events");
-  assert.equal(state.v, 2);
-  assert.deepEqual(state.seenEventIds, ["100", "101"]);
-  assert.ok(typeof state.pullsWatermark === "string");
 });
 
 test("subsequent polls emit new events oldest-first with inbox hints", async () => {
