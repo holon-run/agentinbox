@@ -24,6 +24,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "pretest": "npm run build",
     "test": "node --require ts-node/register --test --test-force-exit test/*.test.ts"
   },
   "devDependencies": {

@@ -1,7 +1,7 @@
 // Separate transports (including test doubles) cannot share upstream responses.
-const READ_TTL_MS = 1_000;
-const MAX_CACHE_ENTRIES = 128;
-const MAX_CACHE_BYTES = 16 * 1024 * 1024;
+export const READ_TTL_MS = 1_000;
+export const MAX_CACHE_ENTRIES = 128;
+export const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_BACKOFF_MS = 60_000;
 
 const coordinators = new WeakMap<typeof fetch, GithubRequests>();
@@ -76,8 +76,11 @@ class GithubRequests {
     let pending = this.inFlight.get(key);
     if (!pending) {
       pending = load().then((read) => {
-        const age = now() - startedAt;
+        const completedAt = now();
+        const age = completedAt - startedAt;
         if (age >= 0 && age < READ_TTL_MS && read.bytes !== null && read.bytes <= MAX_CACHE_BYTES) {
+          this.evictExpired(completedAt);
+          this.evict(key);
           while (this.cache.size >= MAX_CACHE_ENTRIES || this.cacheBytes + read.bytes > MAX_CACHE_BYTES) {
             this.evict(this.cache.keys().next().value!);
           }
@@ -90,6 +93,14 @@ class GithubRequests {
     }
     // Never hand the same mutable object to two subscription processors.
     return structuredClone((await pending).body);
+  }
+
+  private evictExpired(currentNow: number): void {
+    for (const [key, entry] of this.cache) {
+      if (currentNow < entry.startedAt || currentNow - entry.startedAt >= READ_TTL_MS) {
+        this.evict(key);
+      }
+    }
   }
 
   private evict(key: string): void {

@@ -146,11 +146,73 @@ JSON-RPC error `-32001`; retry with the same cursor (after any supplied
 
 Polls in one plugin process coalesce identical in-flight GitHub GETs and
 reuse successful responses for up to one second from the start of the
-upstream request (bounded cache). Reads are keyed by API base URL, exact
-credential (or anonymous access), repository, endpoint, query, and page. PR
-detail reads share only for the same PR. Subscription filters, event limits,
-cursors, and terminal state are independent. Explicit rereads used to hydrate
-incomplete events and tool calls bypass the cache.
+upstream request (`READ_TTL_MS = 1000`, bounded to `128` entries and `16 MiB`
+estimated JSON text retention). Reads are keyed by a SHA-256 digest of
+`[baseUrl, token || null]` plus the exact REST path and query string
+(repository, endpoint, query parameters, and page). PR detail reads share only
+for the same PR. Subscription filters, cursors, `maxEvents` / `maxAgeMs`
+limits, and terminal state remain completely independent per poll request; the
+plugin shares only equivalent upstream reads, never poll results or
+subscription progress.
+
+Key boundaries and exceptions:
+
+- **Equivalent GET matching only**: polls that change any upstream query
+  parameter (such as `perPage`, `page`, PR `number`, `since`, `head_sha`,
+  single `branch`/`event`, or `lookbackHours`) issue separate upstream GETs.
+- **`github.repo.ci_runs` rolling `createdSince`**: `ci_runs` computes
+  `created=>=<ISO-second>` at 1-second resolution from the lookback window.
+  Polls in the same wall-clock second with identical upstream query parameters
+  share one GET; polls that cross a second boundary (even `< 1s` apart) have
+  different `created` query strings and intentionally perform separate GETs
+  rather than stripping the time parameter.
+- **No caching of failures or malformed bodies**: HTTP errors (4xx/5xx),
+  transport failures, HTTP 204 on GET, invalid JSON, and unexpected JSON shapes
+  are rejected before cache insertion and never turned into cached empty pages.
+- **Cache bypasses**: explicit rereads used to hydrate incomplete events
+  (`fresh: true`), `tools/call` `get_pull_request`, and all write tools
+  (`add_comment`, `reply_to_review_comment`, `update_issue_state`,
+  `merge_pull_request`) bypass the read cache and never coalesce.
+- **Cache loss is transparent**: dropping the in-memory cache (for example on
+  plugin restart) only increases upstream GET counts; each subscription resumes
+  from its opaque host cursor within the documented replay windows above.
+
+### Offline poll-sharing verification (#378)
+
+The standalone plugin includes built-process stdio tests against an offline
+countable mock GitHub HTTP server (no production credentials, no live GitHub
+calls):
+
+```sh
+npm run build --workspace plugins/github-mcp
+npm test --workspace plugins/github-mcp
+npm pack --workspace plugins/github-mcp --dry-run
+```
+
+To run only the built-process stdio verification and controlled-clock cache
+unit tests:
+
+```sh
+npm run build --workspace plugins/github-mcp
+node --require ts-node/register --test --test-force-exit \
+  plugins/github-mcp/test/github_requests.test.ts \
+  plugins/github-mcp/test/poll_sharing_stdio.test.ts
+```
+
+Observed sanitized counts from the built `dist/src/server.js` stdio test suite:
+
+| Scenario (cold plugin process, offline mock API) | Independent `events/poll` RPCs | Distinct responses | Upstream GETs | Notes |
+| --- | --- | --- | --- | --- |
+| `github.repo.events` single-page concurrent (first GET held) | 10 (`conc-1`..`conc-10`) | 10 | 1 | Post-expiry (`> 1s`) poll triggers GET #2 and reads injected event |
+| `github.repo.events` single-page staggered (`< 1s` TTL) | 10 (`stag-1`..`stag-10`) | 10 | 1 | Post-expiry (`> 1s`) poll triggers GET #2 and reads injected event |
+| `github.repo.ci_runs` same-second concurrent & staggered | 10 + 10 (two cold runs) | 10 + 10 | 1 + 1 | Identical `created=>=<sec>` query inside the same wall-clock second |
+| `github.repo.ci_runs` cross-second staggered (`< 900ms` apart) | 2 (`ci-cross-1..2`) | 2 | 2 | `created` rolled by 1 second; distinct upstream queries are not conflated |
+| All 4 planes multi-endpoint & multi-page in one process | 16 (4 per plane) | 16 | 8 (1 per unique GET) | `/events` p1 & p2 (2), `/pulls` (1), `/pulls/55` (1), `/actions/runs` head_sha (1), repo runs (1), `ci_runs` p1 & p2 (2) |
+| Independent continuation (`E1, E2, E3`) + cold restart | A (`maxEvents: 1`) + B (`maxEvents: 2`) | A→`E1` then `E2,E3`; B→`E1,E2` then `E3` | 1 shared before restart | Pre-commit cursor replay returns `[E1, E2, E3]` with identical `eventId`s |
+
+Real Holon host integration (1 process, 1 connection, multiple independent
+polls reusing one poll plugin instance) is tracked separately under
+[holon-run/holon#5579](https://github.com/holon-run/holon/issues/5579) (S4-A).
 
 On a GitHub rate limit, the plugin pauses upstream requests for that API base
 URL and credential across repositories. It respects `Retry-After` and primary
