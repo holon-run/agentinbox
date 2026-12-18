@@ -1,51 +1,95 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
-  BotApiError,
+  BotApiAbortedError,
+  BotApiAuthError,
+  BotApiHttpError,
+  GetUpdatesConflictError,
+  MAX_RETRY_AFTER_MS,
   record,
   type RecordValue,
   type TelegramBotApi,
   type VerifiedBotIdentity,
 } from "./bot_api";
-import { InvalidParams, StructuredRpcError } from "./errors";
+import { StructuredRpcError } from "./errors";
+import type { FrameDispatcher, PulledStreamFrame } from "./writer";
 
 export const EVENT_NAME = "telegram.bot.updates";
-export const STREAM_ID = "updates";
-export const CONTRACT_VERSION = 1;
-export const PRINCIPAL_KIND = "telegram_bot";
+export const SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId";
+export const INBOX_HINTS_META_KEY = "io.holon.inbox";
 export const DEFAULT_CONFLICT_RETRY_AFTER_MS = 2_000;
 
-const CURSOR_VERSION = 2;
-const RETENTION_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const CURSOR_VERSION = 3;
+const CURSOR_SCOPE_TAG = "telegram:push:v1";
+const DEFAULT_BUFFER_CAPACITY = 512;
+const MAX_BUFFER_CAPACITY = 10_000;
+const DEFAULT_STREAM_QUEUE_CAPACITY = 512;
+const MAX_STREAM_QUEUE_CAPACITY = 10_000;
+const DEFAULT_CURSOR_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_CURSOR_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_HEARTBEAT_MS = 30_000;
+const MIN_HEARTBEAT_MS = 20;
+const MAX_HEARTBEAT_MS = 300_000;
+const DEFAULT_LONG_POLL_TIMEOUT_SECS = 25;
+const MAX_LONG_POLL_TIMEOUT_SECS = 50;
+const DEFAULT_GET_UPDATES_LIMIT = 100;
+const MAX_GET_UPDATES_LIMIT = 100;
+const DEFAULT_BACKOFF_INITIAL_MS = 500;
+const MAX_BACKOFF_INITIAL_MS = 60_000;
+const DEFAULT_BACKOFF_MAX_MS = 30_000;
+const MAX_BACKOFF_MAX_MS = 300_000;
+const DEFAULT_POST_ABORT_CONFLICT_DELAYS_MS: readonly number[] = [1_000, 2_000];
+const MAX_POST_ABORT_CONFLICT_RETRIES = 4;
+const MAX_POST_ABORT_CONFLICT_DELAY_MS = 10_000;
 const MAX_CHAT_IDS = 128;
 const MAX_ROUTING_VALUE_BYTES = 256;
+const MAX_CURSOR_BYTES = 256;
 const UPDATE_TYPE_RE = /^[a-z][a-z0-9_]*$/;
+/**
+ * Update types excluded from Telegram Bot API's default `allowed_updates: []` set
+ * unless explicitly listed in installation-level `TELEGRAM_ALLOWED_UPDATES`.
+ */
+const DEFAULT_EXCLUDED_UPDATE_TYPES = new Set<string>([
+  "chat_member",
+  "message_reaction",
+  "message_reaction_count",
+]);
 
-const RESOLVE_PARAM_KEYS = new Set(["schemaVersion", "name", "arguments", "installationScope", "_meta"]);
-const COLLECT_PARAM_KEYS = new Set(["schemaVersion", "streamId", "intakeArguments", "cursor", "maxEvents", "maxAgeMs", "_meta"]);
-const INSTALLATION_SCOPE_KEYS = new Set(["allowedUpdates"]);
-const INTAKE_ARGUMENT_KEYS = new Set(["allowedUpdates"]);
+const STREAM_PARAM_KEYS = new Set(["name", "arguments", "cursor", "maxAgeMs", "heartbeatMs", "_meta"]);
 
 export const EVENT_DESCRIPTOR = {
   name: EVENT_NAME,
   description:
-    "Exclusive single-consumer Telegram bot updates stream with offset recovery. " +
-    "Resolves verified bot identity without consuming updates, collects one bot-wide " +
-    "unconfirmed queue per verified bot, and routes matched events downstream by predicate.",
+    "Best-effort MCP Events Push stream backed by one shared Telegram Bot API getUpdates " +
+    "long-polling loop per bot instance. Installation-level TELEGRAM_ALLOWED_UPDATES fixes " +
+    "the upstream update scope; subscriptions filter locally by chatId/chatIds and a subset " +
+    "of allowedUpdates. Advances upstream offset after in-process buffering and queueing " +
+    "without waiting for downstream durable commit; botUsername is not an identity credential " +
+    "and legacy pollIntervalSecs does not control collection.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     properties: {
-      allowedUpdates: { type: "array", items: { type: "string", minLength: 1 } },
+      allowedUpdates: { type: "array", maxItems: MAX_CHAT_IDS, uniqueItems: true, items: { type: "string", minLength: 1 } },
       chatId: { anyOf: [{ type: "string", minLength: 1 }, { type: "integer" }] },
       chatIds: {
         type: "array",
         minItems: 1,
         maxItems: MAX_CHAT_IDS,
+        uniqueItems: true,
         items: { anyOf: [{ type: "string", minLength: 1 }, { type: "integer" }] },
       },
-      botUsername: { type: "string", pattern: "^@?[A-Za-z0-9_]+$" },
-      pollIntervalSecs: { type: "integer", minimum: 1, maximum: 60, default: 10 },
+      botUsername: {
+        type: "string",
+        pattern: "^@?[A-Za-z0-9_]+$",
+        description: "Accepted for compatibility only; never used as an identity credential.",
+      },
+      pollIntervalSecs: {
+        type: "integer",
+        minimum: 1,
+        maximum: 60,
+        description: "Deprecated/ignored legacy option; does not control shared long-polling.",
+      },
     },
   },
   payloadSchema: {
@@ -61,87 +105,109 @@ export const EVENT_DESCRIPTOR = {
       update: { type: "object" },
     },
   },
-  delivery: ["poll"],
-  _meta: {
-    "io.holon.consumption": {
-      schemaVersion: CONTRACT_VERSION,
-      mode: "exclusive_single_consumer",
-      recovery: "offset",
-    },
-  },
+  delivery: ["push"],
 };
 
-export interface RoutePredicateTerm {
-  key: string;
-  op: "eq" | "in" | "not_in";
-  values: string[];
+export type StreamRequestId = string | number;
+
+export function requestIdKey(id: StreamRequestId): string {
+  return `${typeof id}:${String(id)}`;
 }
 
-export interface RoutePredicateBranch {
-  allOf: RoutePredicateTerm[];
+export interface CanonicalSubscriptionFilter {
+  chatIds?: string[];
+  allowedUpdates: string[];
 }
 
-export interface RoutePredicate {
-  schemaVersion: 1;
-  mode: "filtered" | "match_all";
-  anyOf?: RoutePredicateBranch[];
+export interface ParsedStreamRequest {
+  name: typeof EVENT_NAME;
+  chatIds?: string[];
+  allowedUpdates: string[];
+  rawCursor?: string;
+  maxAgeMs?: number;
+  heartbeatMs?: number;
 }
 
-export interface ResolveEventOutput {
-  result: {
-    schemaVersion: 1;
-    consumption: {
-      mode: "exclusive_single_consumer";
-      recovery: "offset";
-    };
-    verifiedUpstream: {
-      environment: string;
-      principalKind: "telegram_bot";
-      principalId: string;
-    };
-    stream: {
-      streamId: string;
-      intakeScopeDigest: string;
-      intakeArguments: {
-        allowedUpdates: string[];
-      };
-    };
-    route: RoutePredicate;
-  };
-  identity: VerifiedBotIdentity;
+export interface DecodedPushCursor {
+  epoch: string;
+  sequence: number;
+  observedAtMs: number;
 }
 
-export interface EventStreamGap {
-  kind: "upstream_retention_exceeded";
-  replayable: false;
-  reason: string;
-  sinceCursor: string | null;
-  observedAt: string;
+export interface EventInboxHints {
+  subject: string;
+  groupKey?: string;
+  summary: string;
+  wakeClass: "immediate" | "windowed";
 }
 
-export interface CollectedEvent {
+export interface NormalizedTelegramEvent {
   sourceEventId: string;
-  eventType: string;
-  eligibleDescriptors: string[];
+  updateId: number;
+  updateType: string;
+  chatId?: string;
+  chatType?: string;
+  messageId?: number;
+  messageThreadId?: number;
+  timestampMs: number;
   timestamp: string;
-  routingKeys: Record<string, string[]>;
-  payload: RecordValue;
-  inboxHints: {
-    subject: string;
-    groupKey?: string;
-    summary: string;
-    wakeClass: "immediate" | "windowed";
-  };
+  data: RecordValue;
+  inboxHints: EventInboxHints;
 }
 
-export interface CollectEventsResult {
-  schemaVersion: 1;
-  streamId: string;
-  events: CollectedEvent[];
-  cursor: string | null;
-  hasMore: boolean;
-  nextPollMs: number;
-  gap: EventStreamGap | null;
+export interface BoundSubscription {
+  name: typeof EVENT_NAME;
+  canonicalFilter: CanonicalSubscriptionFilter;
+  scope: string;
+  matches: (event: NormalizedTelegramEvent) => boolean;
+  cursor?: DecodedPushCursor;
+  maxAgeMs?: number;
+  heartbeatMs?: number;
+}
+
+export interface TelegramEventsOptions {
+  capacity?: number;
+  streamQueueCapacity?: number;
+  cursorTtlMs?: number;
+  heartbeatMs?: number;
+  longPollTimeoutSecs?: number;
+  getUpdatesLimit?: number;
+  backoffInitialMs?: number;
+  backoffMaxMs?: number;
+  postAbortConflictDelaysMs?: readonly number[];
+  now?: () => number;
+}
+
+export interface TelegramLiveDiagnostics {
+  liveStatus: "idle" | "polling" | "backoff";
+  activeStreams: number;
+  epoch: string | null;
+  sequence: number;
+  nextOffset: number | null;
+  bufferedEvents: number;
+  bufferCapacity: number;
+  streamQueueCapacity: number;
+  inFlightPolls: number;
+  maxInFlightPolls: number;
+  pollCount: number;
+  conflictCount: number;
+  backoffCount: number;
+  failedBatchCount: number;
+}
+
+interface StreamEntry {
+  readonly key: string;
+  readonly requestId: StreamRequestId;
+  readonly subscriptionName: typeof EVENT_NAME;
+  readonly scope: string;
+  readonly epoch: string;
+  readonly matches: (event: NormalizedTelegramEvent) => boolean;
+  readonly heartbeatMs: number;
+  pendingActive: RecordValue | null;
+  readonly eventQueue: RecordValue[];
+  heartbeatDue: boolean;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
+  closed: boolean;
 }
 
 export function isPositiveId(value: unknown): value is number {
@@ -152,26 +218,6 @@ export function isChatId(value: unknown): value is string | number {
   return (typeof value === "string" && value.trim().length > 0) || Number.isSafeInteger(value);
 }
 
-export function nonNegative(value: unknown, field: string): number | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new InvalidParams(`${field} must be a non-negative integer.`);
-  }
-  return value;
-}
-
-function assertContractVersion(value: unknown): void {
-  if (typeof value !== "number" || value !== CONTRACT_VERSION) {
-    throw new StructuredRpcError(
-      -32602,
-      "Unsupported exclusive event contract version.",
-      "UNSUPPORTED_CONTRACT_VERSION",
-      "protocol",
-      false,
-    );
-  }
-}
-
 function normalizeChatIdValue(value: unknown, scope: "subscription" | "stream"): string {
   if (typeof value === "number" && Number.isSafeInteger(value)) {
     return String(value);
@@ -180,6 +226,7 @@ function normalizeChatIdValue(value: unknown, scope: "subscription" | "stream"):
     if (
       value.length === 0 ||
       value !== value.trim() ||
+      /[\x00-\x1f\x7f]/.test(value) ||
       Buffer.byteLength(value, "utf8") > MAX_ROUTING_VALUE_BYTES
     ) {
       throw new StructuredRpcError(-32602, "Invalid chatId.", "INVALID_ARGUMENTS", scope, false);
@@ -193,6 +240,7 @@ function parseAllowedUpdatesList(
   value: unknown,
   scope: "host" | "stream" | "subscription",
   fieldName = "allowedUpdates",
+  requireUnique = false,
 ): string[] {
   if (value === undefined) return [];
   if (
@@ -214,33 +262,20 @@ function parseAllowedUpdatesList(
       false,
     );
   }
-  return [...new Set<string>(value)].sort();
-}
-
-export function parseInstallationAllowedUpdates(
-  installationScope: RecordValue | undefined,
-  env: NodeJS.ProcessEnv,
-): string[] {
-  if (installationScope !== undefined) {
-    for (const key of Object.keys(installationScope)) {
-      if (!INSTALLATION_SCOPE_KEYS.has(key)) {
-        throw new StructuredRpcError(
-          -32602,
-          "Unsupported installationScope parameter.",
-          "INVALID_ARGUMENTS",
-          "host",
-          false,
-        );
-      }
-    }
-    if (installationScope.allowedUpdates !== undefined) {
-      return parseAllowedUpdatesList(installationScope.allowedUpdates, "host", "installationScope.allowedUpdates");
-    }
+  const unique = new Set<string>(value);
+  if (requireUnique && unique.size !== value.length) {
+    throw new StructuredRpcError(
+      -32602,
+      `${fieldName} must not contain duplicate update types.`,
+      "INVALID_ARGUMENTS",
+      scope,
+      false,
+    );
   }
-  return parseEnvAllowedUpdates(env);
+  return [...unique].sort();
 }
 
-function parseEnvAllowedUpdates(env: NodeJS.ProcessEnv): string[] {
+export function parseEnvAllowedUpdates(env: NodeJS.ProcessEnv): string[] {
   const raw = env.TELEGRAM_ALLOWED_UPDATES?.trim();
   if (!raw) return [];
   if (raw.startsWith("[")) {
@@ -263,57 +298,241 @@ function parseEnvAllowedUpdates(env: NodeJS.ProcessEnv): string[] {
   return parseAllowedUpdatesList(items, "host", "TELEGRAM_ALLOWED_UPDATES");
 }
 
-function installationPollIntervalMs(env: NodeJS.ProcessEnv): number {
-  const rawMs = env.TELEGRAM_POLL_INTERVAL_MS?.trim();
-  if (rawMs) {
-    if (!/^\d+$/.test(rawMs)) {
+function parseNonNegativeInt(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new StructuredRpcError(
+      -32602,
+      `${field} must be a non-negative integer.`,
+      "INVALID_ARGUMENTS",
+      "subscription",
+      false,
+    );
+  }
+  return value;
+}
+
+function parsePositiveInt(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new StructuredRpcError(
+      -32602,
+      `${field} must be a positive integer.`,
+      "INVALID_ARGUMENTS",
+      "subscription",
+      false,
+    );
+  }
+  return value;
+}
+
+function parseEnvInt(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const raw = env[key]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new StructuredRpcError(
+      -32602,
+      `${key} must be an integer between ${min} and ${max}.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new StructuredRpcError(
+      -32602,
+      `${key} must be an integer between ${min} and ${max}.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  return value;
+}
+
+function parsePostAbortConflictDelays(env: NodeJS.ProcessEnv): readonly number[] {
+  const raw = env.TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS;
+  if (raw === undefined) return DEFAULT_POST_ABORT_CONFLICT_DELAYS_MS;
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const parts = trimmed.split(",").map((part) => part.trim()).filter((part) => part.length > 0);
+  if (parts.length > MAX_POST_ABORT_CONFLICT_RETRIES) {
+    throw new StructuredRpcError(
+      -32602,
+      `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS allows at most ${MAX_POST_ABORT_CONFLICT_RETRIES} delays.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  return parts.map((part) => {
+    if (!/^\d+$/.test(part)) {
       throw new StructuredRpcError(
         -32602,
-        "TELEGRAM_POLL_INTERVAL_MS must be an integer between 0 and 60000.",
+        `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS values must be integers between 0 and ${MAX_POST_ABORT_CONFLICT_DELAY_MS}.`,
         "INVALID_ARGUMENTS",
         "host",
         false,
       );
     }
-    const ms = Number(rawMs);
-    if (!Number.isSafeInteger(ms) || ms < 0 || ms > 60_000) {
+    const ms = Number(part);
+    if (!Number.isSafeInteger(ms) || ms < 0 || ms > MAX_POST_ABORT_CONFLICT_DELAY_MS) {
       throw new StructuredRpcError(
         -32602,
-        "TELEGRAM_POLL_INTERVAL_MS must be an integer between 0 and 60000.",
+        `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS values must be integers between 0 and ${MAX_POST_ABORT_CONFLICT_DELAY_MS}.`,
         "INVALID_ARGUMENTS",
         "host",
         false,
       );
     }
     return ms;
-  }
-  const rawSecs = env.TELEGRAM_POLL_INTERVAL_SECS?.trim();
-  if (rawSecs) {
-    if (!/^\d+$/.test(rawSecs)) {
-      throw new StructuredRpcError(
-        -32602,
-        "TELEGRAM_POLL_INTERVAL_SECS must be an integer between 1 and 60.",
-        "INVALID_ARGUMENTS",
-        "host",
-        false,
-      );
-    }
-    const secs = Number(rawSecs);
-    if (!Number.isSafeInteger(secs) || secs < 1 || secs > 60) {
-      throw new StructuredRpcError(
-        -32602,
-        "TELEGRAM_POLL_INTERVAL_SECS must be an integer between 1 and 60.",
-        "INVALID_ARGUMENTS",
-        "host",
-        false,
-      );
-    }
-    return secs * 1000;
-  }
-  return DEFAULT_POLL_INTERVAL_MS;
+  });
 }
 
-function parseSubscriptionArguments(args: RecordValue) {
+async function raceWithAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+export function computeSubscriptionCursorScope(
+  environment: string,
+  botId: string,
+  installAllowedUpdates: string[],
+  eventName: typeof EVENT_NAME,
+  canonicalFilter: CanonicalSubscriptionFilter,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify([CURSOR_SCOPE_TAG, environment, botId, installAllowedUpdates, eventName, canonicalFilter]))
+    .digest("base64url");
+}
+
+export function encodePushCursor(
+  scope: string,
+  epoch: string,
+  sequence: number,
+  observedAtMs: number,
+): string {
+  return Buffer.from(
+    JSON.stringify([CURSOR_VERSION, scope, epoch, sequence, observedAtMs]),
+  ).toString("base64url");
+}
+
+function decodePushCursor(raw: string, expectedScope: string): DecodedPushCursor {
+  if (raw.length === 0 || raw.length > MAX_CURSOR_BYTES || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+    throw new StructuredRpcError(
+      -32602,
+      "Invalid Telegram stream cursor.",
+      "INVALID_CURSOR",
+      "subscription",
+      false,
+    );
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (!Array.isArray(parsed) || parsed.length !== 5) throw new Error();
+    const [version, scope, epoch, sequence, observedAtMs] = parsed;
+    if (
+      version !== CURSOR_VERSION ||
+      scope !== expectedScope ||
+      typeof epoch !== "string" ||
+      epoch.length === 0 ||
+      epoch.length > 64 ||
+      typeof sequence !== "number" ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 0 ||
+      typeof observedAtMs !== "number" ||
+      !Number.isSafeInteger(observedAtMs) ||
+      observedAtMs < 0
+    ) {
+      throw new Error();
+    }
+    return { epoch, sequence, observedAtMs };
+  } catch {
+    throw new StructuredRpcError(
+      -32602,
+      "Invalid Telegram stream cursor or subscription scope mismatch.",
+      "INVALID_CURSOR",
+      "subscription",
+      false,
+    );
+  }
+}
+
+/**
+ * Pure synchronous validation for `events/stream` before touching credentials,
+ * `getMe`, or the shared `getUpdates` long-polling loop.
+ */
+export function parseStreamRequest(params: RecordValue): ParsedStreamRequest {
+  for (const key of Object.keys(params)) {
+    if (!STREAM_PARAM_KEYS.has(key)) {
+      throw new StructuredRpcError(
+        -32602,
+        "Unsupported events/stream parameter.",
+        "INVALID_ARGUMENTS",
+        "subscription",
+        false,
+      );
+    }
+  }
+  if (params._meta !== undefined && !record(params._meta)) {
+    throw new StructuredRpcError(
+      -32602,
+      "events/stream _meta must be an object.",
+      "INVALID_ARGUMENTS",
+      "subscription",
+      false,
+    );
+  }
+  if (typeof params.name !== "string" || params.name.length === 0) {
+    throw new StructuredRpcError(
+      -32602,
+      "events/stream requires params.name.",
+      "INVALID_ARGUMENTS",
+      "subscription",
+      false,
+    );
+  }
+  if (params.name !== EVENT_NAME) {
+    throw new StructuredRpcError(
+      -32023,
+      "Unknown Telegram event.",
+      "INVALID_ARGUMENTS",
+      "subscription",
+      false,
+    );
+  }
+
+  const args = params.arguments === undefined ? {} : record(params.arguments);
+  if (!args) {
+    throw new StructuredRpcError(
+      -32602,
+      "events/stream arguments must be an object.",
+      "INVALID_ARGUMENTS",
+      "subscription",
+      false,
+    );
+  }
+
   for (const key of Object.keys(args)) {
     if (!Object.hasOwn(EVENT_DESCRIPTOR.inputSchema.properties, key)) {
       throw new StructuredRpcError(
@@ -334,9 +553,11 @@ function parseSubscriptionArguments(args: RecordValue) {
       false,
     );
   }
-  const chatId = args.chatId === undefined ? undefined : normalizeChatIdValue(args.chatId, "subscription");
+
   let chatIds: string[] | undefined;
-  if (args.chatIds !== undefined) {
+  if (args.chatId !== undefined) {
+    chatIds = [normalizeChatIdValue(args.chatId, "subscription")];
+  } else if (args.chatIds !== undefined) {
     if (!Array.isArray(args.chatIds) || args.chatIds.length === 0 || args.chatIds.length > MAX_CHAT_IDS) {
       throw new StructuredRpcError(
         -32602,
@@ -346,9 +567,27 @@ function parseSubscriptionArguments(args: RecordValue) {
         false,
       );
     }
-    chatIds = [...new Set(args.chatIds.map((entry) => normalizeChatIdValue(entry, "subscription")))].sort();
+    const unique = new Set<string>();
+    for (const entry of args.chatIds) {
+      const normalized = normalizeChatIdValue(entry, "subscription");
+      if (unique.has(normalized)) {
+        throw new StructuredRpcError(
+          -32602,
+          "chatIds must contain unique valid chat IDs.",
+          "INVALID_ARGUMENTS",
+          "subscription",
+          false,
+        );
+      }
+      unique.add(normalized);
+    }
+    chatIds = [...unique].sort();
   }
-  const allowedUpdates = parseAllowedUpdatesList(args.allowedUpdates, "subscription");
+
+  const allowedUpdates = parseAllowedUpdatesList(args.allowedUpdates, "subscription", "allowedUpdates", true);
+
+  // Validate legacy fields for input hygiene; never treat botUsername as identity
+  // and never let pollIntervalSecs control shared collection.
   if (args.botUsername !== undefined) {
     if (typeof args.botUsername !== "string" || !/^@?[A-Za-z0-9_]+$/.test(args.botUsername)) {
       throw new StructuredRpcError(-32602, "Invalid botUsername.", "INVALID_ARGUMENTS", "subscription", false);
@@ -370,85 +609,116 @@ function parseSubscriptionArguments(args: RecordValue) {
       );
     }
   }
-  return { chatId, chatIds, allowedUpdates };
-}
 
-function compileRoutePredicate(sub: { chatId?: string; chatIds?: string[]; allowedUpdates: string[] }): RoutePredicate {
-  const terms: RoutePredicateTerm[] = [];
-  if (sub.chatId !== undefined) {
-    terms.push({ key: "chat_id", op: "eq", values: [sub.chatId] });
-  } else if (sub.chatIds !== undefined) {
-    terms.push({
-      key: "chat_id",
-      op: sub.chatIds.length === 1 ? "eq" : "in",
-      values: sub.chatIds,
-    });
+  const maxAgeMs = parseNonNegativeInt(params.maxAgeMs, "maxAgeMs");
+  const heartbeatMs = parsePositiveInt(params.heartbeatMs, "heartbeatMs");
+
+  let rawCursor: string | undefined;
+  if (params.cursor !== undefined && params.cursor !== null) {
+    if (
+      typeof params.cursor !== "string" ||
+      params.cursor.length === 0 ||
+      params.cursor.length > MAX_CURSOR_BYTES ||
+      !/^[A-Za-z0-9_-]+$/.test(params.cursor)
+    ) {
+      throw new StructuredRpcError(
+        -32602,
+        "Invalid Telegram stream cursor.",
+        "INVALID_CURSOR",
+        "subscription",
+        false,
+      );
+    }
+    rawCursor = params.cursor;
   }
-  if (sub.allowedUpdates.length === 1) {
-    terms.push({ key: "update_type", op: "eq", values: sub.allowedUpdates });
-  } else if (sub.allowedUpdates.length > 1) {
-    terms.push({ key: "update_type", op: "in", values: sub.allowedUpdates });
-  }
-  if (terms.length === 0) {
-    return { schemaVersion: CONTRACT_VERSION, mode: "match_all" };
-  }
+
   return {
-    schemaVersion: CONTRACT_VERSION,
-    mode: "filtered",
-    anyOf: [{ allOf: terms }],
+    name: EVENT_NAME,
+    chatIds,
+    allowedUpdates,
+    rawCursor,
+    maxAgeMs,
+    heartbeatMs,
   };
 }
 
-export function computeIntakeScopeDigest(allowedUpdates: string[]): string {
-  const canonical = JSON.stringify({ allowedUpdates });
-  return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
-}
-
-export function computeStreamCursorScope(environment: string, botId: string, allowedUpdates: string[]): string {
-  return createHash("sha256")
-    .update(JSON.stringify(["telegram:v2", environment, botId, STREAM_ID, allowedUpdates]))
-    .digest("base64url");
-}
-
-export function encodeStreamCursor(scope: string, lastUpdateId: number, observedAtMs: number): string {
-  return Buffer.from(JSON.stringify([CURSOR_VERSION, scope, lastUpdateId, observedAtMs])).toString("base64url");
-}
-
-function decodeStreamCursor(raw: unknown, expectedScope: string): { id: number; observedAt: number } | undefined {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw !== "string" || raw.length > 256 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
-    throw new StructuredRpcError(
-      -32602,
-      "Invalid Telegram stream cursor.",
-      "INVALID_CURSOR",
-      "stream",
-      false,
-    );
-  }
-  try {
-    const parsed: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-    if (!Array.isArray(parsed) || parsed.length !== 4) throw new Error();
-    const [version, cursorScope, id, observedAt] = parsed;
-    if (
-      version !== CURSOR_VERSION ||
-      cursorScope !== expectedScope ||
-      !isPositiveId(id) ||
-      id === Number.MAX_SAFE_INTEGER ||
-      !Number.isSafeInteger(observedAt) ||
-      observedAt < 0
-    ) {
-      throw new Error();
+export function assertAllowedUpdatesWithinScope(
+  subscriptionAllowedUpdates: string[],
+  installAllowedUpdates: string[],
+): void {
+  if (installAllowedUpdates.length === 0) {
+    if (subscriptionAllowedUpdates.some((kind) => DEFAULT_EXCLUDED_UPDATE_TYPES.has(kind))) {
+      throw new StructuredRpcError(
+        -32602,
+        "Subscription allowedUpdates requests opt-in update types excluded by Telegram default scope; configure TELEGRAM_ALLOWED_UPDATES explicitly.",
+        "INVALID_ARGUMENTS",
+        "subscription",
+        false,
+      );
     }
-    return { id, observedAt };
-  } catch {
+    return;
+  }
+  if (subscriptionAllowedUpdates.some((kind) => !installAllowedUpdates.includes(kind))) {
     throw new StructuredRpcError(
       -32602,
-      "Invalid Telegram stream cursor or installation scope changed.",
-      "INVALID_CURSOR",
-      "stream",
+      "Subscription allowedUpdates exceeds installation scope.",
+      "INVALID_ARGUMENTS",
+      "subscription",
       false,
     );
   }
+}
+
+/**
+ * Bind a validated `events/stream` request to the verified Bot identity and
+ * installation-level `TELEGRAM_ALLOWED_UPDATES` scope, compile its local
+ * matcher, compute its cursor scope, and decode/verify any incoming cursor.
+ */
+export function bindSubscription(
+  parsed: ParsedStreamRequest,
+  identity: VerifiedBotIdentity,
+  environment: string,
+  installAllowedUpdates: string[],
+): BoundSubscription {
+  assertAllowedUpdatesWithinScope(parsed.allowedUpdates, installAllowedUpdates);
+
+  const effectiveAllowedUpdates =
+    parsed.allowedUpdates.length > 0 ? parsed.allowedUpdates : installAllowedUpdates;
+  const canonicalFilter: CanonicalSubscriptionFilter = {
+    ...(parsed.chatIds === undefined ? {} : { chatIds: parsed.chatIds }),
+    allowedUpdates: effectiveAllowedUpdates,
+  };
+
+  const chatSet = parsed.chatIds ? new Set(parsed.chatIds) : undefined;
+  const allowedSet = effectiveAllowedUpdates.length > 0 ? new Set(effectiveAllowedUpdates) : undefined;
+  const matches = (event: NormalizedTelegramEvent): boolean => {
+    if (chatSet !== undefined && (event.chatId === undefined || !chatSet.has(event.chatId))) {
+      return false;
+    }
+    if (allowedSet !== undefined && (event.updateType === "unknown" || !allowedSet.has(event.updateType))) {
+      return false;
+    }
+    return true;
+  };
+
+  const scope = computeSubscriptionCursorScope(
+    environment,
+    identity.id,
+    installAllowedUpdates,
+    parsed.name,
+    canonicalFilter,
+  );
+  const cursor = parsed.rawCursor === undefined ? undefined : decodePushCursor(parsed.rawCursor, scope);
+
+  return {
+    name: parsed.name,
+    canonicalFilter,
+    scope,
+    matches,
+    cursor,
+    maxAgeMs: parsed.maxAgeMs,
+    heartbeatMs: parsed.heartbeatMs,
+  };
 }
 
 function safeRoutingValue(value: string | undefined): string | undefined {
@@ -457,13 +727,13 @@ function safeRoutingValue(value: string | undefined): string | undefined {
   return value;
 }
 
-function extractUpdateFields(
+export function extractUpdateFields(
   update: RecordValue,
   updateId: number,
   botId: string,
   username: string | undefined,
   now: number,
-) {
+): NormalizedTelegramEvent {
   const updateTypeRaw = Object.keys(update).find((key) => key !== "update_id" && record(update[key])) ?? "unknown";
   const updateType =
     updateTypeRaw.length > 0 && Buffer.byteLength(updateTypeRaw, "utf8") <= 128 ? updateTypeRaw : "unknown";
@@ -511,377 +781,717 @@ function extractUpdateFields(
     ...(messageThreadId === undefined ? {} : { messageThreadId }),
     update,
   };
-  const inboxHints = {
+  const inboxHints: EventInboxHints = {
     subject: `Telegram ${updateType}`,
     ...(chatId === undefined ? {} : { groupKey: `chat:${chatId}` }),
     summary: text?.replace(/\s+/g, " ").trim().slice(0, 180) || `Telegram ${updateType}`,
-    wakeClass: (chatType === "private" || mentioned ? "immediate" : "windowed") as "immediate" | "windowed",
-  };
-  const routingKeys: Record<string, string[]> = {
-    update_type: [updateType],
-    ...(chatId === undefined ? {} : { chat_id: [chatId] }),
-    ...(chatType === undefined ? {} : { chat_type: [chatType] }),
-    ...(messageThreadId === undefined ? {} : { message_thread_id: [String(messageThreadId)] }),
+    wakeClass: chatType === "private" || mentioned ? "immediate" : "windowed",
   };
   return {
     sourceEventId: `telegram:${botId}:${updateId}`,
+    updateId,
     updateType,
+    chatId,
+    chatType,
+    messageId,
+    messageThreadId,
+    timestampMs,
     timestamp,
-    routingKeys,
     data,
     inboxHints,
   };
 }
 
-/**
- * Side-effect-free resolution (`events/resolve`, Contract v1).
- * Verifies bot identity via `getMe` without calling `getUpdates` or mutating offsets,
- * derives installation-level stream intake scope, and compiles subscription filters
- * into a bounded downstream `RoutePredicate`.
- */
-export async function resolveEvent(api: TelegramBotApi, params: RecordValue): Promise<ResolveEventOutput> {
-  for (const key of Object.keys(params)) {
-    if (!RESOLVE_PARAM_KEYS.has(key)) {
-      throw new StructuredRpcError(
-        -32602,
-        "Unsupported events/resolve parameter.",
-        "INVALID_ARGUMENTS",
-        "subscription",
-        false,
-      );
-    }
-  }
-  assertContractVersion(params.schemaVersion);
-  if (typeof params.name !== "string" || params.name.length === 0) {
-    throw new StructuredRpcError(
-      -32602,
-      "events/resolve requires params.name.",
-      "INVALID_ARGUMENTS",
-      "subscription",
-      false,
-    );
-  }
-  if (params.name !== EVENT_NAME) {
-    throw new StructuredRpcError(
-      -32023,
-      "Unknown Telegram event.",
-      "INVALID_ARGUMENTS",
-      "subscription",
-      false,
-    );
-  }
-  const args = params.arguments === undefined ? {} : record(params.arguments);
-  if (!args) {
-    throw new StructuredRpcError(
-      -32602,
-      "events/resolve arguments must be an object.",
-      "INVALID_ARGUMENTS",
-      "subscription",
-      false,
-    );
-  }
-  const installationScope = params.installationScope === undefined ? undefined : record(params.installationScope);
-  if (params.installationScope !== undefined && !installationScope) {
-    throw new StructuredRpcError(
-      -32602,
-      "events/resolve installationScope must be an object.",
-      "INVALID_ARGUMENTS",
-      "host",
-      false,
-    );
-  }
-
-  const sub = parseSubscriptionArguments(args);
-  const installAllowedUpdates = parseInstallationAllowedUpdates(installationScope, api.env);
-  if (
-    installAllowedUpdates.length > 0 &&
-    sub.allowedUpdates.some((kind) => !installAllowedUpdates.includes(kind))
-  ) {
-    throw new StructuredRpcError(
-      -32602,
-      "Subscription allowedUpdates exceeds installation scope.",
-      "INVALID_ARGUMENTS",
-      "subscription",
-      false,
-    );
-  }
-
-  const identity = await api.getMe();
-  const route = compileRoutePredicate(sub);
+function buildActiveNotification(
+  requestId: StreamRequestId,
+  cursor: string,
+  heartbeatMs: number,
+  truncated = false,
+): RecordValue {
   return {
-    result: {
-      schemaVersion: CONTRACT_VERSION,
-      consumption: {
-        mode: "exclusive_single_consumer",
-        recovery: "offset",
+    jsonrpc: "2.0",
+    method: "notifications/events/active",
+    params: {
+      cursor,
+      truncated,
+      heartbeatMs,
+      _meta: {
+        [SUBSCRIPTION_ID_META_KEY]: requestId,
       },
-      verifiedUpstream: {
-        environment: api.environment,
-        principalKind: PRINCIPAL_KIND,
-        principalId: identity.id,
-      },
-      stream: {
-        streamId: STREAM_ID,
-        intakeScopeDigest: computeIntakeScopeDigest(installAllowedUpdates),
-        intakeArguments: {
-          allowedUpdates: installAllowedUpdates,
-        },
-      },
-      route,
     },
-    identity,
+  };
+}
+
+function buildEventNotification(
+  requestId: StreamRequestId,
+  event: NormalizedTelegramEvent,
+  cursor: string,
+): RecordValue {
+  return {
+    jsonrpc: "2.0",
+    method: "notifications/events/event",
+    params: {
+      eventId: event.sourceEventId,
+      name: EVENT_NAME,
+      timestamp: event.timestamp,
+      data: event.data,
+      cursor,
+      _meta: {
+        [SUBSCRIPTION_ID_META_KEY]: requestId,
+        [INBOX_HINTS_META_KEY]: event.inboxHints,
+      },
+    },
+  };
+}
+
+function buildHeartbeatNotification(
+  requestId: StreamRequestId,
+  cursor: string,
+): RecordValue {
+  return {
+    jsonrpc: "2.0",
+    method: "notifications/events/heartbeat",
+    params: {
+      cursor,
+      _meta: {
+        [SUBSCRIPTION_ID_META_KEY]: requestId,
+      },
+    },
+  };
+}
+
+function buildTerminalErrorFrame(requestId: StreamRequestId, error: StructuredRpcError): RecordValue {
+  return {
+    jsonrpc: "2.0",
+    id: requestId,
+    error: {
+      code: error.rpcCode,
+      message: error.message,
+      data: error.data,
+    },
   };
 }
 
 /**
- * Exclusive single-bot offset collection (`events/collect`, Contract v1).
- * Calls `getUpdates` at most once per RPC so uncommitted batches are never acknowledged
- * prematurely; returns structured non-replayable gaps on retention expiry.
+ * Shared single-bot Telegram `getUpdates` long-polling collector + per-subscription
+ * matcher and bounded push dispatcher.
  */
-export async function collectEvents(
-  api: TelegramBotApi,
-  params: RecordValue,
-  identity: VerifiedBotIdentity,
-  now = Date.now(),
-): Promise<CollectEventsResult> {
-  for (const key of Object.keys(params)) {
-    if (!COLLECT_PARAM_KEYS.has(key)) {
+export class TelegramEvents {
+  private readonly buffer: Array<{ sequence: number; event: NormalizedTelegramEvent }> = [];
+  private readonly seenIds = new Set<string>();
+  private readonly streams = new Map<string, StreamEntry>();
+  private readonly capacity: number;
+  private readonly streamQueueCapacity: number;
+  private readonly maxSeenIds: number;
+  private readonly cursorTtlMs: number;
+  private readonly defaultHeartbeatMs: number;
+  private readonly longPollTimeoutSecs: number;
+  private readonly getUpdatesLimit: number;
+  private readonly backoffInitialMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly postAbortConflictDelaysMs: readonly number[];
+  private readonly now: () => number;
+
+  private epoch: string | null = null;
+  private liveGeneration = 0;
+  private liveStatus: "idle" | "polling" | "backoff" = "idle";
+  private sequence = 0;
+  private nextOffset: number | undefined;
+  private pollAbort: AbortController | null = null;
+  private activePollTask: Promise<void> | null = null;
+  private pendingPostAbortGrace = false;
+  private inFlightPolls = 0;
+  private maxInFlightPolls = 0;
+  private pollCount = 0;
+  private conflictCount = 0;
+  private backoffCount = 0;
+  private failedBatchCount = 0;
+  private backoffAttempt = 0;
+  private closed = false;
+
+  constructor(
+    private readonly api: TelegramBotApi,
+    private readonly dispatcher: FrameDispatcher,
+    private readonly installAllowedUpdates: string[],
+    env: NodeJS.ProcessEnv = api.env,
+    options: TelegramEventsOptions = {},
+  ) {
+    this.capacity =
+      options.capacity ??
+      parseEnvInt(env, "TELEGRAM_LIVE_BUFFER_CAPACITY", 1, MAX_BUFFER_CAPACITY, DEFAULT_BUFFER_CAPACITY);
+    this.streamQueueCapacity =
+      options.streamQueueCapacity ??
+      parseEnvInt(env, "TELEGRAM_STREAM_QUEUE_CAPACITY", 1, MAX_STREAM_QUEUE_CAPACITY, DEFAULT_STREAM_QUEUE_CAPACITY);
+    this.maxSeenIds = Math.max(this.capacity * 4, 2048);
+    this.cursorTtlMs =
+      options.cursorTtlMs ??
+      parseEnvInt(env, "TELEGRAM_CURSOR_TTL_MS", 1, MAX_CURSOR_TTL_MS, DEFAULT_CURSOR_TTL_MS);
+    this.defaultHeartbeatMs =
+      options.heartbeatMs ??
+      parseEnvInt(env, "TELEGRAM_HEARTBEAT_MS", MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS, DEFAULT_HEARTBEAT_MS);
+    this.longPollTimeoutSecs =
+      options.longPollTimeoutSecs ??
+      parseEnvInt(env, "TELEGRAM_LONG_POLL_TIMEOUT_SECS", 0, MAX_LONG_POLL_TIMEOUT_SECS, DEFAULT_LONG_POLL_TIMEOUT_SECS);
+    this.getUpdatesLimit =
+      options.getUpdatesLimit ??
+      parseEnvInt(env, "TELEGRAM_GET_UPDATES_LIMIT", 1, MAX_GET_UPDATES_LIMIT, DEFAULT_GET_UPDATES_LIMIT);
+    this.backoffInitialMs =
+      options.backoffInitialMs ??
+      parseEnvInt(env, "TELEGRAM_BACKOFF_INITIAL_MS", 1, MAX_BACKOFF_INITIAL_MS, DEFAULT_BACKOFF_INITIAL_MS);
+    const configuredBackoffMax =
+      options.backoffMaxMs ??
+      parseEnvInt(env, "TELEGRAM_BACKOFF_MAX_MS", 1, MAX_BACKOFF_MAX_MS, DEFAULT_BACKOFF_MAX_MS);
+    this.backoffMaxMs = Math.max(configuredBackoffMax, this.backoffInitialMs);
+    this.postAbortConflictDelaysMs = options.postAbortConflictDelaysMs ?? parsePostAbortConflictDelays(env);
+    this.now = options.now ?? Date.now;
+    this.dispatcher.setStreamPuller((streamKey) => this.pullStreamFrame(streamKey));
+  }
+
+  hasStream(requestId: StreamRequestId): boolean {
+    return this.streams.has(requestIdKey(requestId));
+  }
+
+  /**
+   * Register a validated push subscription on the shared `getUpdates` loop.
+   * Starts the single long-polling loop lazily on the first valid stream,
+   * replays in-window buffered events up to the registration boundary for
+   * same-epoch resumes, and delivers subsequently collected updates thereafter.
+   */
+  openStream(requestId: StreamRequestId, bound: BoundSubscription, identity: VerifiedBotIdentity): void {
+    if (this.closed || !this.dispatcher.isHealthy()) {
+      throw new StructuredRpcError(
+        -32000,
+        "Telegram event server is closed.",
+        "UPSTREAM_UNAVAILABLE",
+        "host",
+        true,
+      );
+    }
+
+    const key = requestIdKey(requestId);
+    if (this.streams.has(key)) {
       throw new StructuredRpcError(
         -32602,
-        "Unsupported events/collect parameter.",
+        "Duplicate active events/stream request id.",
         "INVALID_ARGUMENTS",
-        "stream",
+        "protocol",
         false,
       );
     }
-  }
-  assertContractVersion(params.schemaVersion);
-  if (typeof params.streamId !== "string" || params.streamId !== STREAM_ID) {
-    throw new StructuredRpcError(
-      -32602,
-      "Unknown Telegram streamId.",
-      "INVALID_ARGUMENTS",
-      "stream",
-      false,
-    );
-  }
 
-  const intakeArgs = params.intakeArguments === undefined ? {} : record(params.intakeArguments);
-  if (!intakeArgs) {
-    throw new StructuredRpcError(
-      -32602,
-      "events/collect intakeArguments must be an object.",
-      "INVALID_ARGUMENTS",
-      "stream",
-      false,
+    const now = this.now();
+    const grantedHeartbeatMs = Math.min(
+      Math.max(bound.heartbeatMs ?? this.defaultHeartbeatMs, MIN_HEARTBEAT_MS),
+      MAX_HEARTBEAT_MS,
     );
-  }
-  for (const key of Object.keys(intakeArgs)) {
-    if (!INTAKE_ARGUMENT_KEYS.has(key)) {
-      throw new StructuredRpcError(
-        -32602,
-        "Unsupported intakeArguments parameter.",
-        "INVALID_ARGUMENTS",
-        "stream",
-        false,
-      );
+
+    if (this.epoch === null) {
+      if (bound.cursor !== undefined) {
+        throw new StructuredRpcError(
+          -32000,
+          "Telegram stream cursor is expired or belongs to a previous collection epoch.",
+          "CURSOR_EXPIRED",
+          "stream",
+          false,
+        );
+      }
+
+      const epoch = randomBytes(16).toString("hex");
+      const generation = ++this.liveGeneration;
+      const priorPoll = this.activePollTask;
+      const usePostAbortGrace = this.pendingPostAbortGrace;
+      this.pendingPostAbortGrace = false;
+      this.epoch = epoch;
+      this.sequence = 0;
+      this.backoffAttempt = 0;
+      this.buffer.length = 0;
+      this.seenIds.clear();
+      this.liveStatus = "polling";
+      const controller = new AbortController();
+      this.pollAbort = controller;
+
+      const activeCursor = encodePushCursor(bound.scope, epoch, 0, now);
+      const entry: StreamEntry = {
+        key,
+        requestId,
+        subscriptionName: bound.name,
+        scope: bound.scope,
+        epoch,
+        matches: bound.matches,
+        heartbeatMs: grantedHeartbeatMs,
+        pendingActive: buildActiveNotification(requestId, activeCursor, grantedHeartbeatMs, false),
+        eventQueue: [],
+        heartbeatDue: false,
+        closed: false,
+      };
+      this.streams.set(key, entry);
+      this.armHeartbeat(entry);
+      this.dispatcher.notifyStreamReady(key);
+      const task = this.runPollLoop(generation, identity, controller, priorPoll, usePostAbortGrace);
+      const tracked = task.finally(() => {
+        if (this.activePollTask === tracked) {
+          this.activePollTask = null;
+        }
+      });
+      this.activePollTask = tracked;
+      return;
     }
+
+    // Active polling epoch: validate cursor (if present), freeze sequence
+    // boundary, snapshot matching replay up to that boundary, then attach live.
+    let replayEntries: Array<{ sequence: number; event: NormalizedTelegramEvent }> = [];
+    const boundarySeq = this.sequence;
+    let activeSeq = boundarySeq;
+    let truncated = false;
+
+    if (bound.cursor !== undefined) {
+      if (bound.cursor.epoch !== this.epoch) {
+        throw new StructuredRpcError(
+          -32000,
+          "Telegram stream cursor belongs to a previous collection epoch.",
+          "CURSOR_EXPIRED",
+          "stream",
+          false,
+        );
+      }
+      if (now - bound.cursor.observedAtMs >= this.cursorTtlMs) {
+        throw new StructuredRpcError(
+          -32000,
+          "Telegram stream cursor has expired.",
+          "CURSOR_EXPIRED",
+          "stream",
+          false,
+        );
+      }
+      if (bound.cursor.sequence > boundarySeq) {
+        throw new StructuredRpcError(
+          -32602,
+          "Telegram stream cursor is ahead of this process.",
+          "INVALID_CURSOR",
+          "subscription",
+          false,
+        );
+      }
+      const floor = (this.buffer[0]?.sequence ?? boundarySeq + 1) - 1;
+      if (bound.cursor.sequence < floor) {
+        throw new StructuredRpcError(
+          -32000,
+          "Telegram stream cursor fell outside the in-memory replay window.",
+          "CURSOR_EXPIRED",
+          "stream",
+          false,
+        );
+      }
+
+      const cutoff = bound.maxAgeMs === undefined ? -Infinity : now - bound.maxAgeMs;
+      const matchingSinceCursor = this.buffer.filter(
+        (item) =>
+          item.sequence > bound.cursor!.sequence &&
+          item.sequence <= boundarySeq &&
+          bound.matches(item.event),
+      );
+      replayEntries = matchingSinceCursor.filter((item) => item.event.timestampMs >= cutoff);
+      truncated = replayEntries.length < matchingSinceCursor.length;
+      if (replayEntries.length > this.streamQueueCapacity) {
+        throw new StructuredRpcError(
+          -32000,
+          "Telegram subscription queue overflowed during catch-up.",
+          "CURSOR_EXPIRED",
+          "subscription",
+          false,
+        );
+      }
+      if (replayEntries.length > 0 || truncated) {
+        activeSeq = bound.cursor.sequence;
+      }
+    }
+
+    const activeCursor = encodePushCursor(bound.scope, this.epoch, activeSeq, now);
+    const entry: StreamEntry = {
+      key,
+      requestId,
+      subscriptionName: bound.name,
+      scope: bound.scope,
+      epoch: this.epoch,
+      matches: bound.matches,
+      heartbeatMs: grantedHeartbeatMs,
+      pendingActive: buildActiveNotification(requestId, activeCursor, grantedHeartbeatMs, truncated),
+      eventQueue: replayEntries.map((item) =>
+        buildEventNotification(
+          requestId,
+          item.event,
+          encodePushCursor(bound.scope, this.epoch!, item.sequence, now),
+        ),
+      ),
+      heartbeatDue: false,
+      closed: false,
+    };
+    this.streams.set(key, entry);
+    this.armHeartbeat(entry);
+    this.dispatcher.notifyStreamReady(key);
   }
-  const allowedUpdates =
-    intakeArgs.allowedUpdates !== undefined
-      ? parseAllowedUpdatesList(intakeArgs.allowedUpdates, "stream", "intakeArguments.allowedUpdates")
-      : parseEnvAllowedUpdates(api.env);
 
-  const pollIntervalMs = installationPollIntervalMs(api.env);
-  const streamScope = computeStreamCursorScope(api.environment, identity.id, allowedUpdates);
-  const previous = decodeStreamCursor(params.cursor, streamScope);
-
-  let limit: number;
-  let maxAgeMs: number | undefined;
-  try {
-    limit = Math.min(nonNegative(params.maxEvents, "maxEvents") ?? 100, 100);
-    maxAgeMs = nonNegative(params.maxAgeMs, "maxAgeMs");
-  } catch (error) {
-    throw new StructuredRpcError(
-      -32602,
-      error instanceof InvalidParams ? error.message : "Invalid events/collect parameter.",
-      "INVALID_ARGUMENTS",
-      "stream",
-      false,
-    );
+  /**
+   * Idempotently cancel one stream, discard its pending queue, and abort the
+   * shared `getUpdates` long-polling loop when the last active stream exits.
+   */
+  cancelStream(requestId: StreamRequestId): boolean {
+    const key = requestIdKey(requestId);
+    const entry = this.streams.get(key);
+    if (!entry) return false;
+    this.cleanupStreamEntry(entry);
+    if (this.streams.size === 0 && this.epoch !== null) {
+      this.stopEpoch({ resetOffset: false });
+    }
+    return true;
   }
 
-  if (limit === 0) {
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const entry of [...this.streams.values()]) {
+      this.cleanupStreamEntry(entry);
+    }
+    this.stopEpoch({ resetOffset: true });
+  }
+
+  diagnostics(): TelegramLiveDiagnostics {
     return {
-      schemaVersion: CONTRACT_VERSION,
-      streamId: STREAM_ID,
-      events: [],
-      cursor: previous ? "" : null,
-      hasMore: false,
-      nextPollMs: pollIntervalMs,
-      gap: null,
+      liveStatus: this.liveStatus,
+      activeStreams: this.streams.size,
+      epoch: this.epoch,
+      sequence: this.sequence,
+      nextOffset: this.nextOffset ?? null,
+      bufferedEvents: this.buffer.length,
+      bufferCapacity: this.capacity,
+      streamQueueCapacity: this.streamQueueCapacity,
+      inFlightPolls: this.inFlightPolls,
+      maxInFlightPolls: this.maxInFlightPolls,
+      pollCount: this.pollCount,
+      conflictCount: this.conflictCount,
+      backoffCount: this.backoffCount,
+      failedBatchCount: this.failedBatchCount,
     };
   }
 
-  const expired = previous !== undefined && now - previous.observedAt >= RETENTION_MS;
-  // Never call a second page from inside this RPC: that would ACK uncommitted output.
-  // Telegram drops pending updates older than 24h and may reset update_id after inactivity.
-  const offset = previous && !expired ? previous.id + 1 : undefined;
-  const batch = await api.getUpdates(offset, limit, allowedUpdates, { conflictDelaysMs: [] });
+  private pullStreamFrame(streamKey: string): PulledStreamFrame | null {
+    const entry = this.streams.get(streamKey);
+    if (!entry || entry.closed) return null;
 
-  const events: CollectedEvent[] = [];
-  let lastId: number | undefined;
-  let consumed = 0;
-  for (const update of batch) {
-    if (consumed === limit) break;
-    const id = update.update_id;
-    if (!isPositiveId(id) || id === Number.MAX_SAFE_INTEGER || (lastId !== undefined && id <= lastId)) {
-      throw new BotApiError("Telegram returned an invalid or unordered update ID.");
+    if (entry.pendingActive !== null) {
+      const frame = entry.pendingActive;
+      entry.pendingActive = null;
+      return { frame, hasMore: entry.eventQueue.length > 0 || entry.heartbeatDue };
     }
-    if (offset !== undefined && id < offset) {
-      throw new BotApiError("Telegram returned an update below the requested offset.");
+    if (entry.eventQueue.length > 0) {
+      const frame = entry.eventQueue.shift()!;
+      return { frame, hasMore: entry.eventQueue.length > 0 || entry.heartbeatDue };
     }
-    lastId = id;
-    consumed++;
-    const extracted = extractUpdateFields(update, id, identity.id, identity.username, now);
-    if (maxAgeMs !== undefined && now - Date.parse(extracted.timestamp) > maxAgeMs) continue;
-    events.push({
-      sourceEventId: extracted.sourceEventId,
-      eventType: extracted.updateType,
-      eligibleDescriptors: [EVENT_NAME],
-      timestamp: extracted.timestamp,
-      routingKeys: extracted.routingKeys,
-      payload: extracted.data,
-      inboxHints: extracted.inboxHints,
-    });
-  }
-
-  const gap: EventStreamGap | null = expired
-    ? {
-        kind: "upstream_retention_exceeded",
-        replayable: false,
-        reason: "checkpoint_older_than_24h_retention",
-        sinceCursor: typeof params.cursor === "string" ? params.cursor : null,
-        observedAt: new Date(now).toISOString(),
+    if (entry.heartbeatDue) {
+      entry.heartbeatDue = false;
+      if (this.epoch === null || entry.epoch !== this.epoch) {
+        return null;
       }
-    : null;
-
-  let cursor: string | null;
-  if (lastId !== undefined) {
-    cursor = encodeStreamCursor(streamScope, lastId, now);
-  } else if (expired) {
-    // Clear the expired cursor once the non-replayable gap has been reported.
-    cursor = null;
-  } else if (previous !== undefined) {
-    // Explicitly preserve the existing committed cursor across empty pages.
-    cursor = "";
-  } else {
-    cursor = null;
+      const cursor = encodePushCursor(entry.scope, this.epoch, this.sequence, this.now());
+      return {
+        frame: buildHeartbeatNotification(entry.requestId, cursor),
+        hasMore: false,
+      };
+    }
+    return null;
   }
 
-  const hasMore = consumed === limit;
-  return {
-    schemaVersion: CONTRACT_VERSION,
-    streamId: STREAM_ID,
-    events,
-    cursor,
-    hasMore,
-    nextPollMs: hasMore ? 0 : pollIntervalMs,
-    gap,
-  };
-}
+  private isGenerationActive(generation: number, signal: AbortSignal): boolean {
+    return !this.closed && !signal.aborted && generation === this.liveGeneration && this.epoch !== null && this.streams.size > 0;
+  }
 
-/**
- * Legacy bot-wide `events/poll` compatibility entrypoint retained strictly for standalone
- * package smoke verification (`scripts/mcp_plugin_smoke.mjs`). Per-chat `chatId`/`chatIds`
- * filtering and legacy v1 per-chat cursors are rejected; exclusive hosts use `events/resolve`
- * and `events/collect`.
- */
-export async function pollEvents(api: TelegramBotApi, params: RecordValue, now = Date.now()) {
-  const args = params.arguments === undefined ? {} : record(params.arguments);
-  if (!args) throw new InvalidParams("events/poll arguments must be an object.");
-  for (const key of Object.keys(args)) {
-    if (!Object.hasOwn(EVENT_DESCRIPTOR.inputSchema.properties, key)) {
-      throw new InvalidParams("Unsupported event argument.");
+  private async runPollLoop(
+    generation: number,
+    identity: VerifiedBotIdentity,
+    controller: AbortController,
+    priorPoll: Promise<void> | null,
+    usePostAbortGrace: boolean,
+  ): Promise<void> {
+    const { signal } = controller;
+    if (priorPoll !== null) {
+      // Single-flight drain: never start a replacement getUpdates while the previous
+      // generation's aborted request is still unwinding locally.
+      await raceWithAbort(priorPoll, signal);
+      if (!this.isGenerationActive(generation, signal)) {
+        return;
+      }
+    }
+
+    let postAbortGraceActive = usePostAbortGrace;
+    let postAbortConflictAttempt = 0;
+
+    while (this.isGenerationActive(generation, signal)) {
+      this.liveStatus = "polling";
+      this.pollCount++;
+      this.inFlightPolls++;
+      if (this.inFlightPolls > this.maxInFlightPolls) {
+        this.maxInFlightPolls = this.inFlightPolls;
+      }
+
+      let batch: unknown[];
+      try {
+        batch = await this.api.getUpdates(
+          this.nextOffset,
+          this.getUpdatesLimit,
+          this.installAllowedUpdates,
+          { timeoutSecs: this.longPollTimeoutSecs, signal },
+        );
+      } catch (error) {
+        this.inFlightPolls--;
+        if (!this.isGenerationActive(generation, signal) || error instanceof BotApiAbortedError) {
+          return;
+        }
+        const fatalError = this.classifyFatalPollError(error);
+        if (fatalError) {
+          if (
+            fatalError.data.code === "GET_UPDATES_CONFLICT" &&
+            postAbortGraceActive &&
+            postAbortConflictAttempt < this.postAbortConflictDelaysMs.length
+          ) {
+            const delayMs = this.postAbortConflictDelaysMs[postAbortConflictAttempt++]!;
+            this.backoffCount++;
+            this.liveStatus = "backoff";
+            await sleep(delayMs, undefined, { signal }).catch(() => undefined);
+            continue;
+          }
+          if (fatalError.data.code === "GET_UPDATES_CONFLICT") {
+            this.conflictCount++;
+          }
+          this.failEpoch(generation, fatalError);
+          return;
+        }
+        const delayMs = this.nextBackoffDelayMs(error);
+        this.backoffCount++;
+        this.liveStatus = "backoff";
+        await sleep(delayMs, undefined, { signal }).catch(() => undefined);
+        continue;
+      }
+
+      this.inFlightPolls--;
+      postAbortGraceActive = false;
+      if (!this.isGenerationActive(generation, signal)) {
+        return;
+      }
+
+      const batchOk = this.processBatch(generation, identity, batch);
+      if (!this.isGenerationActive(generation, signal)) {
+        return;
+      }
+
+      if (!batchOk) {
+        this.failedBatchCount++;
+        const delayMs = this.nextBackoffDelayMs(undefined);
+        this.backoffCount++;
+        this.liveStatus = "backoff";
+        await sleep(delayMs, undefined, { signal }).catch(() => undefined);
+        continue;
+      }
+
+      this.backoffAttempt = 0;
+      // Yield a macrotask on empty 0-second polls so inbound cancellations stay responsive.
+      if (batch.length === 0 && this.longPollTimeoutSecs === 0) {
+        await sleep(1, undefined, { signal }).catch(() => undefined);
+      }
     }
   }
-  if (args.chatId !== undefined || args.chatIds !== undefined) {
-    throw new InvalidParams(
-      "Per-chat events/poll is not supported; use exclusive events/resolve and events/collect.",
+
+  /**
+   * Process an ordered batch strictly by contiguous handled prefix:
+   * each update is validated, deduplicated, normalized once, buffered, and
+   * fanned out to all matching streams (terminating any overflowing stream)
+   * before `nextOffset` advances to `update_id + 1`. Stops immediately at any
+   * failing item without skipping past it.
+   */
+  private processBatch(generation: number, identity: VerifiedBotIdentity, batch: unknown[]): boolean {
+    let lastBatchUpdateId: number | undefined;
+    for (const rawItem of batch) {
+      if (this.closed || generation !== this.liveGeneration || this.epoch === null || this.streams.size === 0) {
+        return true;
+      }
+      const item = record(rawItem);
+      const id = item?.update_id;
+      if (
+        !item ||
+        !isPositiveId(id) ||
+        id === Number.MAX_SAFE_INTEGER ||
+        (lastBatchUpdateId !== undefined && id < lastBatchUpdateId)
+      ) {
+        return false;
+      }
+
+      const sourceEventId = `telegram:${identity.id}:${id}`;
+      if (this.seenIds.has(sourceEventId)) {
+        lastBatchUpdateId = id;
+        this.nextOffset = Math.max(this.nextOffset ?? 0, id + 1);
+        continue;
+      }
+
+      const receivedAt = this.now();
+      let event: NormalizedTelegramEvent;
+      try {
+        event = extractUpdateFields(item, id, identity.id, identity.username, receivedAt);
+      } catch {
+        return false;
+      }
+
+      this.seenIds.add(event.sourceEventId);
+      if (this.seenIds.size > this.maxSeenIds) {
+        const oldest = this.seenIds.values().next().value;
+        if (oldest !== undefined) this.seenIds.delete(oldest);
+      }
+
+      const seq = ++this.sequence;
+      this.buffer.push({ sequence: seq, event });
+      if (this.buffer.length > this.capacity) {
+        this.buffer.shift();
+      }
+
+      const currentEpoch = this.epoch;
+      for (const entry of [...this.streams.values()]) {
+        if (entry.closed || entry.epoch !== currentEpoch) continue;
+        if (!entry.matches(event)) continue;
+        if (entry.eventQueue.length >= this.streamQueueCapacity) {
+          this.terminateStream(
+            entry,
+            new StructuredRpcError(
+              -32000,
+              "Telegram subscription outbound queue overflowed; continuity lost for this stream.",
+              "CURSOR_EXPIRED",
+              "subscription",
+              false,
+            ),
+          );
+          continue;
+        }
+        const cursor = encodePushCursor(entry.scope, currentEpoch, seq, receivedAt);
+        entry.eventQueue.push(buildEventNotification(entry.requestId, event, cursor));
+        this.dispatcher.notifyStreamReady(entry.key);
+      }
+
+      lastBatchUpdateId = id;
+      this.nextOffset = Math.max(this.nextOffset ?? 0, id + 1);
+
+      if (this.streams.size === 0 && this.epoch !== null) {
+        this.stopEpoch({ resetOffset: false });
+        return true;
+      }
+    }
+    return true;
+  }
+
+  private classifyFatalPollError(error: unknown): StructuredRpcError | null {
+    if (error instanceof GetUpdatesConflictError || (error instanceof BotApiHttpError && error.status === 409)) {
+      return new StructuredRpcError(
+        -32000,
+        "Telegram getUpdates failed (HTTP 409).",
+        "GET_UPDATES_CONFLICT",
+        "host",
+        true,
+        DEFAULT_CONFLICT_RETRY_AFTER_MS,
+      );
+    }
+    if (error instanceof BotApiAuthError || (error instanceof BotApiHttpError && error.status === 401)) {
+      return new StructuredRpcError(
+        -32000,
+        error.message,
+        "AUTHENTICATION_FAILED",
+        "host",
+        false,
+      );
+    }
+    if (error instanceof BotApiHttpError && error.status === 403) {
+      return new StructuredRpcError(
+        -32000,
+        error.message,
+        "PERMISSION_DENIED",
+        "host",
+        false,
+      );
+    }
+    return null;
+  }
+
+  private nextBackoffDelayMs(error: unknown): number {
+    this.backoffAttempt++;
+    const expDelay = Math.min(
+      this.backoffInitialMs * 2 ** Math.min(this.backoffAttempt - 1, 20),
+      this.backoffMaxMs,
     );
-  }
-  const allowedUpdates =
-    args.allowedUpdates !== undefined
-      ? parseAllowedUpdatesList(args.allowedUpdates, "stream")
-      : parseEnvAllowedUpdates(api.env);
-  if (args.botUsername !== undefined && (typeof args.botUsername !== "string" || !/^@?[A-Za-z0-9_]+$/.test(args.botUsername))) {
-    throw new InvalidParams("Invalid botUsername.");
-  }
-  const secs = nonNegative(args.pollIntervalSecs ?? 10, "pollIntervalSecs")!;
-  if (secs < 1 || secs > 60) throw new InvalidParams("pollIntervalSecs must be between 1 and 60.");
-  const botUsername = (args.botUsername as string | undefined)?.replace(/^@/, "").toLowerCase();
-
-  const streamScope = computeStreamCursorScope(api.environment, api.botId, allowedUpdates);
-  let previous: { id: number; observedAt: number } | undefined;
-  try {
-    previous = decodeStreamCursor(params.cursor, streamScope);
-  } catch (error) {
-    throw new InvalidParams(error instanceof Error ? error.message : "Invalid Telegram stream cursor.");
-  }
-
-  const limit = Math.min(nonNegative(params.maxEvents, "maxEvents") ?? 100, 100);
-  const maxAgeMs = nonNegative(params.maxAgeMs, "maxAgeMs");
-  const events: Array<{
-    eventId: string;
-    name: string;
-    timestamp: string;
-    data: RecordValue;
-    _meta: { "io.holon.inbox": CollectedEvent["inboxHints"] };
-  }> = [];
-  let cursor: string | undefined = typeof params.cursor === "string" ? params.cursor : undefined;
-  let hasMore = false;
-  const truncated = limit > 0 && previous !== undefined && now - previous.observedAt >= RETENTION_MS;
-
-  if (limit > 0) {
-    const offset = previous && !truncated ? previous.id + 1 : undefined;
-    const batch = await api.getUpdates(offset, limit, allowedUpdates);
-    let lastId: number | undefined;
-    let consumed = 0;
-    for (const update of batch) {
-      if (consumed === limit) break;
-      const id = update.update_id;
-      if (!isPositiveId(id) || id === Number.MAX_SAFE_INTEGER || (lastId !== undefined && id <= lastId)) {
-        throw new BotApiError("Telegram returned an invalid or unordered update ID.");
-      }
-      if (offset !== undefined && id < offset) {
-        throw new BotApiError("Telegram returned an update below the requested offset.");
-      }
-      lastId = id;
-      consumed++;
-      const extracted = extractUpdateFields(update, id, api.botId, botUsername, now);
-      if (maxAgeMs !== undefined && now - Date.parse(extracted.timestamp) > maxAgeMs) continue;
-      events.push({
-        eventId: extracted.sourceEventId,
-        name: EVENT_NAME,
-        timestamp: extracted.timestamp,
-        data: extracted.data,
-        _meta: { "io.holon.inbox": extracted.inboxHints },
-      });
+    if (
+      error instanceof BotApiHttpError &&
+      error.status === 429 &&
+      error.retryAfterMs !== undefined &&
+      error.retryAfterMs > 0
+    ) {
+      return Math.min(error.retryAfterMs, MAX_RETRY_AFTER_MS);
     }
-    if (lastId !== undefined) {
-      cursor = encodeStreamCursor(streamScope, lastId, now);
-    } else if (truncated) {
-      cursor = undefined;
-    }
-    hasMore = consumed === limit;
+    return expDelay;
   }
 
-  return {
-    resultType: "complete",
-    events,
-    ...(cursor === undefined ? {} : { cursor }),
-    truncated,
-    hasMore,
-    nextPollMs: hasMore ? 0 : secs * 1000,
-  };
+  private failEpoch(generation: number, terminalError: StructuredRpcError): void {
+    if (this.closed || generation !== this.liveGeneration || this.epoch === null) return;
+    const affected = [...this.streams.values()];
+    this.stopEpoch({ resetOffset: true });
+    for (const entry of affected) {
+      this.cleanupStreamEntry(entry);
+      this.dispatcher.sendControl(buildTerminalErrorFrame(entry.requestId, terminalError));
+    }
+  }
+
+  private armHeartbeat(entry: StreamEntry): void {
+    if (entry.closed || entry.heartbeatTimer !== undefined) return;
+    entry.heartbeatTimer = setInterval(() => {
+      if (entry.closed || this.closed || this.epoch !== entry.epoch) {
+        return;
+      }
+      entry.heartbeatDue = true;
+      this.dispatcher.notifyStreamReady(entry.key);
+    }, entry.heartbeatMs);
+  }
+
+  private terminateStream(entry: StreamEntry, error: StructuredRpcError): void {
+    if (entry.closed) return;
+    this.cleanupStreamEntry(entry);
+    this.dispatcher.sendControl(buildTerminalErrorFrame(entry.requestId, error));
+  }
+
+  private cleanupStreamEntry(entry: StreamEntry): void {
+    entry.closed = true;
+    entry.pendingActive = null;
+    entry.eventQueue.length = 0;
+    entry.heartbeatDue = false;
+    if (entry.heartbeatTimer !== undefined) {
+      clearInterval(entry.heartbeatTimer);
+      entry.heartbeatTimer = undefined;
+    }
+    this.streams.delete(entry.key);
+    this.dispatcher.removeStream(entry.key);
+  }
+
+  private stopEpoch(options: { resetOffset?: boolean } = {}): void {
+    const hadInFlight = this.inFlightPolls > 0;
+    this.liveGeneration++;
+    this.epoch = null;
+    this.liveStatus = "idle";
+    this.sequence = 0;
+    if (options.resetOffset) {
+      this.nextOffset = undefined;
+    }
+    this.backoffAttempt = 0;
+    this.buffer.length = 0;
+    this.seenIds.clear();
+    if (this.pollAbort !== null) {
+      if (hadInFlight && !options.resetOffset) {
+        this.pendingPostAbortGrace = true;
+      }
+      const controller = this.pollAbort;
+      this.pollAbort = null;
+      controller.abort();
+    }
+  }
 }

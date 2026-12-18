@@ -298,15 +298,9 @@ async function checkRecovery(plugin, rpc, serve) {
       expected = { data: { messageId: "bb" } };
       break;
     }
-    case "telegram": {
-      const update = { update_id: 31, message: { message_id: 7, date: 1700000000,
-        chat: { id: 7, type: "private" }, text: "hello" } };
-      serve({ "POST /bot1:fake/getUpdates": (_, body) =>
-        ({ ok: true, result: JSON.parse(body).offset === 32 ? [] : [update] }) });
-      next = (cursor, count) => poll("telegram.bot.updates", {}, cursor, count);
-      expected = { eventId: "telegram:1:31" };
-      break;
-    }
+    case "telegram":
+      // Push-only stream (Issue #382): no replayable events/poll; workspace suite checks push delivery and gaps.
+      return;
     case "feishu":
       // Live socket only: the workspace suite checks restart gaps, not replay.
       return;
@@ -405,6 +399,14 @@ try {
         schemaVersion: 1, mode: "replayable", recovery: "cursor_replay",
       }, `missing replayable consumption declaration on ${descriptor.name}`);
     }
+  }
+  if (plugin === "telegram") {
+    assert.deepEqual(
+      events.events.map((descriptor) => descriptor.name),
+      ["telegram.bot.updates"],
+    );
+    assert.deepEqual(events.events[0].delivery, ["push"]);
+    assert.equal(events.events[0]._meta?.["io.holon.consumption"], undefined);
   }
   const tools = replies.get(3)?.tools;
   assert.ok(Array.isArray(tools) && tools.length > 0, "missing tool descriptors");
