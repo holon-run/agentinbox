@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { installSmokeTarball } from "./mcp_plugin_install.mjs";
 
 function fixture(plugin) {
   switch (plugin) {
@@ -343,12 +344,7 @@ try {
     : {};
   const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: cwd, ...pluginEnv };
   writeFileSync(join(cwd, "package.json"), '{"name":"mcp-smoke","private":true}\n');
-  const install = spawnSync("npm", [
-    "install", "--engine-strict", "--omit=dev", "--no-audit", "--no-fund",
-    "--registry=https://registry.npmjs.org", tarball,
-  ], { cwd, env, stdio: "inherit", timeout: 120_000 });
-  if (install.error) throw install.error;
-  assert.equal(install.status, 0, `npm install failed for ${tarball}`);
+  installSmokeTarball({ tarball, cwd, env });
 
   const modules = join(cwd, "node_modules");
   const installed = join(modules, name);

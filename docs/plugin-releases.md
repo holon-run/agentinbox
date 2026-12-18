@@ -146,3 +146,15 @@ registry dist-tags.
     --package="$package@$version" -- "$bin" < /dev/null
 )
 ```
+
+## Smoke install retries
+
+`scripts/mcp_plugin_smoke.mjs` installs the packed tarball, with its
+dependencies resolved from the public npm registry, into a clean temporary
+directory. When npm fails on a transient registry condition — a dependency
+tarball 404 right after an upstream release, or `ETIMEDOUT`, `ECONNRESET`,
+`EAI_AGAIN` — `scripts/mcp_plugin_install.mjs` clears `node_modules` and the
+lockfile and retries up to 3 times with a short backoff. Each attempt's npm
+stderr is replayed into the log; if retries are exhausted, the failure reports
+the attempt count and the last npm error. Other npm failures still fail
+immediately.
