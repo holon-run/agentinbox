@@ -1,36 +1,51 @@
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
-  computeIntakeScopeDigest,
+  bindSubscription,
+  encodePushCursor,
   FeishuEvents,
+  INBOX_HINTS_META_KEY,
   normalizeLiveEvent,
-  resolveEvent,
-  type CollectEventsResult,
+  parseStreamRequest,
+  SUBSCRIPTION_ID_META_KEY,
   type UnidentifiableEventDiagnostic,
 } from "../src/events";
 import {
+  FeishuAuthError,
   FeishuClient,
   MESSAGE_EVENT,
   type ConnectionState,
   type LiveFeed,
   type VerifiedAppIdentity,
 } from "../src/feishu";
-import { createServer, type FeishuPluginClient } from "../src/server";
+import { createServer, parseDrainTimeoutMs, runStdio, type FeishuPluginClient } from "../src/server";
+import { DirectFrameDispatcher, FairStdioWriter } from "../src/writer";
 
 class FixtureFeed implements LiveFeed {
   receive!: (event: unknown) => void;
   transition!: (status: ConnectionState) => void;
   starts = 0;
   closes = 0;
+  open = false;
+  autoConnect = true;
+
   start(receive: FixtureFeed["receive"], transition: FixtureFeed["transition"]) {
     this.starts++;
+    this.open = true;
     this.receive = receive;
     this.transition = transition;
-    transition("connected");
+    if (this.autoConnect) {
+      transition("connected");
+    }
   }
+
   close() {
+    if (!this.open) return;
+    this.open = false;
     this.closes++;
   }
 }
@@ -63,7 +78,11 @@ function message(
   };
 }
 
-function fakeClient(feed: FixtureFeed, identity: VerifiedAppIdentity = DEFAULT_IDENTITY, env: NodeJS.ProcessEnv = {}): FeishuPluginClient {
+function fakeClient(
+  feed: FixtureFeed,
+  identity: VerifiedAppIdentity = DEFAULT_IDENTITY,
+  env: NodeJS.ProcessEnv = {},
+): FeishuPluginClient {
   return {
     env,
     environment: identity.environment,
@@ -84,13 +103,14 @@ function fakeClient(feed: FixtureFeed, identity: VerifiedAppIdentity = DEFAULT_I
   };
 }
 
-test("discovers MCP event descriptors with exclusive live_only metadata without credentials or network", async () => {
+test("discovers push-only MCP event descriptors without credentials, pollIntervalSecs, or io.holon.consumption", async () => {
   const { handle } = createServer(() => { throw new Error("not used"); });
   const call = async (method: string, params = {}) => {
     const response = await handle({ jsonrpc: "2.0", id: 1, method, params });
     assert.ok(response && "result" in response);
     return response.result as Record<string, unknown>;
   };
+
   const discover = await call("server/discover");
   assert.deepEqual(discover, {
     resultType: "complete",
@@ -99,22 +119,27 @@ test("discovers MCP event descriptors with exclusive live_only metadata without 
     _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-feishu-mcp", version: "0.1.0" } },
   });
   assert.match(JSON.stringify(await call("initialize")), /2025-11-25/);
+
   const listed = await call("events/list");
   const descriptors = listed.events as Array<Record<string, unknown>>;
   assert.deepEqual(descriptors.map((d) => d.name), ["feishu.mentions", "feishu.chat.messages"]);
   for (const descriptor of descriptors) {
-    assert.deepEqual(descriptor._meta, {
-      "io.holon.consumption": {
-        schemaVersion: 1,
-        mode: "exclusive_single_consumer",
-        recovery: "live_only",
-      },
-    });
+    assert.deepEqual(descriptor.delivery, ["push"]);
+    assert.equal(descriptor._meta, undefined);
+    const props = (descriptor.inputSchema as { properties: Record<string, unknown> }).properties;
+    assert.equal(props.pollIntervalSecs, undefined);
   }
   assert.match(JSON.stringify(await call("tools/list")), /send_text.*send_post.*send_file/);
+
+  // Legacy event methods and non-standard events/push are not registered.
+  for (const removedMethod of ["events/resolve", "events/collect", "events/poll", "events/push"]) {
+    const res = await handle({ jsonrpc: "2.0", id: 9, method: removedMethod, params: {} });
+    assert.ok(res && "error" in res);
+    assert.equal(res.error.code, -32601);
+  }
 });
 
-test("events/resolve verifies app identity without opening WebSocket and compiles bounded routes", async () => {
+test("events/stream validates arguments strictly and fails closed without opening WebSocket", async () => {
   const feed = new FixtureFeed();
   let verifyCalls = 0;
   const client = fakeClient(feed, DEFAULT_IDENTITY);
@@ -122,206 +147,260 @@ test("events/resolve verifies app identity without opening WebSocket and compile
     verifyCalls++;
     return DEFAULT_IDENTITY;
   };
-  const { handle } = createServer(() => client);
+  const frames: Array<Record<string, unknown>> = [];
+  const server = createServer(() => client, undefined, {}, { onStreamFrame: (f) => frames.push(f) });
 
-  const rpc = async (method: string, params: Record<string, unknown>) =>
-    handle({ jsonrpc: "2.0", id: 1, method, params });
+  const open = (id: unknown, params: Record<string, unknown>) =>
+    server.handle({ jsonrpc: "2.0", id, method: "events/stream", params });
 
-  const chatRes = await rpc("events/resolve", {
-    schemaVersion: 1,
-    name: "feishu.chat.messages",
-    arguments: { chatId: "oc_alpha" },
-    installationScope: {},
-  });
-  assert.ok(chatRes && "result" in chatRes);
-  assert.deepEqual(chatRes.result, {
-    schemaVersion: 1,
-    consumption: { mode: "exclusive_single_consumer", recovery: "live_only" },
-    verifiedUpstream: {
-      environment: "open.feishu.cn",
-      principalKind: "feishu_app",
-      principalId: "cli_example_app_01",
-    },
-    stream: {
-      streamId: "live_events",
-      intakeScopeDigest: computeIntakeScopeDigest(),
-      intakeArguments: {},
-    },
-    route: {
-      schemaVersion: 1,
-      mode: "filtered",
-      anyOf: [{
-        allOf: [
-          { key: "event_type", op: "eq", values: [MESSAGE_EVENT] },
-          { key: "chat_id", op: "eq", values: ["oc_alpha"] },
-        ],
-      }],
-    },
-  });
-
-  const multiChat = await rpc("events/resolve", {
-    schemaVersion: 1,
-    name: "feishu.chat.messages",
-    arguments: { chatIds: ["oc_gamma", "oc_alpha"] },
-  });
-  assert.ok(multiChat && "result" in multiChat);
-  assert.deepEqual((multiChat.result as { route: unknown }).route, {
-    schemaVersion: 1,
-    mode: "filtered",
-    anyOf: [{
-      allOf: [
-        { key: "event_type", op: "eq", values: [MESSAGE_EVENT] },
-        { key: "chat_id", op: "in", values: ["oc_alpha", "oc_gamma"] },
-      ],
-    }],
-  });
-
-  const allChats = await rpc("events/resolve", {
-    schemaVersion: 1,
-    name: "feishu.chat.messages",
-    arguments: { allChats: true },
-  });
-  assert.ok(allChats && "result" in allChats);
-  assert.deepEqual((allChats.result as { route: unknown }).route, {
-    schemaVersion: 1,
-    mode: "match_all",
-  });
-
-  const mentionDefault = await rpc("events/resolve", {
-    schemaVersion: 1,
-    name: "feishu.mentions",
-    arguments: {},
-  });
-  assert.ok(mentionDefault && "result" in mentionDefault);
-  assert.deepEqual((mentionDefault.result as { route: unknown }).route, {
-    schemaVersion: 1,
-    mode: "filtered",
-    anyOf: [{
-      allOf: [
-        { key: "event_type", op: "eq", values: [MESSAGE_EVENT] },
-        { key: "mention_open_id", op: "eq", values: ["ou_bot_example_01"] },
-      ],
-    }],
-  });
-
-  const mentionScoped = await rpc("events/resolve", {
-    schemaVersion: 1,
-    name: "feishu.mentions",
-    arguments: { openId: "ou_custom_user", chatId: "oc_alpha" },
-  });
-  assert.ok(mentionScoped && "result" in mentionScoped);
-  assert.deepEqual((mentionScoped.result as { route: unknown }).route, {
-    schemaVersion: 1,
-    mode: "filtered",
-    anyOf: [{
-      allOf: [
-        { key: "event_type", op: "eq", values: [MESSAGE_EVENT] },
-        { key: "chat_id", op: "eq", values: ["oc_alpha"] },
-        { key: "mention_open_id", op: "eq", values: ["ou_custom_user"] },
-      ],
-    }],
-  });
-
-  // Invalid / missing selections fail closed without widening or starting WS.
-  for (const badParams of [
-    { schemaVersion: 2, name: "feishu.chat.messages", arguments: { chatId: "oc_a" } },
-    { schemaVersion: 1, name: "feishu.unknown", arguments: {} },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: {} },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { allChats: false } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatIds: [] } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatIds: ["oc_a", "oc_a"] } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: " oc_a " } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: "oc_a", allChats: true } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: "oc_a", eventTypes: ["other"] } },
-    { schemaVersion: 1, name: "feishu.mentions", arguments: { chatId: "oc_a", chatIds: ["oc_b"] } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: "oc_a" }, installationScope: { connector_id: "leak" } },
-    { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: "oc_a" }, ownerAgentId: "agent_a" },
-  ]) {
-    const err = await rpc("events/resolve", badParams);
+  for (const [id, badParams, expectedCode, expectedScope] of [
+    [null, { name: "feishu.chat.messages", arguments: { chatId: "oc_a" } }, "INVALID_ARGUMENTS", "protocol"],
+    [1, { name: "feishu.unknown", arguments: {} }, "INVALID_ARGUMENTS", "subscription"],
+    [2, { name: "feishu.chat.messages", arguments: {} }, "INVALID_ARGUMENTS", "subscription"],
+    [3, { name: "feishu.chat.messages", arguments: { allChats: false } }, "INVALID_ARGUMENTS", "subscription"],
+    [4, { name: "feishu.chat.messages", arguments: { chatIds: [] } }, "INVALID_ARGUMENTS", "subscription"],
+    [5, { name: "feishu.chat.messages", arguments: { chatIds: ["oc_a", "oc_a"] } }, "INVALID_ARGUMENTS", "subscription"],
+    [6, { name: "feishu.chat.messages", arguments: { chatId: " oc_a " } }, "INVALID_ARGUMENTS", "subscription"],
+    [7, { name: "feishu.chat.messages", arguments: { chatId: "oc_a", allChats: true } }, "INVALID_ARGUMENTS", "subscription"],
+    [8, { name: "feishu.chat.messages", arguments: { chatId: "oc_a", eventTypes: ["other"] } }, "INVALID_ARGUMENTS", "subscription"],
+    [9, { name: "feishu.chat.messages", arguments: { chatId: "oc_a", pollIntervalSecs: 5 } }, "INVALID_ARGUMENTS", "subscription"],
+    [10, { name: "feishu.mentions", arguments: { chatId: "oc_a", chatIds: ["oc_b"] } }, "INVALID_ARGUMENTS", "subscription"],
+    [11, { name: "feishu.mentions", arguments: { pollIntervalSecs: 5 } }, "INVALID_ARGUMENTS", "subscription"],
+    [12, { name: "feishu.chat.messages", arguments: { chatId: "oc_a" }, accountId: "bot_b" }, "INVALID_ARGUMENTS", "subscription"],
+    [13, { name: "feishu.chat.messages", arguments: { chatId: "oc_a" }, cursor: "###bad!" }, "INVALID_CURSOR", "subscription"],
+    [14, { name: "feishu.chat.messages", arguments: { chatId: "oc_a" }, cursor: "" }, "INVALID_CURSOR", "subscription"],
+    [15, { name: "feishu.chat.messages", arguments: { chatId: "oc_a" }, heartbeatMs: 0 }, "INVALID_ARGUMENTS", "subscription"],
+  ] as const) {
+    const err = await open(id, badParams);
     assert.ok(err && "error" in err, `expected error for ${JSON.stringify(badParams)}`);
-    assert.ok(err.error.data && typeof err.error.data.code === "string");
+    assert.equal(err.error.data?.schemaVersion, 1);
+    assert.equal(err.error.data?.code, expectedCode);
+    assert.equal(err.error.data?.scope, expectedScope);
+    assert.equal(err.error.data?.retryable, false);
   }
 
-  // Legacy events/poll is rejected and opens 0 receivers.
-  const pollErr = await rpc("events/poll", { name: "feishu.chat.messages", arguments: { chatId: "oc_a" } });
-  assert.ok(pollErr && "error" in pollErr);
-  assert.equal(pollErr.error.data?.code, "INVALID_ARGUMENTS");
+  assert.equal(verifyCalls, 0, "syntactic argument validation fails before calling verifyAppIdentity");
+  assert.equal(feed.starts, 0, "invalid subscriptions must never open WebSocket");
+  assert.equal(frames.length, 0);
 
-  assert.equal(verifyCalls, 5);
+  // Missing bot openId on default feishu.mentions fails closed without widening.
+  const brokenBotClient = fakeClient(feed, { ...DEFAULT_IDENTITY, botOpenId: "" });
+  const brokenServer = createServer(() => brokenBotClient);
+  const brokenErr = await brokenServer.handle({
+    jsonrpc: "2.0",
+    id: 20,
+    method: "events/stream",
+    params: { name: "feishu.mentions", arguments: {} },
+  });
+  assert.ok(brokenErr && "error" in brokenErr);
+  assert.equal(brokenErr.error.data?.code, "IDENTITY_UNAVAILABLE");
+  assert.equal(brokenErr.error.data?.retryable, false);
   assert.equal(feed.starts, 0);
+  server.close();
+  brokenServer.close();
 });
 
-test("single live stream deduplicates once, builds cross-descriptor envelopes, omits missing routing keys, and diagnoses unidentifiable events", async () => {
+test("single shared WebSocket deduplicates once, routes per subscription, diagnoses unidentifiable events, and cleans up on last cancel", async () => {
   const feed = new FixtureFeed();
+  feed.autoConnect = false;
   const diagnostics: UnidentifiableEventDiagnostic[] = [];
-  const events = new FeishuEvents(feed, {}, { onDiagnostic: (d) => diagnostics.push(d) });
-  const collect = (params: Record<string, unknown> = {}): CollectEventsResult =>
-    events.collect({ schemaVersion: 1, streamId: "live_events", intakeArguments: {}, ...params }, DEFAULT_IDENTITY);
+  const frames: Array<Record<string, unknown>> = [];
+  const server = createServer(
+    () => fakeClient(feed, DEFAULT_IDENTITY),
+    undefined,
+    { onDiagnostic: (d) => diagnostics.push(d), heartbeatMs: 50 },
+    { onStreamFrame: (f) => frames.push(f) },
+  );
 
-  const baseline = collect({ cursor: null });
-  assert.deepEqual(baseline.events, []);
-  assert.equal(baseline.gap, null);
-  assert.ok(typeof baseline.cursor === "string" && baseline.cursor.length > 0);
-  assert.equal(feed.starts, 1);
-
-  // Duplicate event_id is deduplicated once at the source.
-  feed.receive(message("dup1", "oc_alpha", ["ou_bot_example_01", "ou_other"]));
-  feed.receive(message("dup1", "oc_alpha", ["ou_bot_example_01", "ou_other"]));
-  // Safe namespaced message_id fallback for im.message.receive_v1 when event_id is absent.
-  feed.receive(message("fallback1", "oc_beta", [], "p2p", { omitEventId: true }));
-  // Missing chat_id keeps event with fail-closed routingKeys (chat_id omitted).
-  feed.receive(message("nochat", null, [], "group"));
-  // Unidentifiable events: unsafe fallback type without event_id, and missing both IDs.
-  feed.receive(message("unsafe_type", "oc_alpha", [], "group", { omitEventId: true, eventType: "im.message.recalled_v1" }));
-  feed.receive(message("noid", "oc_alpha", [], "group", { omitEventId: true, omitMessageId: true }));
-
-  // Paging with maxEvents: 1 and pre-commit retry with the same cursor.
-  const p1 = collect({ cursor: baseline.cursor, maxEvents: 1 });
-  assert.equal(p1.hasMore, true);
-  assert.equal(p1.gap, null);
-  assert.equal(p1.events.length, 1);
-  assert.equal(p1.events[0].sourceEventId, "feishu:event:evt_dup1");
-  assert.deepEqual(p1.events[0].eligibleDescriptors, ["feishu.chat.messages", "feishu.mentions"]);
-  assert.deepEqual(p1.events[0].routingKeys, {
-    event_type: [MESSAGE_EVENT],
-    chat_id: ["oc_alpha"],
-    chat_type: ["group"],
-    message_type: ["text"],
-    mention_open_id: ["ou_bot_example_01", "ou_other"],
-  });
-  assert.equal(p1.events[0].inboxHints.wakeClass, "windowed");
-  assert.deepEqual(p1.events[0].descriptorHints, { "feishu.mentions": { wakeClass: "immediate" } });
-  // Pre-commit retry returns the same event before cursor advances.
-  assert.deepEqual(collect({ cursor: baseline.cursor, maxEvents: 1 }).events, p1.events);
-
-  const p2 = collect({ cursor: p1.cursor, maxEvents: 10 });
-  assert.equal(p2.hasMore, false);
-  assert.deepEqual(p2.events.map((e) => e.sourceEventId), [
-    "feishu:message:om_fallback1",
-    "feishu:event:evt_nochat",
+  // Concurrent opens before WS connects must start only one feed.
+  const [rA, rB, rC] = await Promise.all([
+    server.handle({ jsonrpc: "2.0", id: "sub-A", method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } } }),
+    server.handle({ jsonrpc: "2.0", id: "sub-B", method: "events/stream", params: { name: "feishu.mentions", arguments: {} } }),
+    server.handle({ jsonrpc: "2.0", id: "sub-C", method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatIds: ["oc_Y", "oc_X"] } } }),
   ]);
-  assert.deepEqual(p2.events[0].eligibleDescriptors, ["feishu.chat.messages"]);
-  assert.equal(p2.events[0].inboxHints.wakeClass, "immediate");
-  assert.equal(p2.events[0].descriptorHints, undefined);
-  // Missing chat_id omits chat_id and groupKey so filtered routes fail closed.
-  assert.equal(p2.events[1].routingKeys.chat_id, undefined);
-  assert.equal(p2.events[1].inboxHints.groupKey, undefined);
+  assert.equal(rA, null);
+  assert.equal(rB, null);
+  assert.equal(rC, null);
+  assert.equal(feed.starts, 1, "concurrent streams open only one WebSocket");
+  assert.equal(frames.length, 0, "active notifications wait for connected state");
 
-  // Quiet healthy poll leaves committed cursor unchanged (`""`).
-  const idle = collect({ cursor: p2.cursor });
-  assert.deepEqual(idle.events, []);
-  assert.equal(idle.cursor, "");
-  assert.equal(idle.gap, null);
+  // Duplicate active requestId is rejected cleanly without disturbing sub-A.
+  const dupId = await server.handle({
+    jsonrpc: "2.0", id: "sub-A", method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } },
+  });
+  assert.ok(dupId && "error" in dupId);
+  assert.equal(dupId.error.data?.code, "INVALID_ARGUMENTS");
+  assert.equal(dupId.error.data?.scope, "protocol");
 
-  // Unidentifiable events were quarantined & diagnosed without fabricating random IDs or leaking payload.
+  // Connect -> all three emit notifications/events/active first.
+  feed.transition("connected");
+  assert.equal(frames.length, 3);
+  for (const frame of frames) {
+    assert.equal(frame.method, "notifications/events/active");
+    const params = frame.params as Record<string, unknown>;
+    assert.equal(params.truncated, false);
+    assert.equal(params.heartbeatMs, 50);
+    assert.ok(typeof params.cursor === "string" && params.cursor.length > 0);
+  }
+  assert.deepEqual(
+    frames.map((f) => ((f.params as Record<string, unknown>)._meta as Record<string, unknown>)[SUBSCRIPTION_ID_META_KEY]),
+    ["sub-A", "sub-B", "sub-C"],
+  );
+
+  frames.length = 0;
+
+  // 1) Message in X mentioning bot -> hits A, B, C once each; duplicate event_id is deduplicated once at source.
+  feed.receive(message("m1", "oc_X", [DEFAULT_IDENTITY.botOpenId, "ou_other"]));
+  feed.receive(message("m1", "oc_X", [DEFAULT_IDENTITY.botOpenId, "ou_other"]));
+  assert.equal(frames.length, 3);
+  const bySub = new Map(
+    frames.map((f) => [
+      ((f.params as Record<string, unknown>)._meta as Record<string, unknown>)[SUBSCRIPTION_ID_META_KEY],
+      f.params as Record<string, unknown>,
+    ]),
+  );
+  assert.equal(bySub.get("sub-A")?.eventId, "feishu:event:evt_m1");
+  assert.equal(bySub.get("sub-B")?.eventId, "feishu:event:evt_m1");
+  assert.equal(bySub.get("sub-C")?.eventId, "feishu:event:evt_m1");
+  assert.equal(bySub.get("sub-A")?.name, "feishu.chat.messages");
+  assert.equal(bySub.get("sub-B")?.name, "feishu.mentions");
+  assert.equal(bySub.get("sub-C")?.name, "feishu.chat.messages");
+  assert.equal(
+    ((bySub.get("sub-A")?._meta as Record<string, unknown>)[INBOX_HINTS_META_KEY] as Record<string, unknown>).wakeClass,
+    "windowed",
+  );
+  assert.equal(
+    ((bySub.get("sub-B")?._meta as Record<string, unknown>)[INBOX_HINTS_META_KEY] as Record<string, unknown>).wakeClass,
+    "immediate",
+  );
+
+  // 2) Plain message in Y -> hits ONLY C; safe message_id fallback when event_id omitted.
+  frames.length = 0;
+  feed.receive(message("m2", "oc_Y", [], "p2p", { omitEventId: true }));
+  assert.equal(frames.length, 1);
+  const m2Params = frames[0].params as Record<string, unknown>;
+  assert.equal((m2Params._meta as Record<string, unknown>)[SUBSCRIPTION_ID_META_KEY], "sub-C");
+  assert.equal(m2Params.eventId, "feishu:message:om_m2");
+  assert.equal(((m2Params._meta as Record<string, unknown>)[INBOX_HINTS_META_KEY] as Record<string, unknown>).wakeClass, "immediate");
+
+  // 3) Unmatched chat Z & missing chat_id & unidentifiable events -> 0 deliveries, 2 diagnostics.
+  frames.length = 0;
+  feed.receive(message("m3", "oc_Z"));
+  feed.receive(message("nochat", null));
+  feed.receive(message("unsafe_type", "oc_X", [], "group", { omitEventId: true, eventType: "im.message.recalled_v1" }));
+  feed.receive(message("noid", "oc_X", [], "group", { omitEventId: true, omitMessageId: true }));
+  assert.equal(frames.length, 0);
   assert.equal(diagnostics.length, 2);
   assert.equal(diagnostics[0].reason, "missing_event_id_unsafe_fallback_type");
-  assert.equal(diagnostics[0].eventType, "im.message.recalled_v1");
   assert.equal(diagnostics[1].reason, "missing_event_and_message_id");
-  assert.equal(events.diagnostics().unidentifiableEventCount, 2);
   assert.ok(!JSON.stringify(diagnostics).includes("hello unsafe_type"));
-  assert.ok(!JSON.stringify(diagnostics).includes("hello noid"));
-  assert.equal(feed.starts, 1);
+
+  // 4) Idempotent cancel of A -> B & C stay active, WebSocket stays open.
+  await server.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "sub-A" } });
+  await server.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "sub-A" } });
+  assert.equal(feed.closes, 0);
+  frames.length = 0;
+  feed.receive(message("m4", "oc_X", [DEFAULT_IDENTITY.botOpenId]));
+  assert.deepEqual(
+    frames.map((f) => ((f.params as Record<string, unknown>)._meta as Record<string, unknown>)[SUBSCRIPTION_ID_META_KEY]),
+    ["sub-B", "sub-C"],
+  );
+
+  // 5) Cancel remaining streams -> last stream exit closes WebSocket; stale feed callback is ignored.
+  await server.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "sub-B" } });
+  assert.equal(feed.closes, 0);
+  await server.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "sub-C" } });
+  assert.equal(feed.closes, 1);
+  assert.equal(server.diagnostics()?.liveStatus, "idle");
+  assert.equal(server.diagnostics()?.activeStreams, 0);
+
+  // Late callback from old generation is discarded.
+  frames.length = 0;
+  feed.receive(message("stale_after_stop", "oc_X", [DEFAULT_IDENTITY.botOpenId]));
+  assert.equal(frames.length, 0);
+
+  // 6) Cancel while verifyAppIdentity() is in flight (resolve OR reject) opens 0 WebSockets and emits 0 frames.
+  let releaseVerify!: (id: VerifiedAppIdentity) => void;
+  const slowFeed = new FixtureFeed();
+  const slowClient = fakeClient(slowFeed, DEFAULT_IDENTITY);
+  slowClient.verifyAppIdentity = () => new Promise<VerifiedAppIdentity>((resolve) => {
+    releaseVerify = resolve;
+  });
+  const slowFrames: Array<Record<string, unknown>> = [];
+  const slowServer = createServer(() => slowClient, undefined, {}, { onStreamFrame: (f) => slowFrames.push(f) });
+  const pendingOpen = slowServer.handle({
+    jsonrpc: "2.0", id: "cancel-in-flight", method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } },
+  });
+  await slowServer.handle({
+    jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "cancel-in-flight" },
+  });
+  releaseVerify(DEFAULT_IDENTITY);
+  assert.equal(await pendingOpen, null);
+  assert.equal(slowFeed.starts, 0);
+  assert.equal(slowFrames.length, 0);
+  slowServer.close();
+
+  // Late auth failure after cancellation must NOT emit a JSON-RPC error response.
+  let failVerify!: (err: Error) => void;
+  let verifyAborted = false;
+  const failingFeed = new FixtureFeed();
+  const failingClient = fakeClient(failingFeed, DEFAULT_IDENTITY);
+  failingClient.verifyAppIdentity = (signal?: AbortSignal) => new Promise<VerifiedAppIdentity>((_resolve, reject) => {
+    failVerify = reject;
+    signal?.addEventListener("abort", () => { verifyAborted = true; }, { once: true });
+  });
+  const failingServer = createServer(() => failingClient);
+  const pendingFailingOpen = failingServer.handle({
+    jsonrpc: "2.0", id: "cancel-then-fail", method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } },
+  });
+  await failingServer.handle({
+    jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "cancel-then-fail" },
+  });
+  failVerify(new FeishuAuthError("late auth failure"));
+  assert.equal(await pendingFailingOpen, null);
+  assert.equal(verifyAborted, true, "cancelling last opening stream aborts pending identity verification");
+  assert.equal(failingFeed.starts, 0);
+  failingServer.close();
+
+  // 7) Reusing a cancelled requestId starts cleanly with no stale callbacks leaking into the new stream.
+  const reuseFeed = new FixtureFeed();
+  const reuseFrames: Array<Record<string, unknown>> = [];
+  const reuseServer = createServer(
+    () => fakeClient(reuseFeed, DEFAULT_IDENTITY),
+    undefined,
+    { heartbeatMs: 60_000 },
+    { onStreamFrame: (f) => reuseFrames.push(f) },
+  );
+  await reuseServer.handle({
+    jsonrpc: "2.0", id: "reused-id", method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } },
+  });
+  const oldReceive = reuseFeed.receive;
+  await reuseServer.handle({
+    jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "reused-id" },
+  });
+  reuseFrames.length = 0;
+  await reuseServer.handle({
+    jsonrpc: "2.0", id: "reused-id", method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_Y" } },
+  });
+  assert.equal(reuseFrames.length, 1);
+  assert.equal(reuseFrames[0].method, "notifications/events/active");
+  reuseFrames.length = 0;
+  // Stale callback from the previous generation must be dropped.
+  oldReceive(message("stale_gen", "oc_Y"));
+  assert.equal(reuseFrames.length, 0);
+  // Fresh generation delivers only oc_Y, not oc_X.
+  reuseFeed.receive(message("wrong_chat_x", "oc_X"));
+  reuseFeed.receive(message("fresh_chat_y", "oc_Y"));
+  assert.equal(reuseFrames.length, 1);
+  assert.equal((reuseFrames[0].params as { eventId: string }).eventId, "feishu:event:evt_fresh_chat_y");
+  reuseServer.close();
+
+  server.close();
 });
 
 test("normalizeLiveEvent never allows message_id fallback for non-safe event types", () => {
@@ -340,83 +419,376 @@ test("normalizeLiveEvent never allows message_id fallback for non-safe event typ
   if (!withEventIdUnsupported.ok) assert.equal(withEventIdUnsupported.reason, "unsupported_event_type");
 });
 
-test("events/collect reports live_disconnect, buffer_overflow, process_restart, cursor_expired, and rejects invalid cursors", () => {
+test("cursor replay boundary, scope isolation, window eviction, TTL expiry, restart, and disconnect error semantics", () => {
   let now = 1_796_454_000_000;
   const feed = new FixtureFeed();
-  const events = new FeishuEvents(feed, {}, { capacity: 1, cursorTtlMs: 60_000, now: () => now });
-  const collect = (instance: FeishuEvents, cursor: string | null) =>
-    instance.collect({ schemaVersion: 1, streamId: "live_events", intakeArguments: {}, cursor }, DEFAULT_IDENTITY);
+  const frames: Array<Record<string, unknown>> = [];
+  const dispatcher = new DirectFrameDispatcher((f) => frames.push(f));
+  const events = new FeishuEvents(feed, dispatcher, {}, { capacity: 2, cursorTtlMs: 60_000, now: () => now });
 
-  const baseline = collect(events, null);
-  assert.equal(baseline.gap, null);
+  const bind = (params: Record<string, unknown>, identity = DEFAULT_IDENTITY) =>
+    bindSubscription(parseStreamRequest(params), identity);
 
-  // 1) Live disconnect produces non-replayable gap even on empty page.
-  now += 1_000;
-  feed.transition("reconnecting");
-  const disconnected = collect(events, baseline.cursor);
-  assert.equal(disconnected.events.length, 0);
-  assert.deepEqual(disconnected.gap, {
-    kind: "live_disconnect",
-    replayable: false,
-    reason: "long_connection_disconnected",
-    sinceCursor: baseline.cursor,
-    observedAt: new Date(now).toISOString(),
-  });
-  // After committing the gap cursor, the next healthy collect clears the gap.
-  feed.transition("connected");
-  assert.equal(collect(events, disconnected.cursor).gap, null);
+  // Stream 1 opens on chat oc_alpha.
+  events.openStream(1, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" } }));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].method, "notifications/events/active");
+  const baseCursor = (frames[0].params as { cursor: string }).cursor;
+  frames.length = 0;
 
-  // 2) Ring buffer overflow produces buffer_overflow gap and returns retained tail.
-  now += 1_000;
-  feed.receive(message("evicted", "oc_alpha"));
-  feed.receive(message("retained", "oc_alpha"));
-  const overflow = collect(events, disconnected.cursor);
-  assert.equal(overflow.gap?.kind, "buffer_overflow");
-  assert.equal(overflow.gap?.replayable, false);
-  assert.equal(overflow.gap?.sinceCursor, disconnected.cursor);
-  assert.deepEqual(overflow.events.map((e) => e.sourceEventId), ["feishu:event:evt_retained"]);
-  assert.equal(collect(events, overflow.cursor).gap, null);
+  // Receive 2 messages in oc_alpha -> retained in buffer (capacity 2).
+  feed.receive(message("e1", "oc_alpha"));
+  feed.receive(message("e2", "oc_alpha"));
+  assert.equal(frames.length, 2);
+  const e1Cursor = (frames[0].params as { cursor: string }).cursor;
+  frames.length = 0;
 
-  // 3) Cursor expiration after TTL window reports cursor_expired and skips to live tail.
+  // In-window resume from e1Cursor: active carries e1Cursor, replays e2, then live e3 without gap or dup.
+  events.openStream(2, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: e1Cursor }));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].method, "notifications/events/active");
+  assert.equal((frames[0].params as { cursor: string }).cursor, e1Cursor);
+  assert.equal(frames[1].method, "notifications/events/event");
+  assert.equal((frames[1].params as { eventId: string }).eventId, "feishu:event:evt_e2");
+
+  // Cross-filter, cross-event, and cross-bot cursor swaps fail closed with INVALID_CURSOR / subscription.
+  for (const [params, identity] of [
+    [{ name: "feishu.chat.messages", arguments: { chatId: "oc_beta" }, cursor: e1Cursor }, DEFAULT_IDENTITY],
+    [{ name: "feishu.mentions", arguments: {}, cursor: e1Cursor }, DEFAULT_IDENTITY],
+    [{ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: e1Cursor }, { ...DEFAULT_IDENTITY, appId: "cli_other_bot" }],
+    [{ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: e1Cursor }, { ...DEFAULT_IDENTITY, environment: "open.larksuite.com" }],
+  ] as const) {
+    assert.throws(
+      () => bind(params, identity),
+      (err: unknown) => {
+        const data = (err as { data?: Record<string, unknown> })?.data;
+        return data?.code === "INVALID_CURSOR" && data?.scope === "subscription" && data?.retryable === false;
+      },
+    );
+  }
+
+  // Evict e1 from the capacity=2 ring buffer -> baseCursor falls outside window -> CURSOR_EXPIRED / stream.
+  feed.receive(message("e3", "oc_alpha"));
+  assert.throws(
+    () => events.openStream(3, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: baseCursor })),
+    (err: unknown) => {
+      const data = (err as { data?: Record<string, unknown> })?.data;
+      return data?.code === "CURSOR_EXPIRED" && data?.scope === "stream" && data?.retryable === false;
+    },
+  );
+
+  // TTL expiry -> CURSOR_EXPIRED / stream.
   now += 65_000;
-  const expired = collect(events, overflow.cursor);
-  assert.equal(expired.gap?.kind, "cursor_expired");
-  assert.equal(expired.gap?.replayable, false);
-  assert.equal(expired.gap?.sinceCursor, overflow.cursor);
-  assert.equal(collect(events, expired.cursor).gap, null);
-
-  // 4) Active quiet polling past half-TTL refreshes cursor so it never falsely expires.
-  now += 35_000;
-  const refreshed = collect(events, expired.cursor);
-  assert.equal(refreshed.gap, null);
-  assert.ok(refreshed.cursor && refreshed.cursor.length > 0);
-  now += 35_000;
-  assert.equal(collect(events, refreshed.cursor).gap, null);
-
-  // 5) Process restart (new epoch) reports process_restart and transitions to new epoch.
-  const restarted = new FeishuEvents(new FixtureFeed(), {}, { capacity: 8, now: () => now });
-  const restartPage = collect(restarted, refreshed.cursor);
-  assert.equal(restartPage.gap?.kind, "process_restart");
-  assert.equal(restartPage.gap?.replayable, false);
-  assert.equal(restartPage.gap?.sinceCursor, refreshed.cursor);
-  assert.deepEqual(restartPage.events, []);
-  assert.equal(collect(restarted, restartPage.cursor).gap, null);
-
-  // 6) Malformed or mismatched-app cursor fails closed with INVALID_CURSOR.
   assert.throws(
-    () => collect(restarted, "not-a-valid-cursor!!"),
-    (err: unknown) => err instanceof Error && "data" in err && (err as { data: { code: string } }).data.code === "INVALID_CURSOR",
+    () => events.openStream(4, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: e1Cursor })),
+    (err: unknown) => {
+      const data = (err as { data?: Record<string, unknown> })?.data;
+      return data?.code === "CURSOR_EXPIRED" && data?.scope === "stream" && data?.retryable === false;
+    },
   );
+
+  // Upstream disconnect while streams 1 & 2 are running -> invalidates epoch, closes WS, emits one CURSOR_EXPIRED / stream per stream.
+  frames.length = 0;
+  const closesBefore = feed.closes;
+  feed.transition("reconnecting");
+  assert.equal(feed.closes, closesBefore + 1);
+  assert.equal(events.diagnostics().liveStatus, "idle");
+  assert.equal(events.diagnostics().activeStreams, 0);
+  assert.equal(frames.length, 2);
+  for (const frame of frames) {
+    assert.ok(frame.id === 1 || frame.id === 2);
+    const error = frame.error as { data: Record<string, unknown> };
+    assert.deepEqual(error.data, {
+      schemaVersion: 1,
+      code: "CURSOR_EXPIRED",
+      scope: "stream",
+      retryable: false,
+    });
+  }
+
+  // After disconnect or restart, reusing old cursor fails with CURSOR_EXPIRED / stream without starting WS.
+  const startsBefore = feed.starts;
+  now -= 65_000;
   assert.throws(
-    () => restarted.collect(
-      { schemaVersion: 1, streamId: "live_events", intakeArguments: {}, cursor: restartPage.cursor },
-      { ...DEFAULT_IDENTITY, environment: "open.larksuite.com" },
-    ),
-    (err: unknown) => err instanceof Error && "data" in err && (err as { data: { code: string } }).data.code === "INVALID_CURSOR",
+    () => events.openStream(5, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: e1Cursor })),
+    (err: unknown) => {
+      const data = (err as { data?: Record<string, unknown> })?.data;
+      return data?.code === "CURSOR_EXPIRED" && data?.scope === "stream" && data?.retryable === false;
+    },
   );
+  assert.equal(feed.starts, startsBefore, "expired cursor on idle hub must not open WebSocket");
+
+  events.close();
 });
 
-test("resolveEvent rejects tenant-token-only mode and redacts upstream auth/permission failures", async (t) => {
+test("maxAgeMs truncation, replay queue overflow, cursor ahead, connecting-state cursors, and initial connect failure", () => {
+  const now = 1_796_454_010_000;
+  const feed = new FixtureFeed();
+  const frames: Array<Record<string, unknown>> = [];
+  const dispatcher = new DirectFrameDispatcher((f) => frames.push(f));
+  const events = new FeishuEvents(feed, dispatcher, {}, {
+    capacity: 8,
+    streamQueueCapacity: 2,
+    cursorTtlMs: 60_000,
+    now: () => now,
+  });
+  const bind = (params: Record<string, unknown>) => bindSubscription(parseStreamRequest(params), DEFAULT_IDENTITY);
+
+  events.openStream(1, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" } }));
+  frames.length = 0;
+
+  // Push seq1 (fresh), seq2 (old: 20s before now), seq3 (fresh: 1s before now).
+  feed.receive(message("m1", "oc_alpha", [], "group", { createTime: String(now - 500) }));
+  const seq1Cursor = (frames[0].params as { cursor: string }).cursor;
+  feed.receive(message("m2_old", "oc_alpha", [], "group", { createTime: String(now - 20_000) }));
+  feed.receive(message("m3_new", "oc_alpha", [], "group", { createTime: String(now - 1_000) }));
+
+  // Path A: maxAgeMs skips seq2 (matching!) and replays seq3 -> active.truncated === true and cursor stays at seq1.
+  frames.length = 0;
+  events.openStream(2, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: seq1Cursor, maxAgeMs: 5_000 }));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].method, "notifications/events/active");
+  assert.equal((frames[0].params as { truncated: boolean }).truncated, true);
+  assert.equal((frames[0].params as { cursor: string }).cursor, seq1Cursor);
+  assert.equal(frames[1].method, "notifications/events/event");
+  assert.equal((frames[1].params as { eventId: string }).eventId, "feishu:event:evt_m3_new");
+
+  // Path B: maxAgeMs skips ALL matching events (seq2 & seq3) -> active.truncated === true and cursor stays at seq1 (not boundarySeq).
+  frames.length = 0;
+  events.openStream(3, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: seq1Cursor, maxAgeMs: 500 }));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].method, "notifications/events/active");
+  assert.equal((frames[0].params as { truncated: boolean }).truncated, true);
+  assert.equal((frames[0].params as { cursor: string }).cursor, seq1Cursor);
+
+  // Replay queue overflow (streamQueueCapacity=2, 3 matching events since seq1) -> CURSOR_EXPIRED / subscription.
+  feed.receive(message("m4_new", "oc_alpha", [], "group", { createTime: String(now - 200) }));
+  assert.throws(
+    () => events.openStream(4, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: seq1Cursor })),
+    (err: unknown) => {
+      const data = (err as { data?: Record<string, unknown> })?.data;
+      return data?.code === "CURSOR_EXPIRED" && data?.scope === "subscription" && data?.retryable === false;
+    },
+  );
+  // Healthy streams and active epoch remain unaffected.
+  assert.equal(events.diagnostics().activeStreams, 3);
+
+  // Cursor ahead of current process sequence in same epoch -> INVALID_CURSOR / subscription.
+  const subAlpha = bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" } });
+  const futureCursor = encodePushCursor(subAlpha.scope, events.diagnostics().epoch!, 999, now);
+  assert.throws(
+    () => events.openStream(5, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: futureCursor })),
+    (err: unknown) => {
+      const data = (err as { data?: Record<string, unknown> })?.data;
+      return data?.code === "INVALID_CURSOR" && data?.scope === "subscription" && data?.retryable === false;
+    },
+  );
+  events.close();
+
+  // Connecting-state cursor checks + initial connect failure -> UPSTREAM_UNAVAILABLE / host / retryable: true.
+  const slowFeed = new FixtureFeed();
+  slowFeed.autoConnect = false;
+  const connFrames: Array<Record<string, unknown>> = [];
+  const connEvents = new FeishuEvents(slowFeed, new DirectFrameDispatcher((f) => connFrames.push(f)), {}, { now: () => now });
+  connEvents.openStream(10, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" } }));
+  assert.equal(connEvents.diagnostics().liveStatus, "connecting");
+
+  const connectingEpoch = connEvents.diagnostics().epoch!;
+  const sameEpochAhead = encodePushCursor(subAlpha.scope, connectingEpoch, 5, now);
+  const diffEpochCursor = encodePushCursor(subAlpha.scope, "deadbeef", 0, now);
+  assert.throws(
+    () => connEvents.openStream(11, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: sameEpochAhead })),
+    (err: unknown) => (err as { data?: { code?: string; scope?: string } })?.data?.code === "INVALID_CURSOR",
+  );
+  assert.throws(
+    () => connEvents.openStream(12, bind({ name: "feishu.chat.messages", arguments: { chatId: "oc_alpha" }, cursor: diffEpochCursor })),
+    (err: unknown) => {
+      const data = (err as { data?: Record<string, unknown> })?.data;
+      return data?.code === "CURSOR_EXPIRED" && data?.scope === "stream" && data?.retryable === false;
+    },
+  );
+
+  // Initial connect failure before reaching connected emits UPSTREAM_UNAVAILABLE / host / retryable: true.
+  slowFeed.transition("failed");
+  assert.equal(connFrames.length, 1);
+  assert.equal(connFrames[0].id, 10);
+  assert.deepEqual((connFrames[0].error as { data: unknown }).data, {
+    schemaVersion: 1,
+    code: "UPSTREAM_UNAVAILABLE",
+    scope: "host",
+    retryable: true,
+  });
+  assert.equal(connEvents.diagnostics().liveStatus, "idle");
+  connEvents.close();
+});
+
+test("FairStdioWriter handles write() === false backpressure, fair scheduling, single-stream overflow, and output failure", async () => {
+  // Part 1: Backpressure + single-stream overflow isolates overflowing stream while keeping healthy sibling + RPC intact.
+  const writtenLines: string[] = [];
+  let paused = false;
+  const output = new Writable({
+    write(chunk, _enc, cb) {
+      writtenLines.push(chunk.toString("utf8"));
+      cb();
+    },
+  });
+  const originalWrite = output.write.bind(output);
+  output.write = ((chunk: unknown) => {
+    originalWrite(chunk as string);
+    return !paused;
+  }) as typeof output.write;
+
+  const input = new PassThrough();
+  const feed = new FixtureFeed();
+  const stdioTask = runStdio(input, output, {
+    createClient: () => fakeClient(feed, DEFAULT_IDENTITY),
+    eventOptions: { streamQueueCapacity: 2, heartbeatMs: 60_000 },
+    writerOptions: { drainTimeoutMs: 5_000 },
+  });
+
+  // Open stream A (chat X) and stream B (chat Y).
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: "streamA", method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } } })}\n`);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: "streamB", method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_Y" } } })}\n`);
+  for (let i = 0; i < 50 && writtenLines.length < 2; i++) await sleep(5);
+  assert.equal(writtenLines.length, 2);
+
+  // Engage stdout backpressure on the next write.
+  paused = true;
+  // Trigger one write (enters waitingDrain), then flood stream A past streamQueueCapacity=2 while sending 1 event to stream B and 1 ping RPC.
+  feed.receive(message("x1", "oc_X"));
+  for (let i = 0; i < 50 && writtenLines.length < 3; i++) await sleep(5);
+  assert.equal(writtenLines.length, 3, "first frame written and triggered backpressure pause");
+
+  // Now writer is paused awaiting drain.
+  feed.receive(message("x2", "oc_X")); // queued (1/2)
+  feed.receive(message("x3", "oc_X")); // queued (2/2)
+  feed.receive(message("y1", "oc_Y")); // queued on B (1/2)
+  feed.receive(message("x4", "oc_X")); // overflows A! A terminated with CURSOR_EXPIRED/subscription; B intact!
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: "rpc-ping", method: "ping" })}\n`);
+  await sleep(20);
+  // While paused, no additional frames were written.
+  assert.equal(writtenLines.length, 3);
+
+  // Release backpressure via drain.
+  paused = false;
+  output.emit("drain");
+  for (let i = 0; i < 50 && writtenLines.length < 6; i++) await sleep(5);
+
+  const parsed = writtenLines.slice(3).map((line) => JSON.parse(line) as Record<string, unknown>);
+  const streamAError = parsed.find((f) => f.id === "streamA");
+  assert.ok(streamAError && "error" in streamAError, `expected terminal error for streamA: ${JSON.stringify(parsed)}`);
+  assert.deepEqual((streamAError.error as { data: unknown }).data, {
+    schemaVersion: 1,
+    code: "CURSOR_EXPIRED",
+    scope: "subscription",
+    retryable: false,
+  });
+  // No residual streamA notifications after overflow!
+  assert.equal(
+    parsed.some((f) => (f.params as { _meta?: Record<string, unknown> } | undefined)?._meta?.[SUBSCRIPTION_ID_META_KEY] === "streamA"),
+    false,
+  );
+  // Healthy stream B received y1, and interleaved ping RPC received its response!
+  assert.ok(parsed.some((f) => f.id === "rpc-ping" && "result" in f));
+  assert.ok(
+    parsed.some(
+      (f) =>
+        f.method === "notifications/events/event" &&
+        (f.params as { _meta: Record<string, unknown>; eventId: string })._meta[SUBSCRIPTION_ID_META_KEY] === "streamB" &&
+        (f.params as { eventId: string }).eventId === "feishu:event:evt_y1",
+    ),
+  );
+  // Shared WS stayed alive on same epoch for stream B!
+  assert.equal(feed.closes, 0);
+  feed.receive(message("y2", "oc_Y"));
+  for (let i = 0; i < 50 && writtenLines.length < 7; i++) await sleep(5);
+  const y2 = JSON.parse(writtenLines[6]) as { method: string; params: { eventId: string } };
+  assert.equal(y2.method, "notifications/events/event");
+  assert.equal(y2.params.eventId, "feishu:event:evt_y2");
+
+  // Closing stdin tears down remaining stream B and closes WebSocket.
+  input.end();
+  await stdioTask;
+  assert.equal(feed.closes, 1);
+
+  // Part 2: Permanent output stall triggers drainTimeoutMs failure and tears down all streams & WS.
+  const stalledOutput = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+  stalledOutput.write = (() => false) as typeof stalledOutput.write;
+  const stalledInput = new PassThrough();
+  const stalledFeed = new FixtureFeed();
+  const stalledRun = runStdio(stalledInput, stalledOutput, {
+    createClient: () => fakeClient(stalledFeed, DEFAULT_IDENTITY),
+    writerOptions: { drainTimeoutMs: 40 },
+  });
+  stalledInput.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } } })}\n`);
+  await stalledRun;
+  assert.equal(stalledFeed.closes, 1, "stalled stdout must tear down WS instead of buffering unboundedly");
+
+  // Part 3: Output error closes streams and tears down WS cleanly.
+  const errOutput = new PassThrough();
+  const errInput = new PassThrough();
+  const errFeed = new FixtureFeed();
+  const errRun = runStdio(errInput, errOutput, {
+    createClient: () => fakeClient(errFeed, DEFAULT_IDENTITY),
+  });
+  errInput.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } } })}\n`);
+  await sleep(20);
+  errOutput.emit("error", new Error("EPIPE"));
+  await errRun;
+  assert.equal(errFeed.closes, 1, "output error must close WS");
+
+  // Part 4: Round-robin fairness between two equally busy streams.
+  const fairLines: string[] = [];
+  const fairOut = new Writable({
+    write(chunk, _enc, cb) {
+      fairLines.push(chunk.toString("utf8"));
+      cb();
+    },
+  });
+  const writer = new FairStdioWriter(fairOut);
+  const queues = new Map<string, Array<Record<string, unknown>>>([
+    ["s1", [{ s: 1, n: 1 }, { s: 1, n: 2 }, { s: 1, n: 3 }]],
+    ["s2", [{ s: 2, n: 1 }, { s: 2, n: 2 }, { s: 2, n: 3 }]],
+  ]);
+  writer.setStreamPuller((key) => {
+    const q = queues.get(key);
+    if (!q || q.length === 0) return null;
+    const frame = q.shift()!;
+    return { frame, hasMore: q.length > 0 };
+  });
+  writer.notifyStreamReady("s1");
+  writer.notifyStreamReady("s2");
+  await writer.flushAndClose();
+  assert.deepEqual(
+    fairLines.map((l) => JSON.parse(l)),
+    [{ s: 1, n: 1 }, { s: 2, n: 1 }, { s: 1, n: 2 }, { s: 2, n: 2 }, { s: 1, n: 3 }, { s: 2, n: 3 }],
+  );
+
+  // Part 5: FEISHU_STDOUT_DRAIN_TIMEOUT_MS bounds, malformed JSON (-32700), and stdin EOF aborting hung identity lookup.
+  assert.equal(parseDrainTimeoutMs({ FEISHU_STDOUT_DRAIN_TIMEOUT_MS: "1" }), 1);
+  assert.equal(parseDrainTimeoutMs({ FEISHU_STDOUT_DRAIN_TIMEOUT_MS: "2147483647" }), 2_147_483_647);
+  for (const badVal of ["0", "-1", "2147483648", "abc"]) {
+    assert.throws(() => parseDrainTimeoutMs({ FEISHU_STDOUT_DRAIN_TIMEOUT_MS: badVal }));
+  }
+
+  const badJsonOut = new PassThrough();
+  const badJsonIn = new PassThrough();
+  const hungFeed = new FixtureFeed();
+  const hungClient = fakeClient(hungFeed, DEFAULT_IDENTITY);
+  hungClient.verifyAppIdentity = () => new Promise<VerifiedAppIdentity>(() => {}); // never resolves
+  const hungRun = runStdio(badJsonIn, badJsonOut, { createClient: () => hungClient });
+  badJsonIn.write("{not-valid-json\n");
+  badJsonIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: "hung-1", method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } } })}\n`);
+  await sleep(15);
+  // Closing stdin must abort the hung identity verification and exit promptly without hanging.
+  badJsonIn.end();
+  await hungRun;
+  const badJsonFrame = JSON.parse(badJsonOut.read().toString("utf8").trim()) as { id: unknown; error: { code: number } };
+  assert.equal(badJsonFrame.id, null);
+  assert.equal(badJsonFrame.error.code, -32700);
+});
+
+test("events/stream rejects tenant-token-only mode and redacts upstream auth/permission/rate/transport failures", async (t) => {
   const token = "fixture_app_token_secret";
   const secret = "fixture_app_secret_value";
   let mode: "ok" | "auth401" | "perm403" | "rate429" | "down503" = "ok";
@@ -461,14 +833,15 @@ test("resolveEvent rejects tenant-token-only mode and redacts upstream auth/perm
   await new Promise<void>((ready) => http.once("listening", ready));
   const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}/open-apis`;
 
-  // Tenant-token-only mode cannot resolve live events.
+  // Tenant-token-only mode cannot open live event streams.
   const tokenOnlyServer = createServer(() => new FeishuClient({
     FEISHU_TENANT_ACCESS_TOKEN: token,
     FEISHU_API_BASE: base,
   }));
+  t.after(() => tokenOnlyServer.close());
   const tokenOnlyRes = await tokenOnlyServer.handle({
-    jsonrpc: "2.0", id: 1, method: "events/resolve",
-    params: { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: "oc_main" } },
+    jsonrpc: "2.0", id: 1, method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_main" } },
   });
   assert.ok(tokenOnlyRes && "error" in tokenOnlyRes);
   assert.equal(tokenOnlyRes.error.data?.code, "AUTHENTICATION_FAILED");
@@ -485,30 +858,35 @@ test("resolveEvent rejects tenant-token-only mode and redacts upstream auth/perm
     const srv = createServer(() => new FeishuClient({
       FEISHU_APP_ID: "cli_fixture", FEISHU_APP_SECRET: secret, FEISHU_API_BASE: base,
     }));
-    const res = await srv.handle({
-      jsonrpc: "2.0", id: 1, method: "events/resolve",
-      params: { schemaVersion: 1, name: "feishu.mentions", arguments: {} },
-    });
-    assert.ok(res && "error" in res);
-    assert.equal(res.error.data?.code, expectedCode);
-    assert.equal(res.error.data?.retryable, expectedRetryable);
-    assert.ok(!JSON.stringify(res).includes(token));
-    assert.ok(!JSON.stringify(res).includes(secret));
+    try {
+      const res = await srv.handle({
+        jsonrpc: "2.0", id: 1, method: "events/stream",
+        params: { name: "feishu.mentions", arguments: {} },
+      });
+      assert.ok(res && "error" in res);
+      assert.equal(res.error.data?.code, expectedCode);
+      assert.equal(res.error.data?.retryable, expectedRetryable);
+      assert.ok(!JSON.stringify(res).includes(token));
+      assert.ok(!JSON.stringify(res).includes(secret));
+    } finally {
+      srv.close();
+    }
   }
 
-  // Happy path: resolveEvent + outbound tool calls with redaction.
+  // Happy path: verifyAppIdentity + outbound tool calls with redaction.
   mode = "ok";
   const client = new FeishuClient({
     FEISHU_APP_ID: "cli_fixture", FEISHU_APP_SECRET: secret, FEISHU_API_BASE: base,
   });
-  const resolved = await resolveEvent(client, {
-    schemaVersion: 1, name: "feishu.mentions", arguments: {},
-  });
-  assert.equal(resolved.result.verifiedUpstream.principalId, "cli_fixture");
-  assert.equal(resolved.result.verifiedUpstream.environment, `127.0.0.1:${(http.address() as AddressInfo).port}`);
-  assert.equal(resolved.identity.botOpenId, "ou_bot");
+  t.after(() => client.close());
+  const identity = await client.verifyAppIdentity();
+  assert.equal(identity.appId, "cli_fixture");
+  assert.equal(identity.environment, `127.0.0.1:${(http.address() as AddressInfo).port}`);
+  assert.equal(identity.botOpenId, "ou_bot");
 
-  const { handle } = createServer(() => client);
+  const happyServer = createServer(() => client);
+  t.after(() => happyServer.close());
+  const { handle } = happyServer;
   const call = (name: string, args: object) => handle({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
   });

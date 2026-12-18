@@ -4,7 +4,7 @@ import nodeHttp, { Agent, createServer as createHttpServer, type Server, type Se
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
-import type { CollectEventsResult } from "../src/events";
+import { SUBSCRIPTION_ID_META_KEY } from "../src/events";
 import { FeishuClient, MESSAGE_EVENT } from "../src/feishu";
 import { createServer } from "../src/server";
 
@@ -57,7 +57,7 @@ function messageFrame(id: string, chatId = "oc_fixture", mentionOpenIds: string[
   ]);
 }
 
-test("official SDK: multi-connection competition splits events while exclusive v1 uses one WS receiver and reports reconnect gaps",
+test("official SDK: multi-connection competition splits events while Push shares one WS, invalidates epoch on disconnect, and closes on last exit",
   { timeout: 15_000 }, async (t) => {
     const appId = "cli_0123456789abcdef";
     const appSecret = "loopback-fixture-secret";
@@ -68,15 +68,13 @@ test("official SDK: multi-connection competition splits events while exclusive v
     const requests: { method?: string; url?: string; auth?: string; body: unknown }[] = [];
     let port: number;
     let discoveries = 0;
-    let holdDiscoveryAt: number | undefined;
-    let reconnectResponse: ServerResponse | undefined;
     const json = (res: ServerResponse, value: object, status = 200) =>
       res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     const discover = (res: ServerResponse) => json(res, {
       code: 0,
       data: {
         URL: `ws://127.0.0.1:${port}/fixture?device_id=1&service_id=1`,
-        ClientConfig: { PingInterval: 60, ReconnectCount: 2, ReconnectInterval: 1, ReconnectNonce: 0 },
+        ClientConfig: { PingInterval: 60, ReconnectCount: 2, ReconnectInterval: 0, ReconnectNonce: 0 },
       },
     });
     const http = createHttpServer((req, res) => {
@@ -99,7 +97,7 @@ test("official SDK: multi-connection competition splits events while exclusive v
         if (req.method === "POST") {
           switch (req.url) {
             case "/callback/ws/endpoint":
-              if (++discoveries === holdDiscoveryAt) { reconnectResponse = res; return; }
+              discoveries++;
               return discover(res);
             case "/open-apis/auth/v3/tenant_access_token/internal":
               return json(res, { code: 0, tenant_access_token: token, expire: 7200 });
@@ -115,7 +113,6 @@ test("official SDK: multi-connection competition splits events while exclusive v
       FEISHU_APP_ID: appId,
       FEISHU_APP_SECRET: appSecret,
       FEISHU_API_BASE: `http://127.0.0.1:${port}`,
-      FEISHU_POLL_INTERVAL_MS: "20",
     });
 
     // Keep both axios environment proxies and a Node startup proxy off loopback.
@@ -171,7 +168,6 @@ test("official SDK: multi-connection competition splits events while exclusive v
       await sleep(10, undefined, { signal: t.signal });
     }
     assert.ok(readyA && readyB, "both competing SDK clients should reach connected state");
-    // Feishu pushes each event to at most one competing connection (round-robin).
     const competingPeers = [peerA, peerB];
     for (let i = 0; i < 4; i++) {
       competingPeers[i % competingPeers.length].send(messageFrame(`split_${i}`));
@@ -189,16 +185,18 @@ test("official SDK: multi-connection competition splits events while exclusive v
       await sleep(10, undefined, { signal: t.signal });
     }
 
-    // Part 2: Exclusive Contract v1 path — resolve + tools open 0 WS connections,
-    // collect opens exactly 1 WS connection for both descriptors, and reports reconnect gap.
-    const discoveriesBeforeExclusive = discoveries;
-    holdDiscoveryAt = discoveriesBeforeExclusive + 2;
-
-    const server = createServer(() => new FeishuClient(env()));
+    // Part 2: Push path — discovery & tools open 0 WS connections; concurrent streams
+    // share 1 WS connection, route to both subscriptions, invalidate epoch on disconnect
+    // without silent reconnect masking the gap, and cleanly reopen on a fresh stream.
+    const discoveriesBeforePush = discoveries;
+    const frames: Array<Record<string, unknown>> = [];
+    const server = createServer(() => new FeishuClient(env()), undefined, {}, {
+      onStreamFrame: (frame) => frames.push(frame),
+    });
     cleanupServers.push(() => server.close());
 
-    async function rpc<T>(method: string, params: object): Promise<T> {
-      const response = await server.handle({ jsonrpc: "2.0", id: 1, method, params });
+    async function rpc<T>(method: string, params: object, id = 1): Promise<T> {
+      const response = await server.handle({ jsonrpc: "2.0", id, method, params });
       assert.ok(response && "result" in response, JSON.stringify(response));
       return response.result as T;
     }
@@ -208,88 +206,116 @@ test("official SDK: multi-connection competition splits events while exclusive v
     });
     const selected = discovery.structuredContent.chats[0].chatId;
     assert.equal(selected, chatId);
+    assert.equal(discoveries, discoveriesBeforePush, "tools/call must not open WS connections");
 
-    const resolvedChat = await rpc<{ stream: { streamId: string }; verifiedUpstream: { principalId: string } }>(
-      "events/resolve",
-      { schemaVersion: 1, name: "feishu.chat.messages", arguments: { chatId: selected } },
-    );
-    const resolvedMention = await rpc<{ stream: { streamId: string }; route: unknown }>(
-      "events/resolve",
-      { schemaVersion: 1, name: "feishu.mentions", arguments: {} },
-    );
-    assert.equal(resolvedChat.stream.streamId, "live_events");
-    assert.equal(resolvedMention.stream.streamId, "live_events");
-    assert.equal(resolvedChat.verifiedUpstream.principalId, appId);
-    assert.equal(discoveries, discoveriesBeforeExclusive, "resolve and tools/call must not open WS connections");
-
-    const collect = (cursor: string | null) => rpc<CollectEventsResult>("events/collect", {
-      schemaVersion: 1, streamId: "live_events", intakeArguments: {}, cursor,
-    });
-    async function until(cursor: string, description: string, condition: (result: CollectEventsResult) => boolean) {
-      for (let attempt = 0; attempt < 200; attempt++) {
-        const result = await collect(cursor);
-        if (condition(result)) return result;
-        await sleep(10, undefined, { signal: t.signal });
-      }
-      assert.fail(`Timed out waiting for ${description}`);
-    }
-
-    const [[firstPeer], baseline] = await Promise.all([accept(), collect(null)]);
-    assert.deepEqual(baseline.events, []);
-    assert.equal(baseline.gap, null);
-    assert.equal(discoveries, discoveriesBeforeExclusive + 1, "exactly one WS receiver opened");
+    const conn1 = accept();
+    const [openChat, openMention] = await Promise.all([
+      server.handle({ jsonrpc: "2.0", id: 10, method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: selected } } }),
+      server.handle({ jsonrpc: "2.0", id: 11, method: "events/stream", params: { name: "feishu.mentions", arguments: {} } }),
+    ]);
+    assert.equal(openChat, null);
+    assert.equal(openMention, null);
+    const [firstPeer] = await conn1;
+    assert.equal(discoveries, discoveriesBeforePush + 1, "exactly one WS receiver opened for both streams");
     assert.equal(ws.clients.size, 1);
-    for (let attempt = 0; attempt < 200 && server.diagnostics()?.liveStatus !== "connected"; attempt++) {
+
+    for (let attempt = 0; attempt < 200 && frames.length < 2; attempt++) {
       await sleep(10, undefined, { signal: t.signal });
     }
-    assert.equal(server.diagnostics()?.liveStatus, "connected");
+    assert.equal(frames.length, 2);
+    assert.deepEqual(frames.map((f) => f.method), ["notifications/events/active", "notifications/events/active"]);
+    const firstChatCursor = (frames[0].params as { cursor: string }).cursor;
+    frames.length = 0;
 
     firstPeer.send(messageFrame("first", chatId, [botOpenId]));
-    const received = await until(baseline.cursor!, "first message", (result) => result.events.length > 0);
-    assert.deepEqual(
-      received.events.map(({ sourceEventId, eventType, eligibleDescriptors, payload }) => [
-        sourceEventId, eventType, eligibleDescriptors, payload.chatId, payload.messageId,
-      ]),
-      [["feishu:event:evt_first", MESSAGE_EVENT, ["feishu.chat.messages", "feishu.mentions"], chatId, "om_first"]],
-    );
-    assert.deepEqual(received.events[0].routingKeys.mention_open_id, [botOpenId]);
-    assert.deepEqual(received.events[0].descriptorHints, { "feishu.mentions": { wakeClass: "immediate" } });
-    assert.equal(received.gap, null);
+    for (let attempt = 0; attempt < 200 && frames.length < 2; attempt++) {
+      await sleep(10, undefined, { signal: t.signal });
+    }
+    assert.equal(frames.length, 2);
+    const subIds = frames.map((f) => ((f.params as Record<string, unknown>)._meta as Record<string, unknown>)[SUBSCRIPTION_ID_META_KEY]);
+    assert.deepEqual(subIds.sort(), [10, 11]);
+    for (const f of frames) {
+      assert.equal(f.method, "notifications/events/event");
+      const p = f.params as { eventId: string; data: { chatId: string; messageId: string } };
+      assert.equal(p.eventId, "feishu:event:evt_first");
+      assert.equal(p.data.chatId, chatId);
+      assert.equal(p.data.messageId, "om_first");
+    }
 
     // Outbound reply via tools/call must not open a second WS connection.
-    const text = "Reply to the received event";
     const reply = await rpc<{ isError?: boolean; structuredContent?: unknown }>("tools/call", {
-      name: "send_text", arguments: { replyToMessageId: received.events[0].payload.messageId, text },
-    });
+      name: "send_text", arguments: { replyToMessageId: "om_first", text: "Reply to event" },
+    }, 20);
     assert.equal(reply.isError, undefined);
     assert.deepEqual(reply.structuredContent, { messageId: "om_reply", chatId });
     assert.equal(ws.clients.size, 1);
 
-    // Terminate socket -> live_disconnect gap surfaced -> reconnect resumes on new socket.
+    // Terminate socket -> epoch invalidated immediately, both streams get CURSOR_EXPIRED/stream,
+    // and SDK does NOT silently reconnect behind our back.
+    frames.length = 0;
     firstPeer.terminate();
-    const offline = await until(received.cursor!, "reconnect discovery", () => reconnectResponse !== undefined);
-    assert.equal(offline.gap?.kind, "live_disconnect");
-    assert.equal(offline.gap?.replayable, false);
-    assert.equal(offline.gap?.sinceCursor, received.cursor);
-    assert.ok(reconnectResponse);
-
-    const reconnected = accept();
-    discover(reconnectResponse);
-    const [secondPeer] = await reconnected;
-    for (let attempt = 0; attempt < 200 && server.diagnostics()?.liveStatus !== "connected"; attempt++) {
+    for (let attempt = 0; attempt < 200 && frames.length < 2; attempt++) {
       await sleep(10, undefined, { signal: t.signal });
     }
-    assert.equal(server.diagnostics()?.liveStatus, "connected");
-
-    secondPeer.send(messageFrame("second", chatId));
-    const resumed = await until(offline.cursor!, "message on the new socket", (result) => result.events.length > 0);
-    assert.deepEqual(resumed.events.map(({ payload }) => payload.messageId), ["om_second"]);
-    assert.equal(resumed.gap, null);
-
-    // Closing server prevents late frames from entering buffer.
-    server.close();
-    secondPeer.send(messageFrame("after_close", chatId));
-    await sleep(30, undefined, { signal: t.signal });
+    assert.equal(frames.length, 2);
+    assert.deepEqual(frames.map((f) => f.id).sort(), [10, 11]);
+    for (const f of frames) {
+      assert.deepEqual((f.error as { data: unknown }).data, {
+        schemaVersion: 1,
+        code: "CURSOR_EXPIRED",
+        scope: "stream",
+        retryable: false,
+      });
+    }
+    await sleep(120, undefined, { signal: t.signal });
+    assert.equal(discoveries, discoveriesBeforePush + 1, "disconnect must not auto-reconnect and mask gap");
     assert.equal(ws.clients.size, 0);
+
+    // Reusing old cursor is rejected with CURSOR_EXPIRED/stream without opening WS.
+    const staleRetry = await server.handle({
+      jsonrpc: "2.0", id: 30, method: "events/stream",
+      params: { name: "feishu.chat.messages", arguments: { chatId: selected }, cursor: firstChatCursor },
+    });
+    assert.ok(staleRetry && "error" in staleRetry);
+    assert.deepEqual(staleRetry.error.data, {
+      schemaVersion: 1,
+      code: "CURSOR_EXPIRED",
+      scope: "stream",
+      retryable: false,
+    });
+    assert.equal(discoveries, discoveriesBeforePush + 1);
+
+    // Opening a fresh stream (cursor: null) starts a new epoch on a fresh WebSocket.
+    frames.length = 0;
+    const conn2 = accept();
+    const reopened = await server.handle({
+      jsonrpc: "2.0", id: 31, method: "events/stream",
+      params: { name: "feishu.chat.messages", arguments: { chatId: selected }, cursor: null },
+    });
+    assert.equal(reopened, null);
+    const [secondPeer] = await conn2;
+    assert.equal(discoveries, discoveriesBeforePush + 2);
+    for (let attempt = 0; attempt < 200 && frames.length < 1; attempt++) {
+      await sleep(10, undefined, { signal: t.signal });
+    }
+    assert.equal(frames[0].method, "notifications/events/active");
+
+    frames.length = 0;
+    secondPeer.send(messageFrame("second", chatId));
+    for (let attempt = 0; attempt < 200 && frames.length < 1; attempt++) {
+      await sleep(10, undefined, { signal: t.signal });
+    }
+    assert.equal((frames[0].params as { data: { messageId: string } }).data.messageId, "om_second");
+
+    // Cancelling the last stream closes the WS cleanly and drops late frames.
+    frames.length = 0;
+    await server.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 31 } });
+    for (let attempt = 0; attempt < 100 && ws.clients.size > 0; attempt++) {
+      await sleep(10, undefined, { signal: t.signal });
+    }
+    assert.equal(ws.clients.size, 0);
+    secondPeer.send(messageFrame("after_cancel", chatId));
+    await sleep(30, undefined, { signal: t.signal });
+    assert.equal(frames.length, 0);
     assert.ok(requests.some(({ url }) => url === "/open-apis/bot/v3/info"));
   });

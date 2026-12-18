@@ -8,6 +8,7 @@ import { FeishuError, nonEmpty, record, type RecordValue } from "./common";
 export const MESSAGE_EVENT = "im.message.receive_v1";
 const DEFAULT_BASE = "https://open.feishu.cn/open-apis";
 const MAX_RETRY_AFTER_MS = 600_000;
+const IDENTITY_REQUEST_TIMEOUT_MS = 10_000;
 const silentLogger: Logger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 
 const AUTH_API_CODES = new Set([10003, 10014, 99991661, 99991663, 99991664, 99991668, 99991671, 99991677]);
@@ -39,7 +40,7 @@ export interface LiveFeed {
 export interface AppIdentityApi {
   readonly env: NodeJS.ProcessEnv;
   readonly environment: string;
-  verifyAppIdentity(): Promise<VerifiedAppIdentity>;
+  verifyAppIdentity(signal?: AbortSignal): Promise<VerifiedAppIdentity>;
 }
 
 export interface Outbound {
@@ -127,7 +128,7 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
   private botIdentity?: Promise<string>;
   private verifiedApp?: Promise<VerifiedAppIdentity>;
   private ws?: WSClient;
-  private closed = false;
+  private liveGeneration = 0;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
     this.env = env;
@@ -159,9 +160,10 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
     if (!this.appId || !this.appSecret) {
       throw new FeishuAuthError("Live Feishu events require FEISHU_APP_ID and FEISHU_APP_SECRET.");
     }
-    if (this.closed || this.ws) return;
+    if (this.ws) return;
+    const generation = ++this.liveGeneration;
     const safeReceive = (event: unknown) => {
-      if (this.closed) return;
+      if (this.liveGeneration !== generation) return;
       const obj = record(event);
       if (obj && !nonEmpty(obj.event_type) && !nonEmpty(record(obj.header)?.event_type)) {
         receive({ ...obj, event_type: MESSAGE_EVENT });
@@ -170,7 +172,7 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
       receive(event);
     };
     const safeTransition = (status: ConnectionState) => {
-      if (this.closed) return;
+      if (this.liveGeneration !== generation) return;
       transition(status);
     };
     const eventDispatcher = new EventDispatcher({ logger: silentLogger }).register({
@@ -190,18 +192,29 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
   }
 
   close(): void {
-    this.closed = true;
+    this.liveGeneration++;
     const ws = this.ws;
     this.ws = undefined;
-    ws?.close({ force: true });
+    if (!ws) return;
+    ws.close({ force: true });
+    // If close() ran synchronously inside WSClient's onReconnecting callback,
+    // reConnect() still schedules its reconnect timer immediately after returning;
+    // closing again on the microtask clears that timer without reconnecting.
+    queueMicrotask(() => {
+      try {
+        ws.close({ force: true });
+      } catch {
+        // Ignore duplicate close errors on an already terminated socket.
+      }
+    });
   }
 
   /**
-   * Side-effect-free upstream app and environment verification for `events/resolve`
-   * and `events/collect`. Verifies app credentials via `GET /open-apis/bot/v3/info`
-   * without opening a WebSocket or consuming events.
+   * Side-effect-free upstream app and environment verification for `events/stream`.
+   * Verifies app credentials via `GET /open-apis/bot/v3/info` with a bounded
+   * timeout without opening a WebSocket or consuming events.
    */
-  verifyAppIdentity(): Promise<VerifiedAppIdentity> {
+  verifyAppIdentity(signal?: AbortSignal): Promise<VerifiedAppIdentity> {
     if (!this.appId || !this.appSecret) {
       return Promise.reject(new FeishuAuthError("Live Feishu events require FEISHU_APP_ID and FEISHU_APP_SECRET."));
     }
@@ -209,13 +222,17 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
       return Promise.reject(new FeishuIdentityError("FEISHU_APP_ID is invalid."));
     }
     const appId = this.appId;
-    this.verifiedApp ??= this.fetchBotOpenId()
+    if (this.verifiedApp) return this.verifiedApp;
+    const lookup = this.fetchBotOpenId(signal)
       .then((botOpenId) => ({ appId, environment: this.environment, botOpenId }))
       .catch((error) => {
-        this.verifiedApp = undefined;
+        if (this.verifiedApp === lookup) {
+          this.verifiedApp = undefined;
+        }
         throw error;
       });
-    return this.verifiedApp;
+    this.verifiedApp = lookup;
+    return lookup;
   }
 
   botOpenId(): Promise<string> {
@@ -226,10 +243,18 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
     return this.botIdentity;
   }
 
-  private async fetchBotOpenId(): Promise<string> {
+  private async fetchBotOpenId(signal?: AbortSignal): Promise<string> {
     let raw: unknown;
     try {
-      raw = await this.api.request({ method: "GET", url: "/open-apis/bot/v3/info" }, this.options);
+      raw = await this.api.request(
+        {
+          method: "GET",
+          url: "/open-apis/bot/v3/info",
+          timeout: IDENTITY_REQUEST_TIMEOUT_MS,
+          ...(signal === undefined ? {} : { signal }),
+        },
+        this.options,
+      );
     } catch (error) {
       classifyUpstreamFailure(error);
     }
