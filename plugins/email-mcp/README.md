@@ -53,6 +53,26 @@ folder can be reported; a message deleted before it can be inspected may no
 longer be available. Graph relies on the server's `changeType=created` filter
 for full delta items, which do not identify their operation explicitly.
 
+### Shared equivalent polls
+
+The server keeps one provider instance per configured account. Concurrent
+`events/poll` requests that would ask the provider the same thing (same
+account, mailbox, decoded cursor state, `initialFetchLimit`, effective
+`maxEvents` and JMAP `syncMode`/`pollingWindow`) share one in-flight
+`provider.poll()`. A successful, validated raw page is kept for 2 seconds (at
+most 64 pages and 8 MiB in total; a page over 1 MiB is not kept), so an
+identical request inside that window is answered from memory. Arguments and
+cursor ownership are checked first: a rejected request never reaches the
+provider, and `addressAllowlist`, `maxAgeMs`, deduplication, paging, cursors
+and `nextPollMs` are still applied per subscription.
+
+Visible delay: a request repeated with an unchanged cursor within 2 seconds
+returns the earlier page, so mail that arrives in that window is reported by
+the next request after the window. A request with a new cursor always reads
+upstream. Failed or invalid pages are never kept. Tools still run one at a
+time and are refused while a poll is in progress. Sharing is in-process only:
+no push, IDLE, webhook, database or cross-process cache.
+
 ### JMAP synchronization
 
 If several mailboxes have the `inbox` role, set `EMAIL_MAILBOX` to the exact
@@ -231,8 +251,8 @@ explicit-account mode) refuses attachment requests.
 ## Verification
 
 `npm run test --workspace @holon-run/agentinbox-plugin-email` runs protocol
-mocks for all four providers, stdio discovery, body and attachment security
-checks. No live mailbox is needed for these tests.
+mocks for all four providers, shared equivalent polls, stdio discovery, body
+and attachment security checks. No live mailbox is needed for these tests.
 
 For a Holon acceptance check, the local operator can use an isolated
 `HOLON_HOME`, a test agent, and a disposable mailbox (no production bindings).

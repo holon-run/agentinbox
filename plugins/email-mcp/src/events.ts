@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { InvalidParams, PluginError, record, type Attachment, type Json, type Message, type Provider } from "./provider";
+import { type PageStore } from "./poll_share";
+import { InvalidParams, PluginError, record, type Attachment, type JmapSync, type Json, type Message, type Provider } from "./provider";
 
 export const NAME = "email.message.received";
 export const kinds = ["imap", "jmap", "gmail", "graph"] as const;
@@ -10,6 +11,8 @@ export interface Mailbox {
   scope: string;
   endpoint?: string;
   provider: Provider;
+  // Set by the server that owns this account instance; absent for one-off callers.
+  pages?: PageStore;
 }
 
 export const descriptor = {
@@ -135,16 +138,33 @@ export async function pollEvents(box: Mailbox, params: Json, now = Date.now()) {
   const scope = digest(JSON.stringify([box.scope, allow]));
   const previous = checkpoint(params.cursor, scope);
   if (maxEvents === 0) return { resultType: "complete", events: [], cursor: typeof params.cursor === "string" ? params.cursor : null, hasMore: false, nextPollMs };
-  const page = await box.provider.poll(previous, initial, maxEvents,
-    box.kind === "jmap" ? { syncMode, pollingWindow } : undefined);
-  if (page.messages.length > maxEvents) throw new PluginError("Email provider exceeded the poll event limit.");
+  const sync = (box.kind === "jmap" ? { syncMode, pollingWindow } : undefined) as JmapSync | undefined;
+  const read = async () => {
+    const page = await box.provider.poll(previous, initial, maxEvents, sync);
+    // Only a page every equivalent caller can accept is shared.
+    if (page.messages.length > maxEvents) throw new PluginError("Email provider exceeded the poll event limit.");
+    for (const item of page.messages) {
+      if (!goodId(item.messageId)) throw new PluginError("Email provider returned an invalid message ID.");
+    }
+    return page;
+  };
+  // Equivalent reads differ in nothing the provider observes. The digest keeps
+  // raw cursors out of the key.
+  const key = digest(JSON.stringify([box.kind, box.scope, box.mailbox, previous ?? null, initial, maxEvents, sync ?? null]));
+  let page;
+  try {
+    page = await (box.pages ? box.pages.load(key, read) : read());
+  } catch (error) {
+    box.pages?.evict(key);
+    throw error;
+  }
   const cursor = Buffer.from(JSON.stringify({ v: 1, scope, state: page.state })).toString("base64url");
   if (cursor.length > CURSOR_LIMIT || (page.hasMore && cursor === params.cursor && !page.messages.length)) {
+    box.pages?.evict(key);
     throw new PluginError("Email provider cursor exceeds limits or made no progress.");
   }
   const seen = new Set<string>();
   const events = page.messages.flatMap(item => {
-    if (!goodId(item.messageId)) throw new PluginError("Email provider returned an invalid message ID.");
     if (seen.has(item.messageId)) return [];
     seen.add(item.messageId);
     if (allow.length && (!item.from || !allow.includes(sender(item.from)))) return [];
