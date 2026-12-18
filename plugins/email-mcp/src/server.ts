@@ -2,6 +2,7 @@
 import { createInterface } from "node:readline";
 import { configuredMailbox } from "./config";
 import { descriptor, NAME, pollEvents, type Mailbox } from "./events";
+import { PageStore } from "./poll_share";
 import { InvalidParams, PluginError, record } from "./provider";
 import { outboundPolicy, outboundTools, send, submit } from "./outbound";
 import { attachmentPolicy, callTool, toolList } from "./tools";
@@ -26,9 +27,27 @@ export function createServer(
   deliver = submit,
 ) {
   let busy = false;
-  // Use one operation at a time (especially for attachment downloads).
-  async function exclusive<T>(work: () => Promise<T>): Promise<T> {
+  let reading = 0;
+  let mailbox: Mailbox | undefined;
+  // One account has one provider instance and one page store; a failed
+  // configuration is retried on the next request.
+  function account(): Mailbox {
+    if (!mailbox) {
+      const box = mailboxFactory();
+      box.pages ??= new PageStore(now);
+      mailbox = box;
+    }
+    return mailbox;
+  }
+  // Polls read concurrently and share equivalent upstream requests; tools
+  // still use one operation at a time (especially for attachment downloads).
+  async function shared<T>(work: () => Promise<T>): Promise<T> {
     if (busy) throw new PluginError("An email operation is already in progress; retry later.");
+    reading++;
+    try { return await work(); } finally { reading--; }
+  }
+  async function exclusive<T>(work: () => Promise<T>): Promise<T> {
+    if (busy || reading) throw new PluginError("An email operation is already in progress; retry later.");
     busy = true;
     try { return await work(); } finally { busy = false; }
   }
@@ -64,7 +83,7 @@ export function createServer(
         case "events/poll": {
           if (typeof params.name !== "string") throw new InvalidParams("An event name is required.");
           if (params.name !== NAME) return fail(-32023, "Unknown email event.", "event");
-          const result = await exclusive(() => pollEvents(mailboxFactory(), params, now()));
+          const result = await shared(() => pollEvents(account(), params, now()));
           const decoded = typeof result.cursor === "string" ? Buffer.from(result.cursor, "base64url").toString("utf8") : "";
           if (secrets.some(s => s.length >= 8 && decoded.includes(s))) {
             throw new PluginError("Email provider returned an unsafe cursor.");
@@ -87,8 +106,8 @@ export function createServer(
           try {
             const name = params.name;
             const result = await exclusive(async () => name === "send_text" || name === "reply_text"
-              ? send(outboundPolicy(env), name, params.arguments, mailboxFactory, deliver)
-              : callTool(mailboxFactory(), name, params.arguments, attachmentPolicy(env), clean));
+              ? send(outboundPolicy(env), name, params.arguments, account, deliver)
+              : callTool(account(), name, params.arguments, attachmentPolicy(env), clean));
             const text = JSON.stringify(result);
             return ok({ content: [{ type: "text", text }], structuredContent: result });
           } catch (error) {
@@ -103,8 +122,10 @@ export function createServer(
   };
 }
 
-export async function runStdio(input: NodeJS.ReadableStream, output: NodeJS.WritableStream) {
-  const handle = createServer();
+export async function runStdio(
+  input: NodeJS.ReadableStream, output: NodeJS.WritableStream,
+  handle: (value: unknown) => Promise<Response | null> = createServer(),
+) {
   const rl = createInterface({ input, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
   function write(response: Response | null) {
