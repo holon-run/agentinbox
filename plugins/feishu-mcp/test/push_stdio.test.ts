@@ -44,7 +44,7 @@ function makeMessageFrame(
   id: string,
   chatId: string,
   mentionOpenIds: string[] = [],
-  options: { chatType?: string; extraText?: string } = {},
+  options: { chatType?: string; extraText?: string; createTime?: string } = {},
 ): Buffer {
   const headers = { type: "event", message_id: `frame_${id}`, trace_id: `trace_${id}`, sum: "1", seq: "0" };
   const text = options.extraText ? `hello ${id} ${options.extraText}` : `hello ${id}`;
@@ -61,12 +61,34 @@ function makeMessageFrame(
           chat_id: chatId,
           chat_type: options.chatType ?? "group",
           message_type: "text",
+          ...(options.createTime === undefined ? {} : { create_time: options.createTime }),
           content: JSON.stringify({ text }),
           mentions: mentionOpenIds.map((open_id) => ({ id: { open_id } })),
         },
       },
     })),
   ]);
+}
+
+function assertClosedTerminalError(
+  frame: Record<string, unknown>,
+  expectedId: string | number,
+  expectedCode: string,
+  expectedScope: string,
+): void {
+  assert.equal(frame.jsonrpc, "2.0");
+  assert.equal(frame.id, expectedId);
+  assert.equal("result" in frame, false, "terminal error must not include result");
+  const error = frame.error as { code: number; message: string; data: Record<string, unknown> };
+  assert.equal(typeof error.code, "number");
+  assert.equal(typeof error.message, "string");
+  assert.deepEqual(Object.keys(error.data).sort(), ["code", "retryable", "schemaVersion", "scope"]);
+  assert.deepEqual(error.data, {
+    schemaVersion: 1,
+    code: expectedCode,
+    scope: expectedScope,
+    retryable: false,
+  });
 }
 
 interface BotFixture {
@@ -544,12 +566,8 @@ test("built stdio: A/B/C routing, source dedup, unmatched, invalid args, idempot
     arguments: { chatId: "oc_X" },
     cursor: cursorA,
   });
-  assert.deepEqual((expiredAfterIdle.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "CURSOR_EXPIRED",
-    scope: "stream",
-    retryable: false,
-  });
+  assertClosedTerminalError(expiredAfterIdle, "resume-after-idle", "CURSOR_EXPIRED", "stream");
+  assert.equal(proc.frames.some((f) => subIdOf(f) === "resume-after-idle"), false);
   assert.equal(botA.wsConnectionsTotal, totalBefore);
 
   assert.equal(await proc.endStdinAndWait(), 0);
@@ -605,13 +623,8 @@ test("built stdio: two bots (3+2 streams) use 2 WSs, do not cross-dedup, and rej
     arguments: { chatId: "oc_X" },
     cursor: cursorA1,
   });
-  assert.equal(crossBotErr.id, "swap-a-to-b");
-  assert.deepEqual((crossBotErr.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "INVALID_CURSOR",
-    scope: "subscription",
-    retryable: false,
-  });
+  assertClosedTerminalError(crossBotErr, "swap-a-to-b", "INVALID_CURSOR", "subscription");
+  assert.equal(procB.frames.some((f) => subIdOf(f) === "swap-a-to-b"), false);
 
   // Swapping filter or event name on same Bot is rejected with INVALID_CURSOR / subscription.
   const crossFilterErr = await procA.rpc("swap-filter", "events/stream", {
@@ -619,23 +632,31 @@ test("built stdio: two bots (3+2 streams) use 2 WSs, do not cross-dedup, and rej
     arguments: { chatId: "oc_Y" },
     cursor: cursorA1,
   });
-  assert.deepEqual((crossFilterErr.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "INVALID_CURSOR",
-    scope: "subscription",
-    retryable: false,
-  });
+  assertClosedTerminalError(crossFilterErr, "swap-filter", "INVALID_CURSOR", "subscription");
+  assert.equal(procA.frames.some((f) => subIdOf(f) === "swap-filter"), false);
   const crossEventErr = await procB.rpc("swap-event", "events/stream", {
     name: "feishu.mentions",
     arguments: {},
     cursor: cursorB1,
   });
-  assert.deepEqual((crossEventErr.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "INVALID_CURSOR",
-    scope: "subscription",
-    retryable: false,
-  });
+  assertClosedTerminalError(crossEventErr, "swap-event", "INVALID_CURSOR", "subscription");
+  assert.equal(procB.frames.some((f) => subIdOf(f) === "swap-event"), false);
+
+  // Pre-active rejections must not affect active sibling streams on either connection.
+  peerA.send(makeMessageFrame("after_swap_a", "oc_X", ["ou_bot_a"]));
+  peerB.send(makeMessageFrame("after_swap_b", "oc_X", ["ou_bot_b"]));
+  await Promise.all([
+    procA.waitForCount(
+      (f) => f.method === "notifications/events/event" && (f.params as { eventId: string }).eventId === "feishu:event:evt_after_swap_a",
+      3,
+      "Bot A siblings healthy after pre-active rejection",
+    ),
+    procB.waitForCount(
+      (f) => f.method === "notifications/events/event" && (f.params as { eventId: string }).eventId === "feishu:event:evt_after_swap_b",
+      2,
+      "Bot B siblings healthy after pre-active rejection",
+    ),
+  ]);
 
   assert.equal(await procA.endStdinAndWait(), 0);
   assert.equal(await procB.endStdinAndWait(), 0);
@@ -693,13 +714,19 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
     arguments: { chatId: "oc_X" },
     cursor: baseCursor,
   });
-  assert.equal(outOfWindow.id, "s-oow");
-  assert.deepEqual((outOfWindow.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "CURSOR_EXPIRED",
-    scope: "stream",
-    retryable: false,
-  });
+  assertClosedTerminalError(outOfWindow, "s-oow", "CURSOR_EXPIRED", "stream");
+  assert.equal(
+    proc.frames.some((f) => subIdOf(f) === "s-oow"),
+    false,
+    "pre-active rejection must emit zero stream notifications",
+  );
+  // Pre-active rejection must not disturb active sibling streams s1/s2 on the same connection.
+  peer1.send(makeMessageFrame("r4_after_oow", "oc_X"));
+  await proc.waitForCount(
+    (f) => f.method === "notifications/events/event" && (f.params as { eventId: string }).eventId === "feishu:event:evt_r4_after_oow",
+    2,
+    "s1 and s2 stay healthy after pre-active rejection",
+  );
 
   // Upstream WS disconnect terminates s1 and s2 with CURSOR_EXPIRED / stream and zero residual notifications.
   peer1.terminate();
@@ -710,19 +737,19 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
   );
   assert.deepEqual(disconnectErrors.map((f) => f.id).sort(), ["s1", "s2"]);
   for (const errFrame of disconnectErrors) {
-    assert.deepEqual((errFrame.error as { data: unknown }).data, {
-      schemaVersion: 1,
-      code: "CURSOR_EXPIRED",
-      scope: "stream",
-      retryable: false,
-    });
+    assertClosedTerminalError(errFrame, errFrame.id as string, "CURSOR_EXPIRED", "stream");
   }
   const errEndIdx = proc.frames.length;
   await sleep(120);
-  // Zero residual notifications for s1/s2 after terminal errors, and no silent reconnect!
+  // Zero residual notifications for s1/s2 after terminal errors, no notifications/events/terminated, and no silent reconnect!
   assert.equal(
     proc.frames.slice(errEndIdx).some((f) => subIdOf(f) === "s1" || subIdOf(f) === "s2"),
     false,
+  );
+  assert.equal(
+    proc.frames.some((f) => f.method === "notifications/events/terminated"),
+    false,
+    "Option B (#379): must not emit notifications/events/terminated",
   );
   assert.equal(hub.bots.get("cli_000000000000000a")!.activePeers.size, 0);
   assert.equal(await proc.endStdinAndWait(), 0);
@@ -740,12 +767,8 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
     arguments: { chatId: "oc_X" },
     cursor: r1Cursor,
   });
-  assert.deepEqual((restartErr.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "CURSOR_EXPIRED",
-    scope: "stream",
-    retryable: false,
-  });
+  assertClosedTerminalError(restartErr, "after-restart", "CURSOR_EXPIRED", "stream");
+  assert.equal(restarted.frames.some((f) => subIdOf(f) === "after-restart"), false);
   assert.equal(hub.bots.get("cli_000000000000000a")!.wsConnectionsTotal, wsBeforeRestart);
   assert.equal(await restarted.endStdinAndWait(), 0);
 
@@ -768,12 +791,8 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
     arguments: { chatId: "oc_X" },
     cursor: ttlCursor,
   });
-  assert.deepEqual((ttlErr.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "CURSOR_EXPIRED",
-    scope: "stream",
-    retryable: false,
-  });
+  assertClosedTerminalError(ttlErr, "ttl2", "CURSOR_EXPIRED", "stream");
+  assert.equal(ttlProc.frames.some((f) => subIdOf(f) === "ttl2"), false);
   assert.equal(await ttlProc.endStdinAndWait(), 0);
 
   // 4) Single-stream queue overflow over real built stdio (OS pipe backpressure):
@@ -803,12 +822,7 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
   ovProc.resumeStdout();
 
   const ovErr = await ovProc.waitFor((f) => f.id === "ov-noisy" && "error" in f, "ov-noisy overflow error");
-  assert.deepEqual((ovErr.error as { data: unknown }).data, {
-    schemaVersion: 1,
-    code: "CURSOR_EXPIRED",
-    scope: "subscription",
-    retryable: false,
-  });
+  assertClosedTerminalError(ovErr, "ov-noisy", "CURSOR_EXPIRED", "subscription");
   const ovErrIdx = ovProc.frames.indexOf(ovErr);
   // Healthy sibling ov-quiet receives both queued ov_y_1 and a brand-new live ov_y_2 on the same WS!
   await ovProc.waitFor(
@@ -820,12 +834,83 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
     (f) => f.method === "notifications/events/event" && subIdOf(f) === "ov-quiet" && (f.params as { eventId: string }).eventId === "feishu:event:evt_ov_y_2",
     "ov-quiet receives ov_y_2 on same WS",
   );
-  // Zero residual notifications for ov-noisy after its terminal error!
+  // Zero residual notifications for ov-noisy after its terminal error and no notifications/events/terminated!
   assert.equal(
     ovProc.frames.slice(ovErrIdx + 1).some((f) => subIdOf(f) === "ov-noisy"),
     false,
     "no residual notifications after single-stream overflow error",
   );
+  assert.equal(
+    ovProc.frames.some((f) => f.method === "notifications/events/terminated"),
+    false,
+  );
   assert.equal(hub.bots.get("cli_000000000000000a")!.activePeers.size, 1);
   assert.equal(await ovProc.endStdinAndWait(), 0);
+
+  // 5) Built stdio maxAgeMs replay truncation: active sets truncated=true and keeps resume cursor without skipping.
+  const ageProc = spawnPlugin({
+    FEISHU_APP_ID: "cli_000000000000000a",
+    FEISHU_APP_SECRET: "sec_bot_a",
+    FEISHU_API_BASE: hub.baseUrl,
+  });
+  t.after(() => ageProc.kill());
+  const peerAgePromise = hub.waitForPeer("cli_000000000000000a", wsBeforeRestart + 3);
+  ageProc.send({ id: "age-base", method: "events/stream", params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" } } });
+  const peerAge = await peerAgePromise;
+  await ageProc.waitFor((f) => f.method === "notifications/events/active" && subIdOf(f) === "age-base", "age-base active");
+
+  const nowMs = Date.now();
+  peerAge.send(makeMessageFrame("age_1", "oc_X", [], { createTime: String(nowMs - 500) }));
+  const age1Evt = await ageProc.waitFor(
+    (f) => f.method === "notifications/events/event" && subIdOf(f) === "age-base" && (f.params as { eventId: string }).eventId === "feishu:event:evt_age_1",
+    "age_1 event",
+  );
+  const age1Cursor = (age1Evt.params as { cursor: string }).cursor;
+  const decodedAge1 = JSON.parse(Buffer.from(age1Cursor, "base64url").toString("utf8")) as unknown[];
+
+  // Push one old matching event (60s old) and one fresh matching event (1s old).
+  peerAge.send(makeMessageFrame("age_2_old", "oc_X", [], { createTime: String(nowMs - 60_000) }));
+  peerAge.send(makeMessageFrame("age_3_fresh", "oc_X", [], { createTime: String(nowMs - 1_000) }));
+  await ageProc.waitFor(
+    (f) => f.method === "notifications/events/event" && subIdOf(f) === "age-base" && (f.params as { eventId: string }).eventId === "feishu:event:evt_age_3_fresh",
+    "age_3_fresh event",
+  );
+
+  // Path A (partial skip): maxAgeMs=10000 omits age_2_old, replays age_3_fresh -> active.truncated=true, cursor stays at age_1 seq.
+  ageProc.send({
+    id: "age-partial",
+    method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" }, cursor: age1Cursor, maxAgeMs: 10_000 },
+  });
+  const partialActive = await ageProc.waitFor(
+    (f) => f.method === "notifications/events/active" && subIdOf(f) === "age-partial",
+    "age-partial active",
+  );
+  assert.equal((partialActive.params as { truncated: boolean }).truncated, true);
+  assert.deepEqual(
+    (JSON.parse(Buffer.from((partialActive.params as { cursor: string }).cursor, "base64url").toString("utf8")) as unknown[]).slice(0, 4),
+    decodedAge1.slice(0, 4),
+  );
+  const partialReplay = await ageProc.waitFor(
+    (f) => f.method === "notifications/events/event" && subIdOf(f) === "age-partial",
+    "age-partial replayed fresh event",
+  );
+  assert.equal((partialReplay.params as { eventId: string }).eventId, "feishu:event:evt_age_3_fresh");
+
+  // Path B (full skip): maxAgeMs=100 omits both age_2_old and age_3_fresh -> active.truncated=true, cursor stays at age_1 seq.
+  ageProc.send({
+    id: "age-full-skip",
+    method: "events/stream",
+    params: { name: "feishu.chat.messages", arguments: { chatId: "oc_X" }, cursor: age1Cursor, maxAgeMs: 100 },
+  });
+  const fullSkipActive = await ageProc.waitFor(
+    (f) => f.method === "notifications/events/active" && subIdOf(f) === "age-full-skip",
+    "age-full-skip active",
+  );
+  assert.equal((fullSkipActive.params as { truncated: boolean }).truncated, true);
+  assert.deepEqual(
+    (JSON.parse(Buffer.from((fullSkipActive.params as { cursor: string }).cursor, "base64url").toString("utf8")) as unknown[]).slice(0, 4),
+    decodedAge1.slice(0, 4),
+  );
+  assert.equal(await ageProc.endStdinAndWait(), 0);
 });
