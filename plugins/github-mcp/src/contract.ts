@@ -99,6 +99,12 @@ export interface EventDescriptor {
 export function replayableConsumptionMeta(
   existing: Record<string, unknown> = {},
 ): Record<string, unknown> {
+  // #376 review: never silently replace a caller's own consumption
+  // declaration; conflicting values must fail loudly at build time.
+  if (existing["io.holon.consumption"] !== undefined
+    && JSON.stringify(existing["io.holon.consumption"]) !== JSON.stringify(REPLAYABLE_CONSUMPTION_META)) {
+    throw new Error("descriptor already declares io.holon.consumption");
+  }
   return { ...existing, ...REPLAYABLE_CONSUMPTION_META };
 }
 

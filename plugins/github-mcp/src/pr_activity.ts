@@ -19,7 +19,7 @@ import { GithubApi, GithubApiError } from "./github_api";
 import { DEFAULT_REPO_EVENT_TYPES, normalizeRepoEventItem } from "./repo_events";
 import { checkpointFeedWindow, decodeSeenFeedIds, readRepoFeedWindowInfo, unseenFeedEntries } from "./repo_feed";
 import { activityKey, decodeReconcileState, newReconcileState, reconcilePrActivity, ReconcileState, rememberActivity } from "./pr_reconcile";
-import { asBoolean, asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
+import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
 
 export const PR_ACTIVITY_EVENT_NAME = "github.pr.activity";
 
@@ -40,6 +40,11 @@ export interface PrActivityArguments {
 interface PrActivityCursorState {
   v: 3;
   kind: "pr.activity";
+  /**
+   * Argument-scope digest (repo, number, filters, own-comment ids). A cursor
+   * scoped to other arguments is rejected instead of leaking PR state.
+   */
+  scope?: string;
   seenEventIds: string[];
   baselineDone?: boolean;
   terminalFingerprint?: string;
@@ -59,12 +64,12 @@ export interface PrActivityPollOutcome {
 export function parsePrActivityArguments(raw: Record<string, unknown>): PrActivityArguments {
   const repo = asString(raw.repo);
   if (!repo) {
-    throw new Error("github.pr.activity requires arguments.repo");
+    throw invalidParams("github.pr.activity requires arguments.repo", { field: "repo" });
   }
   parseRepoRef(repo);
   const number = asNumber(raw.number);
   if (number === undefined || !Number.isInteger(number) || number <= 0) {
-    throw new Error("github.pr.activity requires a positive integer arguments.number");
+    throw invalidParams("github.pr.activity requires a positive integer arguments.number", { field: "number" });
   }
   const pollIntervalSecs = asNumber(raw.pollIntervalSecs);
   return {
@@ -114,7 +119,8 @@ export async function pollPrActivity(
 ): Promise<PrActivityPollOutcome> {
   const args = parsePrActivityArguments(rawArgs);
   const { owner, name: repo } = parseRepoRef(args.repo);
-  const cursorState = decodeCursorState(rawCursor);
+  const argsScope = prActivityCursorScope(args);
+  const cursorState = decodeCursorState(rawCursor, argsScope);
   const now = api.now();
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_PR_POLL_INTERVAL_SECS) * 1000);
 
@@ -138,6 +144,7 @@ export async function pollPrActivity(
     const baseline: PrActivityCursorState = {
       v: 3,
       kind: "pr.activity",
+      scope: argsScope,
       baselineDone: true,
       seenEventIds: window.map(({ id }) => id),
       feedHead: window.map(({ id }) => id),
@@ -251,7 +258,7 @@ export async function pollPrActivity(
   }
   if (!possibleGap) {
     state.gapReported = false;
-  } else if (!state.gapReported && add(gapEvent(args, "repository_window_no_overlap", window[0]?.id ?? String(now.getTime()), now))) {
+  } else if (!state.gapReported && add(gapEvent(args, "repository_window_no_overlap", stableGapAnchor(window, state, pull), now))) {
     state.gapReported = true;
   }
 
@@ -412,7 +419,9 @@ function baselineEvent(repoRef: string, number: number, pull: Record<string, unk
 
 function syntheticTerminalEvent(repoRef: string, number: number, pull: Record<string, unknown>): PluginEvent {
   const merged = asBoolean(pull.merged) ?? false;
-  const closedAt = asString(pull.closed_at) ?? asString(pull.merged_at) ?? new Date().toISOString();
+  // #376 review: keep the terminal eventId stable across cursor retries even
+  // when GitHub omits closed_at/merged_at; fall back to updated_at, not now.
+  const closedAt = asString(pull.closed_at) ?? asString(pull.merged_at) ?? asString(pull.updated_at) ?? "";
   return {
     eventId: `github:${repoRef}:pr:${number}:terminal:${merged ? "merged" : "closed"}:${closedAt}`,
     name: PR_ACTIVITY_EVENT_NAME,
@@ -441,7 +450,7 @@ function syntheticTerminalEvent(repoRef: string, number: number, pull: Record<st
   };
 }
 
-function decodeCursorState(rawCursor: string | null | undefined): PrActivityCursorState | null {
+function decodeCursorState(rawCursor: string | null | undefined, scope: string): PrActivityCursorState | null {
   if (rawCursor === null || rawCursor === undefined || rawCursor === "") {
     return null;
   }
@@ -454,6 +463,16 @@ function decodeCursorState(rawCursor: string | null | undefined): PrActivityCurs
   const record = asRecord(value);
   if (record.kind !== "pr.activity") {
     throw invalidParams("cursor does not belong to github.pr.activity", { field: "cursor", reason: "wrong_kind" });
+  }
+  const recordScope = asString(record.scope);
+  if (recordScope === undefined) {
+    // Legacy cursor (pre-scope): it records neither repo nor number, so its
+    // terminal fingerprints, reconciliation and pending state cannot be
+    // attributed safely. Fall back to a fresh baseline poll.
+    return null;
+  }
+  if (recordScope !== scope) {
+    throw invalidParams("cursor does not belong to these arguments", { field: "cursor", reason: "wrong_scope" });
   }
   const modern = record.v === 3;
   const pending: Record<string, number> = Object.create(null);
@@ -468,6 +487,7 @@ function decodeCursorState(rawCursor: string | null | undefined): PrActivityCurs
   return {
     v: 3,
     kind: "pr.activity",
+    scope,
     seenEventIds: decodeSeenFeedIds(modern ? { ...record, v: 2 } : record),
     baselineDone: asBoolean(record.baselineDone),
     terminalFingerprint: asString(record.terminalFingerprint),
@@ -488,4 +508,38 @@ function isOlderThan(timestamp: string, maxAgeMs: number, now: Date): boolean {
   const eventMs = Date.parse(timestamp);
   const nowMs = now.getTime();
   return Number.isFinite(eventMs) && Number.isFinite(nowMs) && nowMs - eventMs > maxAgeMs;
+}
+
+/** JSON-safe view of the scope-defining arguments for the cursor digest. */
+export function prActivityCursorScope(args: PrActivityArguments): string {
+  return argumentScopeDigest(prActivityScopeArguments(args));
+}
+
+function prActivityScopeArguments(args: PrActivityArguments): Record<string, unknown> {
+  return {
+    repo: args.repo,
+    number: args.number,
+    ...(args.eventTypes ? { eventTypes: [...args.eventTypes] } : {}),
+    ...(args.ownIssueCommentIds ? { ownIssueCommentIds: [...args.ownIssueCommentIds].sort((a, b) => a - b) } : {}),
+    ...(args.ownReviewCommentIds ? { ownReviewCommentIds: [...args.ownReviewCommentIds].sort((a, b) => a - b) } : {}),
+  };
+}
+
+/**
+ * #376 review: the activity-gap eventId anchor must be stable across retries
+ * of the same cursor. Prefer the oldest id of the current feed window; when
+ * the window is empty, fall back to the newest checkpointed feed id and
+ * finally the PR's updated_at - never the wall clock.
+ */
+function stableGapAnchor(
+  window: Array<{ id: string }>,
+  state: PrActivityCursorState,
+  pull: Record<string, unknown>,
+): string {
+  if (window[0]?.id !== undefined) return window[0].id;
+  const lastHead = state.feedHead?.[state.feedHead.length - 1];
+  if (lastHead !== undefined) return lastHead;
+  const lastSeen = state.seenEventIds[state.seenEventIds.length - 1];
+  if (lastSeen !== undefined) return lastSeen;
+  return asString(pull.updated_at) ?? "unknown";
 }

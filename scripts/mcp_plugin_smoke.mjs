@@ -208,12 +208,17 @@ async function checkGithubReplay(rpc, serve) {
     const page1 = await poll("github.pr.checks_settled", args, null, { maxEvents: 1 });
     assert.equal(page1.events.length, 1);
     assert.equal(page1.hasMore, true);
-    const retry = await poll("github.pr.checks_settled", args, null, { maxEvents: 1 });
-    assert.equal(retry.events[0].eventId, page1.events[0].eventId);
     const page2 = await poll("github.pr.checks_settled", args, page1.cursor);
     assert.equal(page2.hasMore, false);
     assert.ok(page2.events.length >= 1);
     assert.notEqual(page2.events[0].eventId, page1.events[0].eventId);
+    // #376 review: retrying the SAME older cursor (page1.cursor) must
+    // re-derive the same candidate set, so the eventId list matches page2
+    // exactly. This fails if the cursor decode/replay path is broken, which
+    // a null retry would never catch.
+    const page2Retry = await poll("github.pr.checks_settled", args, page1.cursor);
+    assert.deepEqual(page2Retry.events.map((event) => event.eventId), page2.events.map((event) => event.eventId));
+    assert.equal(page2Retry.hasMore, page2.hasMore);
   }
 
   // github.repo.ci_runs: one in-progress run changes and another completes.

@@ -76,13 +76,25 @@ The declaration reflects actual plugin behavior:
 - Polls are stateless. The opaque cursor carries the whole resume state (seen
   IDs, baselines, pending attribution, settlement markers), so a restarted
   process continues from the host checkpoint, and retrying an older cursor
-  re-emits the same `eventId`s.
+  while the upstream state is unchanged re-emits the same `eventId`s. The
+  snapshot planes (`github.repo.ci_runs`, `github.pr.checks_settled`)
+  re-derive from the current upstream snapshot: once the upstream has
+  advanced, a retried older cursor re-derives against that snapshot, and
+  `maxAgeMs` may drop events that have aged out.
 - No plugin-local cursor ledger exists. Subscriptions with different cursors
   never consume each other's data, and each cursor validates its event kind,
-  repository and argument digest.
+  repository and argument digest: every cursor embeds a digest of the
+  subscription's scope-defining arguments (repository, PR number, filters;
+  `pollIntervalSecs` is excluded as host scheduling tuning) and a cursor used
+  with different arguments fails with InvalidParams (`wrong_scope`) instead
+  of leaking another subscription's state. Cursors written by the initial
+  0.1.0 release carry no digest; used with a different repository they fall
+  back to a fresh activation snapshot rather than partial reuse.
 - Event IDs derive from stable upstream identities (GitHub event ID, workflow
   run/attempt/status, PR resource ID, converged outcome fingerprint) rather
-  than page positions.
+  than page positions. Synthetic gap and terminal IDs anchor on the current
+  feed window, the last checkpointed feed position or upstream PR timestamps
+  (falling back to `updated_at`), never the wall clock.
 
 Replay windows and limits: `github.repo.events` scans at most three repository
 feed pages (300 items) and keeps up to 600 seen IDs, plus up to three `/pulls`

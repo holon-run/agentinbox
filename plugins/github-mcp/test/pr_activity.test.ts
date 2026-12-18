@@ -1,5 +1,5 @@
 import { createFakeApi, decodeCursorJson, jsonResponse, pullRequest, repoEvent, test, assert } from "./helpers";
-import { pollPrActivity } from "../src/pr_activity";
+import { pollPrActivity, prActivityCursorScope } from "../src/pr_activity";
 
 const REPO = "example/playground";
 
@@ -53,7 +53,7 @@ test("first poll on an already-closed PR emits a terminal baseline", async () =>
 
 test("subsequent polls scope feed events to the target PR", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "200", baselineDone: true, terminalFingerprint: undefined }),
+    JSON.stringify({ v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: "200", baselineDone: true, terminalFingerprint: undefined }),
   ).toString("base64url");
   const api = createFakeApi([
     pullRoute(pullRequest()),
@@ -84,7 +84,7 @@ test("subsequent polls scope feed events to the target PR", async () => {
 
 test("v1 replay delivers a historical close and reopen without retiring an open PR", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "900", baselineDone: true }),
+    JSON.stringify({ v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: "900", baselineDone: true }),
   ).toString("base64url");
   const closedAt = "2026-12-02T11:10:00Z";
   const feed = [
@@ -114,7 +114,7 @@ test("v1 replay delivers a historical close and reopen without retiring an open 
 
 test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot safety net", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "300", baselineDone: true }),
+    JSON.stringify({ v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: "300", baselineDone: true }),
   ).toString("base64url");
   const closedPull = pullRequest({ state: "closed", merged: false, closed_at: "2026-12-02T11:50:00Z" });
   const api = createFakeApi([
@@ -152,7 +152,7 @@ test("closed PR adds lifecycle.terminal to the feed closed event and a one-shot 
 
 test("maxEvents truncation resumes after the last delivered feed event", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "900", baselineDone: true }),
+    JSON.stringify({ v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: "900", baselineDone: true }),
   ).toString("base64url");
   const prFeedEvent = (id: string) => repoEvent(id, {
     type: "PullRequestEvent",
@@ -188,7 +188,7 @@ test("maxEvents truncation resumes after the last delivered feed event", async (
 
 test("a truncated response drops the terminal safety net without persisting its marker", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "950", baselineDone: true }),
+    JSON.stringify({ v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: "950", baselineDone: true }),
   ).toString("base64url");
   const closedPull = pullRequest({ state: "closed", merged: false, closed_at: "2026-12-02T11:50:00Z" });
   const feedClosed = repoEvent("951", {
@@ -225,7 +225,7 @@ test("a truncated response drops the terminal safety net without persisting its 
 
 test("PR conversation comments (IssueCommentEvent on the PR) are delivered", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.activity", lastEventId: "970", baselineDone: true }),
+    JSON.stringify({ v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: "970", baselineDone: true }),
   ).toString("base64url");
   const api = createFakeApi([
     pullRoute(pullRequest()),
@@ -257,4 +257,39 @@ test("missing number or malformed repo fails", async () => {
   const api = createFakeApi([]);
   await assert.rejects(() => pollPrActivity(api, { repo: REPO }, null, {}), /number/);
   await assert.rejects(() => pollPrActivity(api, { repo: "bad" }, null, {}), /owner\/name/);
+});
+
+test("#376: a cursor scoped to a different PR fails closed with wrong_scope", async () => {
+  const api = createFakeApi([pullRoute(pullRequest()), eventsRoute([])]);
+  const first = await pollPrActivity(api, { repo: REPO, number: 55 }, null, {});
+  const other = createFakeApi([pullRoute(pullRequest()), eventsRoute([])]);
+  await assert.rejects(
+    () => pollPrActivity(other, { repo: REPO, number: 56 }, first.cursor, {}),
+    (error: Error & { data?: Record<string, unknown> }) =>
+      /wrong_scope/.test(error.message) || error.data?.reason === "wrong_scope",
+  );
+});
+
+test("#376: an activity gap on an empty window keeps a stable eventId across cursor retries", async () => {
+  const scope = prActivityCursorScope({ repo: REPO, number: 55 });
+  const cursor = Buffer.from(JSON.stringify({
+    v: 3, kind: "pr.activity", scope, baselineDone: true,
+    seenEventIds: ["300"], feedHead: ["300"], pending: {},
+    reconcile: { since: "2026-12-02T12:00:00Z", keys: [], pages: {} },
+  })).toString("base64url");
+  const poll = () => pollPrActivity(
+    createFakeApi([pullRoute(pullRequest()), eventsRoute([]), EMPTY_RECONCILIATION]),
+    { repo: REPO, number: 55 },
+    cursor,
+    {},
+  );
+  const first = await poll();
+  const second = await poll();
+  const gap = (outcome: Awaited<ReturnType<typeof poll>>) =>
+    outcome.events.find((event) => event.data.reason === "repository_window_no_overlap");
+  assert.ok(gap(first));
+  assert.ok(gap(second));
+  // The anchor must derive from the checkpointed feed position, not the
+  // wall clock, so retrying the same cursor re-emits the same eventId.
+  assert.equal(gap(second)!.eventId, gap(first)!.eventId);
 });

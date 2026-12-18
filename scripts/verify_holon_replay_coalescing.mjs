@@ -329,9 +329,19 @@ async function inboxUnread(daemon, agent) {
 }
 
 async function setupSubscriptions(daemon, plugin) {
-  await daemon.cli(["config", "credentials", "set", "gh-fixture", "--kind", "api_key", "--stdin"], {
-    stdin: "fixture-token\n",
-  });
+  // The HTTP health endpoint can answer before the control API is ready
+  // (HTTP 503 on the unix socket); retry the first CLI call until the
+  // control plane is actually serving.
+  await waitUntil(async () => {
+    try {
+      await daemon.cli(["config", "credentials", "set", "gh-fixture", "--kind", "api_key", "--stdin"], {
+        stdin: "fixture-token\n",
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, 90_000, "daemon control API readiness");
   for (const agent of [AGENT_A, AGENT_B]) {
     await daemon.cli(["agent", "create", agent]);
   }
@@ -373,7 +383,8 @@ async function deliverAndAckRun(daemon, fixture, runId, label) {
       const matched = entries.filter(matchesRun);
       seen[agent] = matched.length;
     }
-    return seen[AGENT_A] > 0 && seen[AGENT_B] > 0;
+    // #376 review: exactly one delivery per agent; duplicates must fail.
+    return seen[AGENT_A] === 1 && seen[AGENT_B] === 1;
   }, 60_000, `delivery of run ${runId} to both inboxes (${JSON.stringify(seen)})`);
   const acked = {};
   for (const agent of [AGENT_A, AGENT_B]) {
@@ -476,11 +487,36 @@ async function runScenario({ name, plugin, fixture, holonBin, workdir, hasTrace,
 
     if (restart) {
       await daemon.stop();
+      // #376 review: the checkpoint cursor the host must resume from is the
+      // cursor of the last recorded repo A poll before the restart.
+      const pollsBeforeRestart = repoAPolls(plugin.tracePath);
+      const lastCursorBeforeRestart = pollsBeforeRestart[pollsBeforeRestart.length - 1]?.cursor ?? null;
       daemon.spawn(daemonEnv());
       await daemon.waitReady();
+      await waitUntil(async () => repoAPolls(plugin.tracePath).length > pollsBeforeRestart.length,
+        90_000, "first repo A poll after restart");
+      const firstPollAfterRestart = repoAPolls(plugin.tracePath)[pollsBeforeRestart.length];
+      // Cursor degraded to null would silently replay history; the first
+      // post-restart poll must carry the exact checkpoint cursor.
+      if (typeof lastCursorBeforeRestart !== "string" || lastCursorBeforeRestart.length === 0) {
+        throw new Error("no checkpoint cursor recorded before restart");
+      }
+      if (firstPollAfterRestart?.cursor !== lastCursorBeforeRestart) {
+        throw new Error("first post-restart poll cursor does not match the pre-restart checkpoint");
+      }
       const restartTraceBefore = repoAPolls(plugin.tracePath).length;
       const restartUpstreamBefore = fixture.count(`GET /repos/${REPO_A}/actions/runs`);
       await waitUntil(async () => fixture.count(`GET /repos/${REPO_A}/actions/runs`) >= restartUpstreamBefore + 2, 90_000, "polls resume after restart");
+      // Run 5001 was delivered and acked before the restart; a replay must
+      // not re-deliver it as a new unread entry.
+      for (const agent of [AGENT_A, AGENT_B]) {
+        const redelivered = (await inboxEntries(daemon, agent))
+          .filter((entry) => JSON.stringify(entry).includes("workflow_run:5001")
+            && entry.acked_at === null && entry.ackedAt === undefined);
+        if (redelivered.length > 0) {
+          throw new Error(`run 5001 was re-delivered after restart to ${agent}`);
+        }
+      }
       scenario.phases.deliveryAfterRestart = await deliverAndAckRun(daemon, fixture, 5002, "second run");
       await sleep(10_000);
       scenario.phases.restartWindow = summarizeWindow(
@@ -555,6 +591,14 @@ function assertScenario(scenario, expectCoalesced) {
     const rw = phases.restartWindow;
     if (expectCoalesced && rw.distinctPluginPids !== 1) {
       failures.push(`${scenario.name}: post-restart window shows ${rw.distinctPluginPids} pids, expected 1`);
+    }
+    // #376 review: every MCP poll of repo A must map to exactly one upstream
+    // GET in this single-page fixture, both coalesced and isolated.
+    if (expectCoalesced && rw.upstreamGets !== rw.mcpPolls) {
+      failures.push(`${scenario.name}: post-restart upstream GETs (${rw.upstreamGets}) should equal MCP polls (${rw.mcpPolls})`);
+    }
+    if (!expectCoalesced && rw.upstreamGets < rw.mcpPolls) {
+      failures.push(`${scenario.name}: post-restart upstream GETs (${rw.upstreamGets}) below MCP polls (${rw.mcpPolls})`);
     }
   }
   return failures;

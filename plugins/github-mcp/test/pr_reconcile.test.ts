@@ -118,7 +118,11 @@ test("#314: a comment at position 301 is recovered, history is not replayed, and
 
 test("only explicitly known comment creation IDs change wake hints, including REST recovery", async () => {
   const f = fixture();
+  const configured = { ownIssueCommentIds: [99], ownReviewCommentIds: [200] };
   const baseline = await f.poll(null);
+  // #376: the cursor is scoped to the full argument set, so the filtered
+  // subscription needs its own baseline (taken at the same instant).
+  const filteredBaseline = await f.poll(null, undefined, configured);
   f.state.now = created;
   const issueEvent = (id: string, commentId: number | undefined, action = "created") =>
     repoEvent(id, {
@@ -133,8 +137,7 @@ test("only explicitly known comment creation IDs change wake hints, including RE
     { id: 99, body: "different comment namespace", user: { login: "shared" }, created_at: created },
     { id: 200, body: "known review reply", user: { login: "shared" }, created_at: created },
   ];
-  const configured = { ownIssueCommentIds: [99], ownReviewCommentIds: [200] };
-  const [normal, filtered] = await Promise.all([f.poll(baseline.cursor), f.poll(baseline.cursor, undefined, configured)]);
+  const [normal, filtered] = await Promise.all([f.poll(baseline.cursor), f.poll(filteredBaseline.cursor, undefined, configured)]);
   const changed: string[] = [];
   assert.deepEqual(filtered.events.map((event) => {
     const meta = event._meta?.["io.holon.inbox"];
@@ -143,7 +146,9 @@ test("only explicitly known comment creation IDs change wake hints, including RE
     return { ...event, _meta: { ...event._meta, "io.holon.inbox": { ...meta, wakeClass: "windowed" } } };
   }), normal.events);
   assert.deepEqual(changed.sort(), ["IssueCommentEvent:99:created", "PullRequestReviewCommentEvent:200:created"]);
-  assert.equal(filtered.cursor, normal.cursor);
+  const { scope: _filteredScope, ...filteredState } = decodeCursorJson(filtered.cursor);
+  const { scope: _normalScope, ...normalState } = decodeCursorJson(normal.cursor);
+  assert.deepEqual(filteredState, normalState);
   f.state.feed.push(rawInline(55));
   assert.deepEqual((await f.poll(filtered.cursor, undefined, configured)).events, []);
 });

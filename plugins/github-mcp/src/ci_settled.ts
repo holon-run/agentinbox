@@ -22,7 +22,7 @@ import { pullBaseRepoId, pullBusinessKeys } from "./business_keys";
 import { invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
-import { asBoolean, asNumber, asRecord, asString, asNumberArray, shortSha, truncateText } from "./shared";
+import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, asNumberArray, shortSha, truncateText } from "./shared";
 
 export const PR_CHECKS_SETTLED_EVENT_NAME = "github.pr.checks_settled";
 
@@ -46,6 +46,8 @@ export interface ChecksSettledArguments {
 interface ChecksSettledCursorState {
   v: 1;
   kind: "pr.checks";
+  /** Argument-scope digest; a cursor scoped to other arguments is rejected. */
+  scope?: string;
   headSha?: string;
   startedAt?: string;
   firstFingerprint?: string;
@@ -90,22 +92,22 @@ export interface ChecksSettledPollOutcome {
 export function parseChecksSettledArguments(raw: Record<string, unknown>): ChecksSettledArguments {
   const repo = asString(raw.repo);
   if (!repo) {
-    throw new Error("github.pr.checks_settled requires arguments.repo");
+    throw invalidParams("github.pr.checks_settled requires arguments.repo", { field: "repo" });
   }
   const [owner, name] = repo.split("/");
   if (!owner || !name) {
-    throw new Error("arguments.repo must be in owner/name form");
+    throw invalidParams("arguments.repo must be in owner/name form", { field: "repo" });
   }
   const number = asNumber(raw.number);
   if (number === undefined || !Number.isInteger(number) || number <= 0) {
-    throw new Error("github.pr.checks_settled requires a positive integer arguments.number");
+    throw invalidParams("github.pr.checks_settled requires a positive integer arguments.number", { field: "number" });
   }
   const expectedWorkflowIds = asNumberArray(raw.expectedWorkflowIds);
   if (raw.expectedWorkflowIds !== undefined && expectedWorkflowIds === undefined) {
-    throw new Error("expectedWorkflowIds must be a non-empty array of unique positive integers");
+    throw invalidParams("expectedWorkflowIds must be a non-empty array of unique positive integers", { field: "expectedWorkflowIds" });
   }
   if (expectedWorkflowIds && new Set(expectedWorkflowIds).size !== expectedWorkflowIds.length) {
-    throw new Error("expectedWorkflowIds must not contain duplicates");
+    throw invalidParams("expectedWorkflowIds must not contain duplicates", { field: "expectedWorkflowIds" });
   }
   const timeoutSecs = asNumber(raw.timeoutSecs);
   const pollIntervalSecs = asNumber(raw.pollIntervalSecs);
@@ -131,7 +133,8 @@ export async function pollChecksSettled(
 ): Promise<ChecksSettledPollOutcome> {
   const args = parseChecksSettledArguments(rawArgs);
   const [owner, repo] = args.repo.split("/");
-  const cursorState = decodeCursorState(rawCursor);
+  const argsScope = checksSettledCursorScope(args);
+  const cursorState = decodeCursorState(rawCursor, argsScope);
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_CHECKS_POLL_INTERVAL_SECS) * 1000);
   const timeoutMs = Math.max(0, (args.timeoutSecs ?? DEFAULT_SETTLE_TIMEOUT_SECS) * 1000);
 
@@ -146,8 +149,8 @@ export async function pollChecksSettled(
   const headSha = asString(asRecord(pull.head).sha) ?? undefined;
 
   const state: ChecksSettledCursorState = cursorState
-    ? { ...cursorState }
-    : { v: 1, kind: "pr.checks" };
+    ? { ...cursorState, scope: argsScope }
+    : { v: 1, kind: "pr.checks", scope: argsScope };
 
   const isBaselinePoll = !cursorState;
   const rawRuns = headSha
@@ -491,12 +494,14 @@ function terminalEvent(
 ): PluginEvent {
   const { repo: repoRef, number, terminalWakeClass = "immediate" } = args;
   const merged = asBoolean(pull.merged) ?? false;
-  const closedAt = asString(pull.closed_at) ?? asString(pull.merged_at) ?? now.toISOString();
+  // #376 review: keep the terminal eventId stable across cursor retries even
+  // when GitHub omits closed_at/merged_at; fall back to updated_at, not now.
+  const closedAt = asString(pull.closed_at) ?? asString(pull.merged_at) ?? asString(pull.updated_at) ?? "";
   const summary = `PR #${number} ${merged ? "merged" : "closed"}${checksSummary ? `: ${truncateText(checksSummary, 240)}` : ""}`;
   return {
     eventId: `github:${repoRef}:pr:${number}:checks:terminal:${merged ? "merged" : "closed"}:${closedAt}`,
     name: PR_CHECKS_SETTLED_EVENT_NAME,
-    timestamp: closedAt,
+    timestamp: closedAt || now.toISOString(),
     data: {
       repo: repoRef,
       number,
@@ -764,7 +769,25 @@ function learnObservedWorkflows(
   return bounded;
 }
 
-function decodeCursorState(rawCursor: string | null | undefined): ChecksSettledCursorState | null {
+export function checksSettledCursorScope(args: ChecksSettledArguments): string {
+  return argumentScopeDigest(checksSettledScopeArguments(args));
+}
+
+function checksSettledScopeArguments(args: ChecksSettledArguments): Record<string, unknown> {
+  return {
+    repo: args.repo,
+    number: args.number,
+    ...(args.expectedWorkflowIds ? { expectedWorkflowIds: [...args.expectedWorkflowIds] } : {}),
+    ...(args.timeoutSecs ? { timeoutSecs: args.timeoutSecs } : {}),
+    ...(args.terminalWakeClass ? { terminalWakeClass: args.terminalWakeClass } : {}),
+  };
+}
+
+function isPlainStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function decodeCursorState(rawCursor: string | null | undefined, scope: string): ChecksSettledCursorState | null {
   if (rawCursor === null || rawCursor === undefined || rawCursor === "") {
     return null;
   }
@@ -775,8 +798,49 @@ function decodeCursorState(rawCursor: string | null | undefined): ChecksSettledC
     throw invalidParams("pr.checks cursor is malformed", { field: "cursor", reason: "malformed" });
   }
   const record = asRecord(value);
-  if (record.kind !== "pr.checks") {
+  if (record.kind !== "pr.checks" || record.v !== 1) {
     throw invalidParams("cursor does not belong to github.pr.checks_settled", { field: "cursor", reason: "wrong_kind" });
+  }
+  const recordScope = asString(record.scope);
+  if (recordScope === undefined) {
+    // Legacy cursor (pre-scope): it records neither repo nor number, so its
+    // settlement markers cannot be attributed safely. Fall back to a fresh
+    // baseline poll instead of a blind cast.
+    return null;
+  }
+  if (recordScope !== scope) {
+    throw invalidParams("cursor does not belong to these arguments", { field: "cursor", reason: "wrong_scope" });
+  }
+  const bad = () => invalidParams("pr.checks cursor is malformed", { field: "cursor", reason: "invalid_state" });
+  for (const key of ["headSha", "startedAt", "firstFingerprint", "finalFingerprint",
+    "incompleteFingerprint", "terminalFingerprint"] as const) {
+    if (record[key] !== undefined && asString(record[key]) === undefined) throw bad();
+  }
+  if (record.notifiedFailures !== undefined && !isPlainStringArray(record.notifiedFailures)) throw bad();
+  if (record.selected !== undefined) {
+    const selected = asRecord(record.selected);
+    for (const raw of Object.values(selected)) {
+      const entry = asRecord(raw);
+      const runId = asNumber(entry.runId);
+      const attempt = asNumber(entry.attempt);
+      if (!runId || !Number.isInteger(runId) || !attempt || !Number.isInteger(attempt)
+        || asString(entry.createdAt) === undefined || asString(entry.updatedAt) === undefined) {
+        throw bad();
+      }
+    }
+  }
+  if (record.observedWorkflowsByEvent !== undefined) {
+    const observed = asRecord(record.observedWorkflowsByEvent);
+    if (!Object.values(observed).every((raw) => Array.isArray(raw) && raw.every((item) => typeof item === "number"))) {
+      throw bad();
+    }
+  }
+  if (record.observedSuccess !== undefined) {
+    const success = asRecord(record.observedSuccess);
+    if (asString(success.fingerprint) === undefined
+      || asNumber(success.sinceMs) === undefined || !Number.isFinite(asNumber(success.sinceMs))) {
+      throw bad();
+    }
   }
   return record as unknown as ChecksSettledCursorState;
 }

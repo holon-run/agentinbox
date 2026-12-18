@@ -1,4 +1,4 @@
-import { pollPrActivity } from "../src/pr_activity";
+import { pollPrActivity, prActivityCursorScope } from "../src/pr_activity";
 import { pollRepoEvents } from "../src/repo_events";
 import {
   assert, createFakeApi, decodeCursorJson, encodeCursorJson, jsonResponse, pullRequest, repoEvent, test,
@@ -108,7 +108,7 @@ test("#300: a v1 PR cursor keeps existing baseline and terminal markers", async 
   const closedAt = "2026-12-02T11:06:00Z";
   const fingerprint = `closed:false:${closedAt}`;
   const cursor = encodeCursorJson({
-    v: 1, kind: "pr.activity", lastEventId: PUSH.id, baselineDone: true, terminalFingerprint: fingerprint,
+    v: 1, kind: "pr.activity", scope: prActivityCursorScope({ repo: REPO, number: 55 }), lastEventId: PUSH.id, baselineDone: true, terminalFingerprint: fingerprint,
   });
   const feed = [[prComment("7", "2026-12-02T11:05:00Z"), PUSH]];
   const api = feedApi(feed, pullRequest({ state: "closed", closed_at: closedAt }));
