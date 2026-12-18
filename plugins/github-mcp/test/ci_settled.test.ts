@@ -1,5 +1,5 @@
 import { createFakeApi, decodeCursorJson, jsonResponse, pullRequest, test, assert, workflowRun } from "./helpers";
-import { evaluateSettlement, pollChecksSettled } from "../src/ci_settled";
+import { checksSettledCursorScope, evaluateSettlement, pollChecksSettled } from "../src/ci_settled";
 import { pollPrActivity } from "../src/pr_activity";
 
 const REPO = "example/playground";
@@ -378,7 +378,7 @@ test("poll: an incomplete inferred set with non-successful runs cannot fall back
 
 test("poll: failure emits first_failure event with failed workflow details", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+    JSON.stringify({ v: 1, kind: "pr.checks", scope: checksSettledCursorScope({ repo: REPO, number: 55 }), headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
   ).toString("base64url");
   const api = createFakeApi([
     pullRoute(pullRequest()),
@@ -464,7 +464,11 @@ test("terminal wake is opt-in without changing lifecycle or CI notifications", a
     assert.deepEqual(combined.events, ciOnly.events.map((event) => event === terminal
       ? { ...event, _meta: { ...event._meta, "io.holon.inbox": { ...ciMeta, wakeClass: "record_only" } } }
       : event));
-    assert.equal(combined.cursor, ciOnly.cursor);
+    // #376: terminalWakeClass is part of the cursor scope, so the encoded
+    // cursors differ only in the scope digest.
+    const { scope: _combinedScope, ...combinedState } = decodeCursorJson(combined.cursor);
+    const { scope: _ciOnlyScope, ...ciOnlyState } = decodeCursorJson(ciOnly.cursor);
+    assert.deepEqual(combinedState, ciOnlyState);
     assert.deepEqual((await pollChecksSettled(api(), combinedArgs, combined.cursor, {})).events, []);
   }
 });
@@ -509,7 +513,7 @@ test("poll: a new head sha resets the generation so the new push can notify agai
 
 test("poll: retries of one workflow collapse to the newest attempt", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+    JSON.stringify({ v: 1, kind: "pr.checks", scope: checksSettledCursorScope({ repo: REPO, number: 55 }), headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
   ).toString("base64url");
   const api = createFakeApi([
     pullRoute(pullRequest()),
@@ -562,6 +566,29 @@ test("poll: duplicate workflow ids in expectedWorkflowIds are rejected", async (
   );
 });
 
+test("#376: a malformed cursor fails with invalid params, not an internal error", async () => {
+  const malformed = Buffer.from(JSON.stringify({
+    v: 1, kind: "pr.checks", scope: checksSettledCursorScope({ repo: REPO, number: 55 }),
+    selected: { "ci:1": { runId: "not-a-number", attempt: 1, createdAt: "x", updatedAt: "y" } },
+  })).toString("base64url");
+  const api = createFakeApi([]);
+  await assert.rejects(
+    () => pollChecksSettled(api, { repo: REPO, number: 55 }, malformed, {}),
+    (error: Error & { code?: number; data?: Record<string, unknown> }) =>
+      error.code === -32602 || /invalid_state|malformed/.test(error.message),
+  );
+});
+
+test("#376: a cursor scoped to different arguments fails closed with wrong_scope", async () => {
+  const api = createFakeApi([pullRoute(pullRequest()), runsRoute([]), repoRunsRoute([])]);
+  const first = await pollChecksSettled(api, { repo: REPO, number: 55 }, null, {});
+  await assert.rejects(
+    () => pollChecksSettled(api, { repo: REPO, number: 55, expectedWorkflowIds: [77] }, first.cursor, {}),
+    (error: Error & { data?: Record<string, unknown> }) =>
+      /wrong_scope/.test(error.message) || error.data?.reason === "wrong_scope",
+  );
+});
+
 test("poll: a truncated response drops the terminal event without persisting its marker", async () => {
   const mergedPull = pullRequest({ state: "closed", merged: true, merged_at: "2026-12-02T11:55:00Z", closed_at: "2026-12-02T11:55:00Z" });
   const api = createFakeApi([
@@ -596,7 +623,7 @@ test("poll: a truncated response drops the terminal event without persisting its
 
 test("poll: an older run with more attempts never masks a newer run", async () => {
   const cursor = Buffer.from(
-    JSON.stringify({ v: 1, kind: "pr.checks", headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
+    JSON.stringify({ v: 1, kind: "pr.checks", scope: checksSettledCursorScope({ repo: REPO, number: 55 }), headSha: "abcdef1234567890", startedAt: "2026-12-02T10:00:00Z" }),
   ).toString("base64url");
   const api = createFakeApi([
     pullRoute(pullRequest()),

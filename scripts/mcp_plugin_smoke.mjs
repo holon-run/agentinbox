@@ -95,9 +95,167 @@ function outboundFixture(plugin) {
   }
 }
 
+// github-mcp replay contract (#376): every event plane runs through the
+// installed stdio bin. Each rpc call is a new process, so cursor retry,
+// restart resume, stable event IDs and maxEvents pagination boundaries are
+// checked against real MCP frames and a loopback GitHub fixture.
+async function checkGithubReplay(rpc, serve) {
+  const poll = async (name, args, cursor, extra = {}) => {
+    const page = await rpc("events/poll", { name, arguments: args, cursor, ...extra });
+    assert.equal(page.resultType, "complete");
+    assert.ok(typeof page.cursor === "string" && page.cursor.length > 0);
+    assert.equal(page.truncated, false);
+    return page;
+  };
+  const replayOnce = async (name, args, cursor, extra, count) => {
+    const first = await poll(name, args, cursor, extra);
+    assert.equal(first.events.length, count);
+    const retry = await poll(name, args, cursor, extra);
+    assert.deepEqual(retry.events.map((event) => event.eventId),
+      first.events.map((event) => event.eventId));
+    return first;
+  };
+  const now = Date.now();
+  const at = (offsetMs) => new Date(now + offsetMs).toISOString();
+  const issueEvent = (id, number, offsetMs) => ({
+    id, type: "IssuesEvent", actor: { login: "demo" }, created_at: at(offsetMs),
+    payload: { action: "opened", issue: { number, title: `issue ${number}` } },
+  });
+  const commentEvent = (id, commentId, offsetMs) => ({
+    id, type: "IssueCommentEvent", actor: { login: "reviewer" }, created_at: at(offsetMs),
+    payload: {
+      action: "created",
+      issue: { number: 7, title: "Offline PR",
+        pull_request: { url: "https://api.github.test/repos/demo/project/pulls/7" } },
+      comment: { id: commentId, body: `comment ${commentId}`, created_at: at(offsetMs) },
+    },
+  });
+
+  // github.repo.events: baseline, two feed events, maxEvents pagination.
+  {
+    const feed = [];
+    serve({
+      "GET /repos/demo/project/events": () => feed,
+      "GET /repos/demo/project/pulls": () => [],
+    });
+    const args = { repo: "demo/project" };
+    const baseline = await poll("github.repo.events", args, null);
+    assert.deepEqual(baseline.events, []);
+    feed.push(issueEvent("101", 7, 1_000), issueEvent("102", 8, 2_000));
+    const page1 = await replayOnce("github.repo.events", args, baseline.cursor, { maxEvents: 1 }, 1);
+    assert.equal(page1.hasMore, true);
+    const page2 = await poll("github.repo.events", args, page1.cursor, { maxEvents: 1 });
+    assert.equal(page2.events.length, 1);
+    assert.notEqual(page2.events[0].eventId, page1.events[0].eventId);
+    // The delivery budget was fully consumed, so /pulls compensation could not
+    // run yet; one drain poll proves the boundary and clears hasMore.
+    const drained = await poll("github.repo.events", args, page2.cursor, { maxEvents: 1 });
+    assert.deepEqual(drained.events, []);
+    assert.equal(drained.hasMore, false);
+  }
+
+  // github.pr.activity: baseline snapshot, two PR comments, pagination.
+  {
+    const pull = {
+      number: 7, state: "open", merged: false, title: "Offline PR", body: "",
+      user: { login: "demo" }, html_url: "https://github.test/demo/project/pull/7",
+      head: { ref: "feature", sha: "abcdef1234567890" }, base: { ref: "main" },
+      created_at: at(-60_000), updated_at: at(0),
+    };
+    const feed = [];
+    serve({
+      "GET /repos/demo/project/pulls/7": () => pull,
+      "GET /repos/demo/project/events": () => feed,
+      "GET /repos/demo/project/issues/7/comments": () => [],
+      "GET /repos/demo/project/pulls/7/comments": () => [],
+      "GET /repos/demo/project/pulls/7/reviews": () => [],
+    });
+    const args = { repo: "demo/project", number: 7 };
+    const baseline = await poll("github.pr.activity", args, null);
+    assert.equal(baseline.events.length, 1);
+    assert.equal(baseline.events[0].data.action, "observed");
+    feed.push(commentEvent("201", 501, 1_000), commentEvent("202", 502, 2_000));
+    const page1 = await replayOnce("github.pr.activity", args, baseline.cursor, { maxEvents: 1 }, 1);
+    assert.equal(page1.hasMore, true);
+    const page2 = await poll("github.pr.activity", args, page1.cursor, { maxEvents: 1 });
+    assert.equal(page2.events.length, 1);
+    assert.notEqual(page2.events[0].eventId, page1.events[0].eventId);
+    assert.equal(page2.hasMore, false);
+  }
+
+  // github.pr.checks_settled: closed PR yields settlement + terminal events.
+  {
+    const headSha = "abcdef1234567890";
+    const closedAt = at(0);
+    const pull = {
+      number: 7, state: "closed", merged: true, merged_at: closedAt, closed_at: closedAt,
+      title: "Offline PR", user: { login: "demo" },
+      html_url: "https://github.test/demo/project/pull/7",
+      head: { ref: "feature", sha: headSha }, base: { ref: "main" },
+      created_at: at(-600_000), updated_at: at(0),
+    };
+    const runs = [{
+      id: 9001, workflow_id: 77, name: "ci", display_title: "Offline PR", status: "completed",
+      conclusion: "success", event: "pull_request", head_sha: headSha, head_branch: "feature",
+      run_number: 1, run_attempt: 1, created_at: at(-300_000), updated_at: at(-60_000),
+      html_url: "https://github.test/demo/project/actions/runs/9001", pull_requests: [{ number: 7 }],
+    }];
+    serve({
+      "GET /repos/demo/project/pulls/7": () => pull,
+      "GET /repos/demo/project/actions/runs": () => ({ total_count: runs.length, workflow_runs: runs }),
+    });
+    const args = { repo: "demo/project", number: 7 };
+    const page1 = await poll("github.pr.checks_settled", args, null, { maxEvents: 1 });
+    assert.equal(page1.events.length, 1);
+    assert.equal(page1.hasMore, true);
+    const page2 = await poll("github.pr.checks_settled", args, page1.cursor);
+    assert.equal(page2.hasMore, false);
+    assert.ok(page2.events.length >= 1);
+    assert.notEqual(page2.events[0].eventId, page1.events[0].eventId);
+    // #376 review: retrying the SAME older cursor (page1.cursor) must
+    // re-derive the same candidate set, so the eventId list matches page2
+    // exactly. This fails if the cursor decode/replay path is broken, which
+    // a null retry would never catch.
+    const page2Retry = await poll("github.pr.checks_settled", args, page1.cursor);
+    assert.deepEqual(page2Retry.events.map((event) => event.eventId), page2.events.map((event) => event.eventId));
+    assert.equal(page2Retry.hasMore, page2.hasMore);
+  }
+
+  // github.repo.ci_runs: one in-progress run changes and another completes.
+  {
+    const run = (overrides = {}) => ({
+      id: 9001, run_attempt: 1, workflow_id: 902, name: "Build", head_branch: "main",
+      head_sha: "abcdef123456789", event: "push", status: "in_progress", conclusion: null,
+      html_url: "https://github.test/demo/project/actions/runs/9001", pull_requests: [],
+      created_at: at(-60_000), updated_at: at(-30_000), ...overrides,
+    });
+    let runs = [run()];
+    serve({
+      "GET /repos/demo/project/actions/runs": () => ({ total_count: runs.length, workflow_runs: runs }),
+    });
+    const args = { repo: "demo/project" };
+    const baseline = await poll("github.repo.ci_runs", args, null);
+    assert.deepEqual(baseline.events, []);
+    runs = [
+      run({ status: "completed", conclusion: "success", updated_at: at(-10_000) }),
+      run({ id: 9002, workflow_id: 903, name: "Lint", status: "completed", conclusion: "failure",
+        html_url: "https://github.test/demo/project/actions/runs/9002", updated_at: at(-5_000) }),
+    ];
+    const page1 = await replayOnce("github.repo.ci_runs", args, baseline.cursor, { maxEvents: 1 }, 1);
+    assert.equal(page1.hasMore, true);
+    const page2 = await poll("github.repo.ci_runs", args, page1.cursor, { maxEvents: 1 });
+    assert.equal(page2.events.length, 1);
+    assert.notEqual(page2.events[0].eventId, page1.events[0].eventId);
+    assert.equal(page2.hasMore, false);
+  }
+
+  console.log("github: four event planes replay, resume and paginate OK");
+}
+
 // Each poll starts a new process. The host passes back only the opaque
 // checkpoint, including the old one when simulating an interrupted commit.
 async function checkRecovery(plugin, rpc, serve) {
+  if (plugin === "github") return checkGithubReplay(rpc, serve);
   const poll = async (name, args, cursor, count) => {
     const page = await rpc("events/poll", { name, arguments: args, cursor });
     assert.equal(page.resultType, "complete");
@@ -111,19 +269,6 @@ async function checkRecovery(plugin, rpc, serve) {
   let next;
   let expected;
   switch (plugin) {
-    case "github": {
-      const feed = [];
-      serve({
-        "GET /repos/demo/project/events": () => feed,
-        "GET /repos/demo/project/pulls": () => [],
-      });
-      next = (cursor, count) => poll("github.repo.events", { repo: "demo/project" }, cursor, count);
-      checkpoint = (await next(null, 0)).cursor;
-      feed.push({ id: "101", type: "IssuesEvent", actor: { login: "demo" },
-        created_at: "2026-01-01T00:00:00Z", payload: { action: "opened", issue: { number: 7, title: "Test" } } });
-      expected = { eventId: "github:demo/project:event:101" };
-      break;
-    }
     case "email": {
       const prefix = "GET /gmail/v1/users/me";
       serve({
@@ -254,6 +399,17 @@ try {
   const events = replies.get(2);
   assert.equal(events?.resultType, "complete");
   assert.ok(Array.isArray(events?.events) && events.events.length > 0, "missing event descriptors");
+  if (plugin === "github") {
+    assert.deepEqual(
+      events.events.map((descriptor) => descriptor.name).sort(),
+      ["github.pr.activity", "github.pr.checks_settled", "github.repo.ci_runs", "github.repo.events"],
+    );
+    for (const descriptor of events.events) {
+      assert.deepEqual(descriptor._meta?.["io.holon.consumption"], {
+        schemaVersion: 1, mode: "replayable", recovery: "cursor_replay",
+      }, `missing replayable consumption declaration on ${descriptor.name}`);
+    }
+  }
   const tools = replies.get(3)?.tools;
   assert.ok(Array.isArray(tools) && tools.length > 0, "missing tool descriptors");
 

@@ -15,12 +15,14 @@
  */
 
 import * as readline from "node:readline";
+import { appendFileSync } from "node:fs";
 import {
   CallToolResult,
   discoverResult,
   EventDescriptor,
   EventsListResult,
   EventsPollResult,
+  replayableConsumptionMeta,
   initializeResult,
   isJsonRpcRequest,
   isNotification,
@@ -42,6 +44,38 @@ import { asRecord, asString } from "./shared";
 /** Diagnostics that must stay traceable without changing the event stream. */
 function logPluginDiagnostic(message: string): void {
   process.stderr.write(`agentinbox-github-mcp: ${message}\n`);
+}
+
+/**
+ * Optional MCP request trace for host-driven verification and connector
+ * debugging (#376): when the host sets `AGENTINBOX_MCP_TRACE` to a writable
+ * file path, every JSON-RPC request appends one JSON line with the method and,
+ * for `events/poll`, the event name, opaque cursor and repository scope.
+ * Stdout stays reserved for MCP frames; the trace never includes credentials,
+ * tokens or credential material. Appends are best effort: a failing trace
+ * path must never break the protocol.
+ */
+function traceRpcRequest(request: JsonRpcRequest): void {
+  const tracePath = process.env.AGENTINBOX_MCP_TRACE;
+  if (!tracePath) {
+    return;
+  }
+  const params = asRecord(request.params);
+  const entry: Record<string, unknown> = {
+    ts: new Date().toISOString(),
+    pid: process.pid,
+    method: request.method,
+  };
+  if (request.method === "events/poll") {
+    entry.event = asString(params.name) ?? null;
+    entry.cursor = params.cursor === undefined ? null : params.cursor;
+    entry.repo = asRecord(params.arguments).repo ?? null;
+  }
+  try {
+    appendFileSync(tracePath, `${JSON.stringify(entry)}\n`);
+  } catch {
+    // Tracing is diagnostic only; protocol handling must proceed.
+  }
 }
 
 export interface EventPlane {
@@ -101,6 +135,7 @@ export const EVENT_PLANES: EventPlane[] = [
         },
       },
       delivery: ["poll"],
+      _meta: replayableConsumptionMeta(),
     },
     poll: (api, args, cursor, options) => pollRepoEvents(api, args, cursor, options),
   },
@@ -150,6 +185,7 @@ export const EVENT_PLANES: EventPlane[] = [
         },
       },
       delivery: ["poll"],
+      _meta: replayableConsumptionMeta(),
     },
     poll: (api, args, cursor, options) => pollPrActivity(api, args, cursor, options),
   },
@@ -198,6 +234,7 @@ export const EVENT_PLANES: EventPlane[] = [
         },
       },
       delivery: ["poll"],
+      _meta: replayableConsumptionMeta(),
     },
     poll: (api, args, cursor, options) => pollChecksSettled(api, args, cursor, options),
   },
@@ -278,6 +315,7 @@ export async function handleRpcMessage(value: unknown, options: ServerOptions = 
 }
 
 async function dispatchMethod(request: JsonRpcRequest, api: GithubApi): Promise<unknown> {
+  traceRpcRequest(request);
   switch (request.method) {
     case "server/discover":
       return discoverResult();

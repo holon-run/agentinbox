@@ -22,7 +22,7 @@ import { HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
 import { checkpointFeedWindow, decodeSeenFeedIds, MAX_REPO_FEED_PAGES, readRepoFeedWindow, unseenFeedEntries } from "./repo_feed";
-import { asBoolean, asNumber, asRecord, asString, asStringArray, parseRepoRef, truncateText } from "./shared";
+import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, asStringArray, parseRepoRef, truncateText } from "./shared";
 
 export const REPO_EVENTS_EVENT_NAME = "github.repo.events";
 
@@ -46,6 +46,8 @@ interface RepoEventsCursorState {
   v: 2;
   kind: "repo.events";
   seenEventIds: string[];
+  /** Argument-scope digest; a cursor scoped to other arguments is rejected. */
+  scope?: string;
   /** Fixed creation cutoff; older cursors only have the rolling update watermark. */
   pullsBaseline?: string;
   pullsWatermark?: string;
@@ -116,7 +118,8 @@ export async function pollRepoEvents(
 ): Promise<RepoEventsPollOutcome> {
   const args = parseRepoEventsArguments(rawArgs);
   const { owner, name: repo } = parseRepoRef(args.repo);
-  const cursorState = decodeCursorState(rawCursor);
+  const argsScope = repoEventsCursorScope(args);
+  const cursorState = decodeCursorState(rawCursor, args, argsScope);
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS) * 1000);
   const maxEvents = clampMaxEvents(options.maxEvents);
   const window = await readRepoFeedWindow(api, owner, repo, args.perPage);
@@ -136,18 +139,12 @@ export async function pollRepoEvents(
       issuesBaseline: api.now().toISOString(),
       seenIssueOpened: [],
       repo: args.repo,
+      scope: argsScope,
     };
     return { events: [], cursor: encodeState(state), hasMore: false, nextPollMs };
   }
 
   const state = cursorState;
-  if (state.repo !== undefined && state.repo !== args.repo) {
-    // Issue numbers are repo-scoped: the delivered-opening records and the
-    // activation baseline of the previous repo must not leak into the new one.
-    state.seenIssueOpened = [];
-    state.issueOpenedFiltered = undefined;
-    state.issuesBaseline = api.now().toISOString();
-  }
   state.repo = args.repo;
   if (state.issuesBaseline === undefined) {
     // Cursor predates #352: adopt this poll as the activation point so the
@@ -245,7 +242,11 @@ function clampMaxEvents(maxEvents: number | undefined): number {
   return Math.min(Math.floor(maxEvents), 200);
 }
 
-function decodeCursorState(rawCursor: string | null | undefined): RepoEventsCursorState | null {
+function decodeCursorState(
+  rawCursor: string | null | undefined,
+  args: RepoEventsArguments,
+  scope: string,
+): RepoEventsCursorState | null {
   if (rawCursor === null || rawCursor === undefined || rawCursor === "") {
     return null;
   }
@@ -259,9 +260,21 @@ function decodeCursorState(rawCursor: string | null | undefined): RepoEventsCurs
   if (record.kind !== "repo.events") {
     throw invalidParams("cursor does not belong to github.repo.events", { field: "cursor", reason: "wrong_kind" });
   }
+  const recordScope = asString(record.scope);
+  if (recordScope !== undefined) {
+    if (recordScope !== scope) {
+      throw invalidParams("cursor does not belong to these arguments", { field: "cursor", reason: "wrong_scope" });
+    }
+  } else if (asString(record.repo) !== undefined && record.repo !== args.repo) {
+    // Legacy cursor (pre-scope) from another repository: never partially
+    // reuse it. Fall back to a fresh activation snapshot so seen IDs,
+    // baselines and PR-opening records of the old repo do not leak.
+    return null;
+  }
   return {
     v: 2,
     kind: "repo.events",
+    scope,
     seenEventIds: decodeSeenFeedIds(record),
     pullsBaseline: asString(record.pullsBaseline),
     pullsWatermark: asString(record.pullsWatermark),
@@ -277,10 +290,14 @@ function encodeState(state: RepoEventsCursorState): string {
   return Buffer.from(JSON.stringify(state), "utf8").toString("base64url");
 }
 
+export function repoEventsCursorScope(args: RepoEventsArguments): string {
+  return argumentScopeDigest({ ...args });
+}
+
 export function parseRepoEventsArguments(raw: Record<string, unknown>): RepoEventsArguments {
   const repo = asString(raw.repo);
   if (!repo) {
-    throw new Error("github.repo.events requires arguments.repo");
+    throw invalidParams("github.repo.events requires arguments.repo", { field: "repo" });
   }
   parseRepoRef(repo);
   const eventTypes = asStringArray(raw.eventTypes) ?? DEFAULT_REPO_EVENT_TYPES;

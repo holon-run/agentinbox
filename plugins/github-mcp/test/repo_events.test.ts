@@ -26,6 +26,42 @@ test("first poll with no cursor establishes the baseline without replaying histo
   assert.ok(typeof state.pullsWatermark === "string");
 });
 
+test("#376: a cursor scoped to different arguments fails closed with wrong_scope", async () => {
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("100")]) },
+    pullsRoute([]),
+  ]);
+  const first = await pollRepoEvents(api, { repo: REPO }, null, {});
+  await assert.rejects(
+    () => pollRepoEvents(api, { repo: REPO, eventTypes: ["IssuesEvent"] }, first.cursor, {}),
+    (error: Error & { data?: Record<string, unknown> }) =>
+      /wrong_scope/.test(error.message) || error.data?.reason === "wrong_scope",
+  );
+  // pollIntervalSecs is host scheduling tuning and must not invalidate scope.
+  const same = await pollRepoEvents(api, { repo: REPO, pollIntervalSecs: 60 }, first.cursor, {});
+  assert.deepEqual(same.events, []);
+  const state = decodeCursorJson(same.cursor);
+  assert.equal(state.scope, decodeCursorJson(first.cursor).scope);
+});
+
+test("#376: a legacy cursor from another repo falls back to a fresh activation, leaking no state", async () => {
+  const legacy = encodeCursorJson({
+    v: 2, kind: "repo.events", repo: "other/repo",
+    seenEventIds: ["900"], seenPrOpened: [17], pullsWatermark: "2026-12-02T11:00:00Z",
+  });
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([repoEvent("100")]) },
+    pullsRoute([]),
+  ]);
+  const outcome = await pollRepoEvents(api, { repo: REPO }, legacy, {});
+  // Fresh activation snapshot: no replay, no inherited seen IDs or PR openings.
+  assert.deepEqual(outcome.events, []);
+  const state = decodeCursorJson(outcome.cursor);
+  assert.deepEqual(state.seenEventIds, ["100"]);
+  assert.deepEqual(state.seenPrOpened, []);
+  assert.equal(state.repo, REPO);
+});
+
 test("subsequent polls emit new events oldest-first with inbox hints", async () => {
   let feed: Array<Record<string, unknown>> = [repoEvent("101")];
   let now = new Date("2026-12-02T12:00:00Z");

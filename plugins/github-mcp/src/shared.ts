@@ -1,5 +1,23 @@
 /** Small shared coercion helpers, kept dependency-free and total. */
 
+import { createHash } from "node:crypto";
+
+/**
+ * Stable digest of the subscription-scoping parts of parsed poll arguments.
+ * `pollIntervalSecs` is excluded: it is host-side scheduling tuning and must
+ * not invalidate an otherwise compatible cursor. Every event plane embeds
+ * this digest in its cursor and rejects a cursor scoped to different
+ * arguments, so a cursor from one subscription can never be consumed with
+ * another subscription's arguments.
+ */
+export function argumentScopeDigest(args: Record<string, unknown>): string {
+  const { pollIntervalSecs: _pollIntervalSecs, ...scopeArgs } = args;
+  const canonical = Object.keys(scopeArgs).sort()
+    .map((key) => [key, scopeArgs[key]])
+    .filter(([, value]) => value !== undefined);
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 export function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
