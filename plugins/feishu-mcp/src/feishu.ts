@@ -127,7 +127,7 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
   private botIdentity?: Promise<string>;
   private verifiedApp?: Promise<VerifiedAppIdentity>;
   private ws?: WSClient;
-  private closed = false;
+  private liveGeneration = 0;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
     this.env = env;
@@ -159,9 +159,10 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
     if (!this.appId || !this.appSecret) {
       throw new FeishuAuthError("Live Feishu events require FEISHU_APP_ID and FEISHU_APP_SECRET.");
     }
-    if (this.closed || this.ws) return;
+    if (this.ws) return;
+    const generation = ++this.liveGeneration;
     const safeReceive = (event: unknown) => {
-      if (this.closed) return;
+      if (this.liveGeneration !== generation) return;
       const obj = record(event);
       if (obj && !nonEmpty(obj.event_type) && !nonEmpty(record(obj.header)?.event_type)) {
         receive({ ...obj, event_type: MESSAGE_EVENT });
@@ -170,7 +171,7 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
       receive(event);
     };
     const safeTransition = (status: ConnectionState) => {
-      if (this.closed) return;
+      if (this.liveGeneration !== generation) return;
       transition(status);
     };
     const eventDispatcher = new EventDispatcher({ logger: silentLogger }).register({
@@ -190,10 +191,21 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
   }
 
   close(): void {
-    this.closed = true;
+    this.liveGeneration++;
     const ws = this.ws;
     this.ws = undefined;
-    ws?.close({ force: true });
+    if (!ws) return;
+    ws.close({ force: true });
+    // If close() ran synchronously inside WSClient's onReconnecting callback,
+    // reConnect() still schedules its reconnect timer immediately after returning;
+    // closing again on the microtask clears that timer without reconnecting.
+    queueMicrotask(() => {
+      try {
+        ws.close({ force: true });
+      } catch {
+        // Ignore duplicate close errors on an already terminated socket.
+      }
+    });
   }
 
   /**

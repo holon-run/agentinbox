@@ -3,11 +3,13 @@ import { createInterface } from "node:readline";
 import { FeishuError, InvalidParams, record, type RecordValue } from "./common";
 import { StructuredRpcError, type StructuredErrorData } from "./errors";
 import {
-  CONTRACT_VERSION,
+  bindSubscription,
   eventDescriptors,
   FeishuEvents,
-  resolveEvent,
+  parseStreamRequest,
+  requestIdKey,
   type FeishuEventsOptions,
+  type StreamRequestId,
   type UnidentifiableEventDiagnostic,
 } from "./events";
 import {
@@ -25,6 +27,12 @@ import {
 } from "./feishu";
 import { callQuery, queryTools } from "./queries";
 import { callOutbound, outboundTools } from "./tools";
+import {
+  DirectFrameDispatcher,
+  FairStdioWriter,
+  type FairStdioWriterOptions,
+  type FrameDispatcher,
+} from "./writer";
 
 const VERSION = "2026-07-28";
 const LEGACY_VERSION = "2025-11-25";
@@ -36,14 +44,25 @@ const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
 
 export type FeishuPluginClient = AppIdentityApi & Outbound & LiveFeed & MessageApi;
 
+export interface ServerRuntimeOptions {
+  dispatcher?: FrameDispatcher;
+  onStreamFrame?: (frame: RecordValue) => void;
+}
+
+export interface RunStdioOptions {
+  createClient?: () => FeishuPluginClient;
+  attachmentRoot?: string;
+  eventOptions?: FeishuEventsOptions;
+  writerOptions?: Omit<FairStdioWriterOptions, "onFailure">;
+}
+
 function errorText(error: unknown): string {
   return error instanceof FeishuError || error instanceof InvalidParams || error instanceof StructuredRpcError
     ? error.message
     : "Feishu request failed.";
 }
 
-function classifyExclusiveError(
-  method: "events/resolve" | "events/collect",
+function classifyStreamError(
   error: unknown,
 ): { code: number; message: string; data?: StructuredErrorData } {
   if (error instanceof StructuredRpcError) {
@@ -56,7 +75,7 @@ function classifyExclusiveError(
       data: {
         schemaVersion: 1,
         code: "INVALID_ARGUMENTS",
-        scope: method === "events/resolve" ? "subscription" : "stream",
+        scope: "subscription",
         retryable: false,
       },
     };
@@ -136,44 +155,97 @@ function defaultDiagnosticLogger(entry: UnidentifiableEventDiagnostic): void {
   }
 }
 
+function isStreamRequestId(value: unknown): value is StreamRequestId {
+  return typeof value === "string" || (typeof value === "number" && Number.isFinite(value));
+}
+
+function parseDrainTimeoutMs(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env.FEISHU_STDOUT_DRAIN_TIMEOUT_MS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 export function createServer(
   createClient: () => FeishuPluginClient = () => new FeishuClient(),
   attachmentRoot = process.env.FEISHU_ATTACHMENT_DIR,
   eventOptions: FeishuEventsOptions = {},
+  runtimeOptions: ServerRuntimeOptions = {},
 ) {
+  const dispatcher = runtimeOptions.dispatcher ?? new DirectFrameDispatcher(runtimeOptions.onStreamFrame);
+  const openingStreams = new Map<string, { cancelled: boolean }>();
   let client: FeishuPluginClient | undefined;
   let events: FeishuEvents | undefined;
   let verifiedIdentity: VerifiedAppIdentity | undefined;
-  let collectChain: Promise<void> = Promise.resolve();
+  let verifyingIdentity: Promise<VerifiedAppIdentity> | undefined;
+  let streamsClosed = false;
+  let serverClosed = false;
   const api = () => (client ??= createClient());
-
-  function enqueueCollect<T>(task: () => Promise<T>): Promise<T> {
-    const run = collectChain.then(task);
-    collectChain = run.then(() => undefined, () => undefined);
-    return run;
-  }
 
   async function ensureVerifiedIdentity(): Promise<VerifiedAppIdentity> {
     if (verifiedIdentity) return verifiedIdentity;
-    verifiedIdentity = await api().verifyAppIdentity();
-    return verifiedIdentity;
+    verifyingIdentity ??= api().verifyAppIdentity().then(
+      (identity) => {
+        verifiedIdentity = identity;
+        verifyingIdentity = undefined;
+        return identity;
+      },
+      (error) => {
+        verifyingIdentity = undefined;
+        throw error;
+      },
+    );
+    return verifyingIdentity;
   }
 
   function ensureEvents(instance: FeishuPluginClient): FeishuEvents {
-    return (events ??= new FeishuEvents(instance, instance.env, {
+    return (events ??= new FeishuEvents(instance, dispatcher, instance.env, {
       onDiagnostic: defaultDiagnosticLogger,
       ...eventOptions,
     }));
   }
 
+  function cancelStreamById(targetId: StreamRequestId): void {
+    const key = requestIdKey(targetId);
+    const opening = openingStreams.get(key);
+    if (opening) {
+      opening.cancelled = true;
+      openingStreams.delete(key);
+    }
+    events?.cancelStream(targetId);
+  }
+
+  function closeStreams(): void {
+    streamsClosed = true;
+    for (const opening of openingStreams.values()) {
+      opening.cancelled = true;
+    }
+    openingStreams.clear();
+    events?.close();
+  }
+
   async function handle(value: unknown) {
     const request = record(value);
     const id = request?.id;
-    if (!request || request.jsonrpc !== jsonrpc || typeof request.method !== "string" ||
-        !(id === undefined || id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id)))) {
+    if (
+      !request ||
+      request.jsonrpc !== jsonrpc ||
+      typeof request.method !== "string" ||
+      !(id === undefined || id === null || isStreamRequestId(id))
+    ) {
       return { jsonrpc, id: null, error: { code: -32600, message: "Invalid JSON-RPC request." } };
     }
-    if (id === undefined) return null;
+
+    if (id === undefined) {
+      if (request.method === "notifications/cancelled") {
+        const cancelParams = record(request.params);
+        if (cancelParams && isStreamRequestId(cancelParams.requestId)) {
+          cancelStreamById(cancelParams.requestId);
+        }
+      }
+      return null;
+    }
+
     const ok = (result: unknown) => ({ jsonrpc, id, result });
     const fail = (code: number, message: string, data?: RecordValue | StructuredErrorData) => ({
       jsonrpc,
@@ -192,49 +264,52 @@ export function createServer(
           return ok({});
         case "events/list":
           return ok({ resultType: "complete", events: eventDescriptors });
-        case "events/resolve": {
-          const resolveParams = params ?? {};
-          if (typeof resolveParams.schemaVersion !== "number" || resolveParams.schemaVersion !== CONTRACT_VERSION) {
+        case "events/stream": {
+          if (!isStreamRequestId(id)) {
             throw new StructuredRpcError(
               -32602,
-              "Unsupported exclusive event contract version.",
-              "UNSUPPORTED_CONTRACT_VERSION",
+              "events/stream requires a non-null request id.",
+              "INVALID_ARGUMENTS",
               "protocol",
               false,
             );
           }
-          // Strictly side-effect-free: never initializes or starts FeishuEvents/LiveFeed.
-          const { result, identity } = await resolveEvent(api(), resolveParams);
-          verifiedIdentity = identity;
-          return ok(result);
-        }
-        case "events/collect": {
-          const collectParams = params ?? {};
-          if (typeof collectParams.schemaVersion !== "number" || collectParams.schemaVersion !== CONTRACT_VERSION) {
+          if (streamsClosed || serverClosed || !dispatcher.isHealthy()) {
+            throw new StructuredRpcError(
+              -32000,
+              "Feishu event server is closed.",
+              "UPSTREAM_UNAVAILABLE",
+              "host",
+              true,
+            );
+          }
+          const key = requestIdKey(id);
+          if (openingStreams.has(key) || events?.hasStream(id)) {
             throw new StructuredRpcError(
               -32602,
-              "Unsupported exclusive event contract version.",
-              "UNSUPPORTED_CONTRACT_VERSION",
+              "Duplicate active events/stream request id.",
+              "INVALID_ARGUMENTS",
               "protocol",
               false,
             );
           }
-          return ok(
-            await enqueueCollect(async () => {
-              const identity = await ensureVerifiedIdentity();
-              const collector = ensureEvents(api());
-              return collector.collect(collectParams, identity);
-            }),
-          );
+          const parsed = parseStreamRequest(params ?? {});
+          const opening = { cancelled: false };
+          openingStreams.set(key, opening);
+          try {
+            const identity = await ensureVerifiedIdentity();
+            if (opening.cancelled || streamsClosed || serverClosed || !dispatcher.isHealthy()) {
+              return null;
+            }
+            const bound = bindSubscription(parsed, identity);
+            ensureEvents(api()).openStream(id, bound);
+            return null;
+          } finally {
+            if (openingStreams.get(key) === opening) {
+              openingStreams.delete(key);
+            }
+          }
         }
-        case "events/poll":
-          throw new StructuredRpcError(
-            -32602,
-            "Feishu uses exclusive single-consumer contract v1; use events/resolve and events/collect.",
-            "INVALID_ARGUMENTS",
-            "protocol",
-            false,
-          );
         case "tools/list":
           return ok({ tools: [...outboundTools, ...queryTools] });
         case "tools/call":
@@ -252,8 +327,8 @@ export function createServer(
           return fail(-32601, "Method not found.");
       }
     } catch (error) {
-      if (request.method === "events/resolve" || request.method === "events/collect") {
-        const classified = classifyExclusiveError(request.method, error);
+      if (request.method === "events/stream") {
+        const classified = classifyStreamError(error);
         return fail(classified.code, classified.message, classified.data);
       }
       if (error instanceof StructuredRpcError) {
@@ -266,44 +341,71 @@ export function createServer(
   return {
     handle,
     diagnostics: () => events?.diagnostics() ?? null,
+    closeStreams,
     close: () => {
-      events?.close();
+      if (serverClosed) return;
+      serverClosed = true;
+      closeStreams();
       client?.close();
     },
   };
 }
 
-export async function runStdio(input: NodeJS.ReadableStream, output: NodeJS.WritableStream) {
-  const { handle, close } = createServer();
-  const pending = new Set<Promise<void>>();
+export async function runStdio(
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream,
+  options: RunStdioOptions = {},
+) {
   let closed = false;
-  const onOutputError = () => { closed = true; };
-  output.on?.("error", onOutputError);
-  function write(response: unknown) {
-    if (response === null || closed) return;
-    try {
-      output.write(`${JSON.stringify(response)}\n`);
-    } catch {
+  let listener: ReturnType<typeof createInterface> | undefined;
+  let server: ReturnType<typeof createServer> | undefined;
+
+  const envDrainTimeout = parseDrainTimeoutMs(process.env);
+  const writer = new FairStdioWriter(output, {
+    ...(envDrainTimeout === undefined ? {} : { drainTimeoutMs: envDrainTimeout }),
+    ...options.writerOptions,
+    onFailure: () => {
       closed = true;
-    }
-  }
-  const listener = createInterface({ input, crlfDelay: Infinity });
+      server?.close();
+      listener?.close();
+    },
+  });
+
+  server = createServer(
+    options.createClient ?? (() => new FeishuClient()),
+    options.attachmentRoot ?? process.env.FEISHU_ATTACHMENT_DIR,
+    options.eventOptions ?? {},
+    { dispatcher: writer },
+  );
+
+  const pending = new Set<Promise<void>>();
+  listener = createInterface({ input, crlfDelay: Infinity });
   listener.on("line", (line) => {
     if (closed || !line.trim()) return;
     let value: unknown;
     try {
       value = JSON.parse(line);
     } catch {
-      write({ jsonrpc, id: null, error: { code: -32700, message: "Invalid JSON." } });
+      writer.sendControl({ jsonrpc, id: null, error: { code: -32700, message: "Invalid JSON." } });
       return;
     }
-    const task = handle(value).then(write).catch(() => undefined).finally(() => pending.delete(task));
+    const task = server!
+      .handle(value)
+      .then((response) => {
+        if (response !== null && !closed) {
+          writer.sendControl(response);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => pending.delete(task));
     pending.add(task);
   });
-  await new Promise<void>((complete) => listener.once("close", complete));
-  close();
+
+  await new Promise<void>((complete) => listener!.once("close", complete));
+  server.closeStreams();
   await Promise.all(pending);
-  output.off?.("error", onOutputError);
+  await writer.flushAndClose();
+  server.close();
 }
 
 if (require.main === module) {
