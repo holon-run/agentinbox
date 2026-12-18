@@ -18,7 +18,7 @@ Inject secrets via the MCP host's environment configuration; never put them in t
 | `FEISHU_STREAM_QUEUE_CAPACITY` | Optional per-stream outbound event queue bound (default `512`, range `1`–`10000`). |
 | `FEISHU_CURSOR_TTL_MS` | Optional live cursor expiration window in milliseconds (default `86400000` / 24h). |
 | `FEISHU_HEARTBEAT_MS` | Optional default push heartbeat interval in milliseconds (default `30000`, range `20`–`300000`). |
-| `FEISHU_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout (default `30000` ms) when shared stdio stdout remains backpressured without `drain`. |
+| `FEISHU_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout in milliseconds (default `30000`, range `1`–`2147483647`) when shared stdio stdout remains backpressured without `drain`. |
 
 Enable the app's bot, configure **Receive events through a persistent connection**, and subscribe to `im.message.receive_v1`. Add the bot to the target chats and grant the app permissions for the actions you use. History, message resources, wiki nodes and Drive exports also require access to the relevant messages or documents.
 
@@ -44,7 +44,10 @@ Bot B -> 1 WebSocket -> plugin instance B -> 1 MCP stdio connection -> streams 4
 
 ### Subscription Examples
 
-Open a push stream via standard `events/stream(name, arguments, cursor?)`:
+Open a push stream via standard `events/stream(name, arguments, cursor?, maxAgeMs?, heartbeatMs?)`:
+
+- `maxAgeMs` (optional non-negative integer): filters buffered catch-up events older than `now - maxAgeMs`. When one or more matching buffered events between `cursor` and the registration boundary are omitted by `maxAgeMs`, `notifications/events/active` sets `truncated: true` and keeps `cursor` at the submitted resume cursor without skipping over undelivered events.
+- `heartbeatMs` (optional positive integer): suggested keepalive interval in milliseconds; the server clamps the granted interval to `20`–`300000` ms and reports the granted value in `notifications/events/active`.
 
 ```json
 {"jsonrpc":"2.0","id":"sub-chat-x","method":"events/stream","params":{"name":"feishu.chat.messages","arguments":{"chatId":"oc_example_x"},"cursor":null}}
@@ -54,7 +57,7 @@ Open a push stream via standard `events/stream(name, arguments, cursor?)`:
 
 Notifications are routed per stream using `_meta["io.modelcontextprotocol/subscriptionId"]` matching the original `events/stream` request `id`, while ordinary RPC responses (`tools/call`, `ping`, etc.) correlate by JSON-RPC response `id`:
 
-1. Once the shared WebSocket is ready, each stream emits `notifications/events/active` first (`cursor`, `truncated: false`, `heartbeatMs`).
+1. Once the shared WebSocket is ready, each stream emits `notifications/events/active` first (`cursor`, `truncated`, `heartbeatMs`).
 2. Matching occurrences emit `notifications/events/event` (`eventId`, `name`, `timestamp`, `data`, `cursor`, `_meta`) in sequence order—first replaying any in-window buffered events up to the registration boundary, then seamlessly delivering live events.
 3. Periodic `notifications/events/heartbeat` notifications refresh safe cursors when idle.
 4. Cancel any stream idempotently via `notifications/cancelled` (`{"requestId":"sub-chat-x"}`). Cancelling the last active stream closes the upstream WebSocket; closing stdio tears down all streams, timers, and the WebSocket.
@@ -76,7 +79,7 @@ Notifications are routed per stream using `_meta["io.modelcontextprotocol/subscr
 
 ### Version Isolation & Cutover Prerequisites
 
-- This Push version exposes **only** standard `events/list` (`delivery: ["push"]`) and `events/stream` (plus `notifications/cancelled`) alongside all existing MCP tools. Legacy `events/resolve`, `events/collect`, `events/poll`, and non-standard `events/push` are not registered (`-32601 Method not found.`).
+- This Push version exposes **only** standard `events/list` (`delivery: ["push"]`) and `events/stream` (plus `notifications/cancelled`) alongside all existing MCP tools. Legacy `events/resolve`, `events/collect`, `events/poll`, and non-standard `events/push` are not registered (`-32601 Method not found.`). There is no runtime toggle or fallback switch to re-enable Resolve/Collect in this version.
 - Existing installations on earlier versions continue using Resolve/Collect. Do **not** replace the default version in production, auto-migrate checkpoints, or dual-read until host integration, multi-stream verification, and explicit cutover land in `holon-run/holon#5589`.
 
 ## Tools

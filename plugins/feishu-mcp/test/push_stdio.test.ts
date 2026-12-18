@@ -140,7 +140,7 @@ async function startMockFeishuHub(botSpecs: Array<{ appId: string; appSecret: st
           code: 0,
           data: {
             URL: `ws://127.0.0.1:${port}/ws/${bot.appId}?device_id=1&service_id=1`,
-            ClientConfig: { PingInterval: 60, ReconnectCount: 2, ReconnectInterval: 1, ReconnectNonce: 0 },
+            ClientConfig: { PingInterval: 60, ReconnectCount: 2, ReconnectInterval: 0, ReconnectNonce: 0 },
           },
         });
       }
@@ -718,7 +718,7 @@ test("built stdio: in-window replay, out-of-window, TTL expiry, restart, disconn
     });
   }
   const errEndIdx = proc.frames.length;
-  await sleep(60);
+  await sleep(120);
   // Zero residual notifications for s1/s2 after terminal errors, and no silent reconnect!
   assert.equal(
     proc.frames.slice(errEndIdx).some((f) => subIdOf(f) === "s1" || subIdOf(f) === "s2"),

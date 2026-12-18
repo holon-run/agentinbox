@@ -751,13 +751,14 @@ function buildActiveNotification(
   requestId: StreamRequestId,
   cursor: string,
   heartbeatMs: number,
+  truncated = false,
 ): RecordValue {
   return {
     jsonrpc: "2.0",
     method: "notifications/events/active",
     params: {
       cursor,
-      truncated: false,
+      truncated,
       heartbeatMs,
       _meta: {
         [SUBSCRIPTION_ID_META_KEY]: requestId,
@@ -999,6 +1000,7 @@ export class FeishuEvents {
     let replayEntries: Array<{ sequence: number; event: NormalizedLiveEvent }> = [];
     const boundarySeq = this.sequence;
     let activeSeq = boundarySeq;
+    let truncated = false;
 
     if (bound.cursor !== undefined) {
       if (bound.cursor.epoch !== this.epoch) {
@@ -1040,13 +1042,14 @@ export class FeishuEvents {
       }
 
       const cutoff = bound.maxAgeMs === undefined ? -Infinity : now - bound.maxAgeMs;
-      replayEntries = this.buffer.filter(
+      const matchingSinceCursor = this.buffer.filter(
         (item) =>
           item.sequence > bound.cursor!.sequence &&
           item.sequence <= boundarySeq &&
-          item.event.timestampMs >= cutoff &&
           bound.matches(item.event),
       );
+      replayEntries = matchingSinceCursor.filter((item) => item.event.timestampMs >= cutoff);
+      truncated = replayEntries.length < matchingSinceCursor.length;
       if (replayEntries.length > this.streamQueueCapacity) {
         throw new StructuredRpcError(
           -32000,
@@ -1056,7 +1059,7 @@ export class FeishuEvents {
           false,
         );
       }
-      if (replayEntries.length > 0) {
+      if (replayEntries.length > 0 || truncated) {
         activeSeq = bound.cursor.sequence;
       }
     }
@@ -1071,7 +1074,7 @@ export class FeishuEvents {
       matches: bound.matches,
       heartbeatMs: grantedHeartbeatMs,
       ready: true,
-      pendingActive: buildActiveNotification(requestId, activeCursor, grantedHeartbeatMs),
+      pendingActive: buildActiveNotification(requestId, activeCursor, grantedHeartbeatMs, truncated),
       eventQueue: replayEntries.map((item) =>
         buildEventNotification(
           requestId,

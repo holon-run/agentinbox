@@ -30,6 +30,8 @@ import { callOutbound, outboundTools } from "./tools";
 import {
   DirectFrameDispatcher,
   FairStdioWriter,
+  MAX_DRAIN_TIMEOUT_MS,
+  MIN_DRAIN_TIMEOUT_MS,
   type FairStdioWriterOptions,
   type FrameDispatcher,
 } from "./writer";
@@ -159,11 +161,29 @@ function isStreamRequestId(value: unknown): value is StreamRequestId {
   return typeof value === "string" || (typeof value === "number" && Number.isFinite(value));
 }
 
-function parseDrainTimeoutMs(env: NodeJS.ProcessEnv): number | undefined {
+export function parseDrainTimeoutMs(env: NodeJS.ProcessEnv): number | undefined {
   const raw = env.FEISHU_STDOUT_DRAIN_TIMEOUT_MS?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  if (!raw) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new StructuredRpcError(
+      -32602,
+      `FEISHU_STDOUT_DRAIN_TIMEOUT_MS must be an integer between ${MIN_DRAIN_TIMEOUT_MS} and ${MAX_DRAIN_TIMEOUT_MS}.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_DRAIN_TIMEOUT_MS || parsed > MAX_DRAIN_TIMEOUT_MS) {
+    throw new StructuredRpcError(
+      -32602,
+      `FEISHU_STDOUT_DRAIN_TIMEOUT_MS must be an integer between ${MIN_DRAIN_TIMEOUT_MS} and ${MAX_DRAIN_TIMEOUT_MS}.`,
+      "INVALID_ARGUMENTS",
+      "host",
+      false,
+    );
+  }
+  return parsed;
 }
 
 export function createServer(
@@ -178,23 +198,56 @@ export function createServer(
   let events: FeishuEvents | undefined;
   let verifiedIdentity: VerifiedAppIdentity | undefined;
   let verifyingIdentity: Promise<VerifiedAppIdentity> | undefined;
+  let verifyingAbort: AbortController | undefined;
   let streamsClosed = false;
   let serverClosed = false;
   const api = () => (client ??= createClient());
 
+  function abortPendingIdentityVerification(): void {
+    if (!verifyingAbort) return;
+    const controller = verifyingAbort;
+    verifyingAbort = undefined;
+    verifyingIdentity = undefined;
+    controller.abort();
+  }
+
   async function ensureVerifiedIdentity(): Promise<VerifiedAppIdentity> {
     if (verifiedIdentity) return verifiedIdentity;
-    verifyingIdentity ??= api().verifyAppIdentity().then(
-      (identity) => {
-        verifiedIdentity = identity;
-        verifyingIdentity = undefined;
-        return identity;
-      },
-      (error) => {
-        verifyingIdentity = undefined;
-        throw error;
-      },
-    );
+    if (!verifyingIdentity) {
+      const controller = new AbortController();
+      verifyingAbort = controller;
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(new FeishuTransportError("Feishu identity verification aborted."));
+          return;
+        }
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(new FeishuTransportError("Feishu identity verification aborted.")),
+          { once: true },
+        );
+      });
+      const lookup = Promise.race([api().verifyAppIdentity(controller.signal), abortPromise]).then(
+        (identity) => {
+          verifiedIdentity = identity;
+          if (verifyingIdentity === lookup) {
+            verifyingIdentity = undefined;
+            verifyingAbort = undefined;
+          }
+          return identity;
+        },
+        (error) => {
+          if (verifyingIdentity === lookup) {
+            verifyingIdentity = undefined;
+            verifyingAbort = undefined;
+          }
+          throw error;
+        },
+      );
+      // Avoid unhandled rejection if all callers cancel before the race settles.
+      lookup.catch(() => undefined);
+      verifyingIdentity = lookup;
+    }
     return verifyingIdentity;
   }
 
@@ -211,6 +264,9 @@ export function createServer(
     if (opening) {
       opening.cancelled = true;
       openingStreams.delete(key);
+      if (openingStreams.size === 0 && !verifiedIdentity) {
+        abortPendingIdentityVerification();
+      }
     }
     events?.cancelStream(targetId);
   }
@@ -221,6 +277,7 @@ export function createServer(
       opening.cancelled = true;
     }
     openingStreams.clear();
+    abortPendingIdentityVerification();
     events?.close();
   }
 
@@ -304,9 +361,17 @@ export function createServer(
             const bound = bindSubscription(parsed, identity);
             ensureEvents(api()).openStream(id, bound);
             return null;
+          } catch (error) {
+            if (opening.cancelled || streamsClosed || serverClosed || !dispatcher.isHealthy()) {
+              return null;
+            }
+            throw error;
           } finally {
             if (openingStreams.get(key) === opening) {
               openingStreams.delete(key);
+            }
+            if (openingStreams.size === 0 && !verifiedIdentity) {
+              abortPendingIdentityVerification();
             }
           }
         }

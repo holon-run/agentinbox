@@ -74,7 +74,7 @@ test("official SDK: multi-connection competition splits events while Push shares
       code: 0,
       data: {
         URL: `ws://127.0.0.1:${port}/fixture?device_id=1&service_id=1`,
-        ClientConfig: { PingInterval: 60, ReconnectCount: 2, ReconnectInterval: 1, ReconnectNonce: 0 },
+        ClientConfig: { PingInterval: 60, ReconnectCount: 2, ReconnectInterval: 0, ReconnectNonce: 0 },
       },
     });
     const http = createHttpServer((req, res) => {
@@ -267,7 +267,7 @@ test("official SDK: multi-connection competition splits events while Push shares
         retryable: false,
       });
     }
-    await sleep(60, undefined, { signal: t.signal });
+    await sleep(120, undefined, { signal: t.signal });
     assert.equal(discoveries, discoveriesBeforePush + 1, "disconnect must not auto-reconnect and mask gap");
     assert.equal(ws.clients.size, 0);
 

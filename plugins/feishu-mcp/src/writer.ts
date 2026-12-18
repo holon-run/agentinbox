@@ -1,8 +1,11 @@
 import type { RecordValue } from "./common";
 
 const DEFAULT_MAX_CONTROL_QUEUE = 1024;
+export const MIN_DRAIN_TIMEOUT_MS = 1;
+export const MAX_DRAIN_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_SYNC_FRAMES_PER_TICK = 32;
+const MAX_DIRECT_DRAIN_FRAMES = 4096;
 
 export interface PulledStreamFrame {
   frame: RecordValue;
@@ -69,7 +72,18 @@ export class FairStdioWriter implements FrameDispatcher {
     options: FairStdioWriterOptions = {},
   ) {
     this.maxControlQueue = options.maxControlQueue ?? DEFAULT_MAX_CONTROL_QUEUE;
-    this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    const rawDrainTimeout = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    if (
+      typeof rawDrainTimeout !== "number" ||
+      !Number.isSafeInteger(rawDrainTimeout) ||
+      rawDrainTimeout < MIN_DRAIN_TIMEOUT_MS ||
+      rawDrainTimeout > MAX_DRAIN_TIMEOUT_MS
+    ) {
+      throw new RangeError(
+        `drainTimeoutMs must be an integer between ${MIN_DRAIN_TIMEOUT_MS} and ${MAX_DRAIN_TIMEOUT_MS}.`,
+      );
+    }
+    this.drainTimeoutMs = rawDrainTimeout;
     this.onFailure = options.onFailure;
     this.output.on?.("error", this.handleOutputFailure);
     this.output.on?.("close", this.handleOutputFailure);
@@ -177,12 +191,10 @@ export class FairStdioWriter implements FrameDispatcher {
       if (!ok) {
         this.waitingDrain = true;
         this.output.once?.("drain", this.handleDrain);
-        if (this.drainTimeoutMs > 0) {
-          this.drainTimer = setTimeout(() => {
-            this.drainTimer = undefined;
-            this.fail();
-          }, this.drainTimeoutMs);
-        }
+        this.drainTimer = setTimeout(() => {
+          this.drainTimer = undefined;
+          this.fail();
+        }, this.drainTimeoutMs);
         return;
       }
     }
@@ -294,7 +306,8 @@ export class DirectFrameDispatcher implements FrameDispatcher {
     if (this.draining) return;
     this.draining = true;
     try {
-      while (this.readyStreams.length > 0) {
+      let sent = 0;
+      while (this.readyStreams.length > 0 && sent < MAX_DIRECT_DRAIN_FRAMES) {
         const streamKey = this.readyStreams.shift()!;
         this.readySet.delete(streamKey);
         const pulled = this.puller?.(streamKey) ?? null;
@@ -304,6 +317,10 @@ export class DirectFrameDispatcher implements FrameDispatcher {
           this.readyStreams.push(streamKey);
         }
         this.emit?.(pulled.frame);
+        sent++;
+      }
+      if (this.readyStreams.length > 0) {
+        setImmediate(() => this.drain());
       }
     } finally {
       this.draining = false;
