@@ -12,6 +12,10 @@ const TRANSIENT_NPM_CODES = ["ETIMEDOUT", "ECONNRESET", "EAI_AGAIN"];
 const REGISTRY_TARBALL_404 =
   /npm (?:error|ERR!) 404 Not Found - GET https:\/\/registry\.npmjs\.org\/\S+\.tgz\b/;
 
+// stderr is piped for retry classification; give npm verbose output generous
+// headroom so spawnSync does not die with ENOBUFS and lose the real error.
+const SMOKE_INSTALL_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
 /**
  * True when npm failed because of a transient registry/CDN condition that a
  * clean reinstall may fix. Everything else (dependency resolution, permissions,
@@ -64,7 +68,14 @@ export function installSmokeTarball({
     const result = spawn("npm", [
       "install", "--engine-strict", "--omit=dev", "--no-audit", "--no-fund",
       `--registry=${SMOKE_INSTALL_REGISTRY}`, tarball,
-    ], { cwd, env, encoding: "utf8", stdio: ["ignore", "inherit", "pipe"], timeout: timeoutMs });
+    ], {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "inherit", "pipe"],
+      timeout: timeoutMs,
+      maxBuffer: SMOKE_INSTALL_MAX_BUFFER_BYTES,
+    });
     lastStderr = result.stderr ?? "";
     if (lastStderr) errOut.write(lastStderr);
     if (result.error) throw result.error;
