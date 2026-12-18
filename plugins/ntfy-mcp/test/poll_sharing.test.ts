@@ -20,8 +20,13 @@ function fake(options: { token?: string; base?: URL } = {}) {
     requests.push(url);
     return route(url) ?? new Response("no fake route", { status: 404 });
   }) as typeof fetch;
+  const clock = { time: 1_000 };
+  const now = (): number => clock.time;
   return {
     requests,
+    fetchImpl,
+    clock,
+    now,
     set(next: Route): void {
       route = next;
     },
@@ -43,7 +48,8 @@ test("#384: ten equivalent concurrent polls share one GET and receive independen
   const http = fake();
   const gate = deferred<Response>();
   http.set((url) => (url.searchParams.get("since") === "all" ? gate.promise : undefined));
-  const polls = Array.from({ length: 10 }, () => http.api.poll("alerts", "all"));
+  const poll = (): Promise<PollReplay> => http.api.poll("alerts", "all", http.now);
+  const polls = Array.from({ length: 10 }, poll);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(http.requests.length, 1);
   gate.resolve(replay([message("aa", 100)]));
@@ -52,7 +58,7 @@ test("#384: ten equivalent concurrent polls share one GET and receive independen
   assert.deepEqual(results.map((item) => item.messages.map((entry) => entry.id)), Array.from({ length: 10 }, () => ["aa"]));
   results[0].messages.push({ id: "injected", time: 1, event: "message", topic: "alerts" });
   results[0].truncated = true;
-  const later = await http.api.poll("alerts", "all");
+  const later = await poll();
   assert.deepEqual(later.messages.map((entry) => entry.id), ["aa"]);
   assert.equal(later.truncated, false);
   assert.equal(http.requests.length, 1);
@@ -122,7 +128,7 @@ test("#384: service URL, credential, topic and the full since never share a quer
 });
 
 function ntfyRequestsFor(http: ReturnType<typeof fake>): typeof fetch {
-  return (http.api as unknown as { fetchImpl: typeof fetch }).fetchImpl;
+  return http.fetchImpl;
 }
 
 test("#384: a rotated credential never reuses a result read under the previous one", async () => {
@@ -132,7 +138,7 @@ test("#384: a rotated credential never reuses a result read under the previous o
   const read = (): Promise<PollReplay> => new NtfyApi({
     base: new URL("https://ntfy.test"),
     token,
-    fetchImpl: ntfyRequestsFor(http),
+    fetchImpl: http.fetchImpl,
   }).poll("alerts", "all");
   assert.deepEqual((await read()).messages.map((entry) => entry.id), ["all-token-a"]);
   token = "token-b";
@@ -160,8 +166,8 @@ test("#384: cancelling one waiter leaves the shared read and other waiters intac
   const gate = deferred<Response>();
   http.set(() => gate.promise);
   const controller = new AbortController();
-  const cancelled = http.api.poll("alerts", "all", undefined, controller.signal);
-  const kept = http.api.poll("alerts", "all");
+  const cancelled = http.api.poll("alerts", "all", http.now, controller.signal);
+  const kept = http.api.poll("alerts", "all", http.now);
   await new Promise((resolve) => setImmediate(resolve));
   controller.abort();
   await assert.rejects(cancelled, { name: "AbortError" });
@@ -170,8 +176,8 @@ test("#384: cancelling one waiter leaves the shared read and other waiters intac
   assert.deepEqual((await kept).messages.map((entry) => entry.id), ["aa"]);
   const idle = new AbortController();
   idle.abort();
-  await assert.rejects(http.api.poll("alerts", "all", undefined, idle.signal), { name: "AbortError" });
-  assert.deepEqual((await http.api.poll("alerts", "all")).messages.map((entry) => entry.id), ["aa"]);
+  await assert.rejects(http.api.poll("alerts", "all", http.now, idle.signal), { name: "AbortError" });
+  assert.deepEqual((await http.api.poll("alerts", "all", http.now)).messages.map((entry) => entry.id), ["aa"]);
   assert.equal(http.requests.length, 1);
 });
 

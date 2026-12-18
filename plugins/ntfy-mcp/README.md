@@ -112,9 +112,9 @@ one plugin process:
   allowlist, cursor scope). Polls that are in flight together and agree on the
   service URL, credential (`NTFY_ACCESS_TOKEN`), topic, and full `since` value
   (`latest`, `all`, a time anchor, or a message ID) are served by one GET.
-- A successful replay that passed parsing is kept in memory for 1 second and
-  reused by equivalent polls. Each poll gets its own copy and applies its own
-  clock, `minPriority`, `maxAgeMs`, `initialFetchLimit`, `maxEvents`,
+- A successful replay that passed parsing is kept in memory and reused for 1
+  second, counted from when its poll started. Each poll gets its own copy and
+  applies its own clock, `minPriority`, `maxAgeMs`, `initialFetchLimit`, `maxEvents`,
   same-second deduplication, and anchor to it.
 - Final subscription results, cursors, and advisory gaps are never shared or
   cached. Failed, malformed, and rate-limited reads are not cached, so the next
@@ -124,8 +124,10 @@ one plugin process:
   boundary and never reuses a result read under the previous token.
 
 Limits: a 1 second TTL, at most 128 entries, and 16 MiB of raw replays in
-total; the oldest entry is evicted first, and a single replay larger than that
-budget (the server caps a replay at 10 MB) is served but not cached.
+total; the oldest entry is evicted first. The server caps one replay at 12 MiB,
+so a single read always fits the budget and the limit applies to the total
+across entries. A read that completes 1 second or more after its poll started
+is served but not cached.
 
 Visible latency: a poll that starts within 1 second of an equivalent poll
 returns the earlier replay, even if messages were published in between. Nothing

@@ -93,7 +93,6 @@ export class NtfyRequests {
 function raceAborted(pending: Promise<PollReplay>, signal: AbortSignal): Promise<PollReplay> {
   return new Promise<PollReplay>((resolve, reject) => {
     const onAbort = (): void => reject(pollCancelled());
-    if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     pending.then(
       (replay) => {
@@ -105,5 +104,8 @@ function raceAborted(pending: Promise<PollReplay>, signal: AbortSignal): Promise
         reject(error);
       },
     );
+    // The handler is attached first so `pending` can never reject unobserved.
+    // A waiter that already gave up must not observe the shared result.
+    if (signal.aborted) return onAbort();
   });
 }

@@ -108,6 +108,8 @@ test("#384: staggered polls hit the cache inside the TTL and see new messages af
   const inside = await pollNtfyEvents(fake.api, config(), options, NOW + READ_TTL_MS - 1);
   assert.equal(fake.requests.length, 1);
   assert.deepEqual(ids(inside), ids(first));
+  // The shared cache counts the TTL on the wall clock, so expiry needs real time.
+  await new Promise((resolve) => setTimeout(resolve, READ_TTL_MS + 50));
   const expired = await pollNtfyEvents(fake.api, config(), options, NOW + READ_TTL_MS);
   assert.equal(fake.requests.length, 2);
   assert.deepEqual(ids(expired), ["aa", "bb"]);
