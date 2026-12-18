@@ -1,6 +1,6 @@
 /** Repository Actions snapshots. This plane never queries or follows a PR. */
 import { createHash } from "node:crypto";
-import { EventDescriptor, JsonRpcError, PluginEvent, PluginRpcError } from "./contract";
+import { EventDescriptor, JsonRpcError, PluginEvent, PluginRpcError, replayableConsumptionMeta } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { asRecord, asString } from "./shared";
 
@@ -71,6 +71,7 @@ export const CI_RUNS_DESCRIPTOR: EventDescriptor = {
   },
   payloadSchema: { type: "object", required: Object.keys(payloadProperties), properties: payloadProperties },
   delivery: ["poll"],
+  _meta: replayableConsumptionMeta(),
 };
 
 function invalid(field: string, reason: string): never {

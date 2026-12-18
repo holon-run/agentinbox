@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { createFakeApi, jsonResponse, test, assert } from "./helpers";
 import { handleRpcMessage } from "../src/server";
 import { discoverResult, initializeResult } from "../src/contract";
@@ -60,6 +63,11 @@ test("events/list returns the four GitHub event descriptors with poll delivery",
     assert.deepEqual(descriptor.delivery, ["poll"]);
     assert.equal(descriptor.inputSchema.type, "object");
     assert.equal(descriptor.payloadSchema.type, "object");
+    // Holon contract v1: every audited GitHub event declares cursor replay so
+    // same-digest subscriptions can share coalesced fetch (#376).
+    assert.deepEqual(descriptor._meta, {
+      "io.holon.consumption": { schemaVersion: 1, mode: "replayable", recovery: "cursor_replay" },
+    });
     assert.ok(descriptor.description.length > 20);
   }
   const prActivity = result.events.find((descriptor) => descriptor.name === "github.pr.activity")!;
@@ -190,4 +198,44 @@ test("github.pr.activity 404 pull request surfaces as invalid params", async () 
   );
   assert.ok(response);
   assert.equal(response.error?.code, -32602);
+});
+
+test("AGENTINBOX_MCP_TRACE appends one sanitized JSON line per request", async () => {
+  const traceDir = mkdtempSync(join(tmpdir(), "github-mcp-trace-"));
+  const tracePath = join(traceDir, "mcp-trace.jsonl");
+  const feed = jsonResponse([{ id: "9001", type: "IssuesEvent", actor: { login: "demo" }, created_at: "2026-12-02T11:59:00Z", payload: { action: "opened", issue: { number: 3 } } }]);
+  const api = createFakeApi([
+    { match: (url) => url.startsWith(`https://api.github.test/repos/${REPO}/events`), respond: () => feed },
+    { match: (url) => url.startsWith(`https://api.github.test/repos/${REPO}/pulls`), respond: () => jsonResponse([]) },
+  ]);
+  process.env.AGENTINBOX_MCP_TRACE = tracePath;
+  try {
+    const response = await handleRpcMessage(
+      { jsonrpc: "2.0", id: 13, method: "events/poll", params: { name: "github.repo.events", arguments: { repo: REPO }, cursor: null } },
+      { api },
+    );
+    assert.ok(response);
+    assert.equal(response.error, undefined);
+    await handleRpcMessage({ jsonrpc: "2.0", id: 14, method: "ping" }, { api });
+  } finally {
+    delete process.env.AGENTINBOX_MCP_TRACE;
+  }
+  const lines = readFileSync(tracePath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.deepEqual(Object.keys(lines[0]).sort(), ["cursor", "event", "method", "pid", "repo", "ts"]);
+  assert.equal(lines[0].method, "events/poll");
+  assert.equal(lines[0].event, "github.repo.events");
+  assert.equal(lines[0].repo, REPO);
+  assert.equal(lines[0].cursor, null);
+  assert.equal(lines[1].method, "ping");
+  // Trace lines must never carry credential material.
+  assert.ok(!JSON.stringify(lines).includes("test-token"));
+
+  // Without the env var no trace file is written.
+  const absentPath = join(traceDir, "absent.jsonl");
+  process.env.AGENTINBOX_MCP_TRACE = absentPath;
+  delete process.env.AGENTINBOX_MCP_TRACE;
+  await handleRpcMessage({ jsonrpc: "2.0", id: 15, method: "ping" }, { api });
+  assert.ok(!existsSync(absentPath));
+  rmSync(traceDir, { recursive: true, force: true });
 });

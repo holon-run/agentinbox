@@ -68,6 +68,24 @@ export interface PluginEvent {
 
 export type DeliveryMode = "poll" | "stream" | "webhook";
 
+/**
+ * Holon contract v1 consumption declaration for replayable cursor sources.
+ *
+ * Every poll is stateless: the opaque cursor carries the whole resume state,
+ * so a restarted plugin process continues where the host checkpoint left off,
+ * two subscriptions with different cursors never consume each other's data,
+ * and event IDs derive from stable upstream identities.
+ * Holon only coalesces `events/poll` fetches across same-digest subscriptions
+ * after seeing this declaration on an audited GitHub descriptor (#376).
+ */
+export const REPLAYABLE_CONSUMPTION_META = {
+  "io.holon.consumption": {
+    schemaVersion: 1,
+    mode: "replayable",
+    recovery: "cursor_replay",
+  },
+} as const;
+
 export interface EventDescriptor {
   name: string;
   description: string;
@@ -75,6 +93,13 @@ export interface EventDescriptor {
   payloadSchema: Record<string, unknown>;
   delivery: DeliveryMode[];
   _meta?: Record<string, unknown>;
+}
+
+/** Descriptor `_meta` carrying the replayable consumption declaration. */
+export function replayableConsumptionMeta(
+  existing: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return { ...existing, ...REPLAYABLE_CONSUMPTION_META };
 }
 
 export interface EventsListResult {

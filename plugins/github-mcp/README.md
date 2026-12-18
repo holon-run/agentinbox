@@ -51,6 +51,56 @@ Polling is resumable: each `events/poll` returns a stable `cursor`, and each
 event carries a stable `eventId` so the host can deduplicate and persist
 watermarks. Poll results include `nextPollMs` as the cadence hint.
 
+### Cursor replay declaration
+
+Every descriptor in `events/list` carries Holon contract v1 replayable
+consumption metadata alongside its other fields:
+
+```json
+"_meta": {
+  "io.holon.consumption": {
+    "schemaVersion": 1,
+    "mode": "replayable",
+    "recovery": "cursor_replay"
+  }
+}
+```
+
+Holon checks this declaration together with the audited server name, event
+names and `poll` delivery before coalescing `events/poll` fetches across
+subscriptions with the same collection configuration (see
+[holon-run/holon#5554](https://github.com/holon-run/holon/issues/5554)).
+Checkpoints, filters, dedup, delivery, ACK and wakes remain per subscription.
+The declaration reflects actual plugin behavior:
+
+- Polls are stateless. The opaque cursor carries the whole resume state (seen
+  IDs, baselines, pending attribution, settlement markers), so a restarted
+  process continues from the host checkpoint, and retrying an older cursor
+  re-emits the same `eventId`s.
+- No plugin-local cursor ledger exists. Subscriptions with different cursors
+  never consume each other's data, and each cursor validates its event kind,
+  repository and argument digest.
+- Event IDs derive from stable upstream identities (GitHub event ID, workflow
+  run/attempt/status, PR resource ID, converged outcome fingerprint) rather
+  than page positions.
+
+Replay windows and limits: `github.repo.events` scans at most three repository
+feed pages (300 items) and keeps up to 600 seen IDs, plus up to three `/pulls`
+compensation pages and 200 delivered PR openings per cursor.
+`github.pr.activity` shares that feed window, tracks up to 600 pending
+unattributed entries, and reconciles PR comments/reviews on the first follow-up
+poll, roughly every two minutes, on gap detection and before retiring a closed
+PR. `github.pr.checks_settled` reads up to 100 runs for the PR head SHA and 100
+repository runs to learn the expected workflow set. `github.repo.ci_runs`
+scans the last `lookbackHours` (default 24, max 168) in pages of 100 and fails
+when GitHub's 1000-result search cap is reached. New activations snapshot the
+visible window rather than replaying history; events that have left GitHub's
+visible window cannot be replayed. A poll with `maxEvents` returns `hasMore`
+and must be drained with the returned cursor; `maxAgeMs` drops older events.
+Upstream rate limits or errors return no new cursor, so retry the previous
+one. The plugin's one-second GET cache and rate-limit cooldown are
+process-local and never act as subscription checkpoints.
+
 Both feeds scan up to three repository event pages per poll. Cursors track
 processed IDs rather than assuming numeric GitHub event IDs are chronological.
 A new subscription snapshots the visible window without replaying it.
@@ -99,6 +149,19 @@ and `retryAfterMs`, with no new cursor. Hosts should retry the previous cursor
 at or after that deadline. Cache and cooldown state are process-local: hosts
 that spawn a fresh stdio process per poll or run multiple workers must retain
 the retry deadline and coordinate shared credential budgets themselves.
+
+### Request tracing
+
+Hosts can pass `AGENTINBOX_MCP_TRACE=<writable-file-path>` in the connector
+environment to append one JSON line per JSON-RPC request (`ts`, `pid`,
+`method`, and for `events/poll` the event name, opaque cursor and `repo`
+scope) to that file. The trace never includes credentials or credential
+material, and stdout stays reserved for MCP frames. A failing or missing path
+is ignored. This supports connector debugging and coalescing verification
+([#376](https://github.com/holon-run/agentinbox/issues/376)):
+`node scripts/verify_holon_replay_coalescing.mjs --holon <holon-binary>`
+drives a real `holon serve` daemon with this plugin against an offline GitHub
+fixture and compares MCP call counts with upstream request counts.
 
 ### Repository CI runs
 
