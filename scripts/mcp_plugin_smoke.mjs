@@ -402,7 +402,11 @@ try {
     { id: 2, method: "events/list" },
     { id: 3, method: "tools/list" },
   ];
-  const discoveryRequests = [{ id: 0, method: "server/discover" }, ...requests];
+  const removedMethods = [
+    { id: 4, method: "events/resolve", params: {} },
+    { id: 5, method: "events/collect", params: {} },
+  ];
+  const discoveryRequests = [{ id: 0, method: "server/discover" }, ...requests, ...removedMethods];
   const probe = spawnSync(executable, {
     cwd, env, encoding: "utf8", timeout: 10_000,
     input: discoveryRequests.map((request) => JSON.stringify({ jsonrpc: "2.0", ...request })).join("\n") + "\n",
@@ -410,14 +414,26 @@ try {
   if (probe.error) throw probe.error;
   assert.equal(probe.status, 0, probe.stderr);
   const replies = new Map();
+  const errors = new Map();
+  const removedById = new Map(removedMethods.map((request) => [request.id, request.method]));
   for (const line of probe.stdout.trim().split("\n")) {
     const reply = JSON.parse(line);
     assert.equal(reply.jsonrpc, "2.0");
-    assert.ok(!replies.has(reply.id), `duplicate response id ${reply.id}`);
+    assert.ok(!replies.has(reply.id) && !errors.has(reply.id), `duplicate response id ${reply.id}`);
+    if (removedById.has(reply.id)) {
+      assert.ok(!("result" in reply) && reply.error && typeof reply.error === "object",
+        `expected JSON-RPC error for removed method ${removedById.get(reply.id)}: ${line}`);
+      assert.equal(reply.error.code, -32601,
+        `expected JSON-RPC -32601 for removed method ${removedById.get(reply.id)}: ${line}`);
+      errors.set(reply.id, reply.error);
+      continue;
+    }
     assert.ok(reply.result && !reply.error, line);
     replies.set(reply.id, reply.result);
   }
   assert.equal(replies.size, 4);
+  assert.equal(errors.size, removedMethods.length);
+  console.log(`${plugin}: legacy events/resolve and events/collect return -32601 OK`);
   const discover = replies.get(0);
   assert.equal(discover?.resultType, "complete");
   assert.ok(discover?.capabilities?.extensions?.["io.modelcontextprotocol/events"]);
