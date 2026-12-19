@@ -155,6 +155,50 @@ async function checkGithubReplay(rpc, serve) {
     assert.equal(drained.hasMore, false);
   }
 
+  // github.repo.events saturated-window gap (#390): a non-empty baseline,
+  // then 320 upstream events with GitHub's 300-item visible cap. The
+  // three-page scan shares no ID with the committed cursor, so draining
+  // yields 300 distinct business events plus one possible-gap diagnostic.
+  {
+    const all = Array.from({ length: 320 }, (_, index) =>
+      issueEvent(String(1000 + index), 1000 + index, index * 1_000));
+    const visible = all.slice(0, 300);
+    let feed = [issueEvent("100", 100, -60_000)];
+    serve({
+      "GET /repos/demo/project/events": (query) => {
+        const page = Number(query.get("page") ?? "1");
+        return feed.length <= 100 ? feed : visible.slice((page - 1) * 100, page * 100);
+      },
+      "GET /repos/demo/project/pulls": () => [],
+    });
+    const args = { repo: "demo/project" };
+    const baseline = await poll("github.repo.events", args, null);
+    assert.deepEqual(baseline.events, []);
+    feed = visible;
+    const business = new Set();
+    const diagnostics = [];
+    let cursor = baseline.cursor;
+    let firstPage;
+    for (let round = 0; round < 5; round += 1) {
+      const page = await poll("github.repo.events", args, cursor, { maxEvents: 200 });
+      if (round === 0) firstPage = page;
+      for (const event of page.events) {
+        if (event.data?.synthetic === true) diagnostics.push(event);
+        else business.add(event.eventId);
+      }
+      cursor = page.cursor;
+      if (!page.hasMore) break;
+    }
+    assert.equal(business.size, 300);
+    assert.equal(diagnostics.length, 1);
+    assert.equal(diagnostics[0].data.possibleGap, true);
+    assert.equal(diagnostics[0].data.reason, "repository_window_no_overlap");
+    const retried = await poll("github.repo.events", args, baseline.cursor, { maxEvents: 200 });
+    assert.deepEqual(retried.events.map((event) => event.eventId),
+      firstPage.events.map((event) => event.eventId));
+    console.log("github: repo.events saturated-window gap diagnostic OK (300 business + 1 diagnostic)");
+  }
+
   // github.pr.activity: baseline snapshot, two PR comments, pagination.
   {
     const pull = {

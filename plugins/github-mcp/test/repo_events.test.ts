@@ -946,3 +946,245 @@ test("#352: the filter reason is logged for traceability", async () => {
   assert.match(lines[0], /issue=5367/);
   assert.match(lines[0], /event=23415934093/);
 });
+
+// --- #390: saturated repository window with no overlap reports possible gap ---
+
+function gapFeedEvent(id: string): Record<string, unknown> {
+  return repoEvent(id, {
+    payload: { action: "opened", issue: { number: Number(id), title: `issue ${id}` } },
+  });
+}
+
+function pagedEventsApi(
+  pages: Array<Array<Record<string, unknown>>>,
+  counts?: { events: number },
+): ReturnType<typeof createFakeApi> {
+  return createFakeApi([
+    ...pages.map((page, index) => ({
+      match: (url: string) => url.includes(`/repos/${REPO}/events`)
+        && Number(new URL(url).searchParams.get("page") ?? "1") === index + 1,
+      respond: () => {
+        if (counts) counts.events += 1;
+        return jsonResponse(page);
+      },
+    })),
+    {
+      match: (url) => url.includes(`/repos/${REPO}/events`),
+      respond: () => {
+        if (counts) counts.events += 1;
+        return jsonResponse([]);
+      },
+    },
+    pullsRoute([]),
+  ]);
+}
+
+/**
+ * 320 upstream events with GitHub's 300-item visible window: only the newest
+ * three 100-item pages are reachable, mirroring the S4-A acceptance feed.
+ */
+function cappedFeedEvents(): Array<Array<Record<string, unknown>>> {
+  const all = Array.from({ length: 320 }, (_, index) => gapFeedEvent(String(1000 + index)));
+  return [all.slice(0, 100), all.slice(100, 200), all.slice(200, 300)];
+}
+
+async function baselineCursorFor(feed: Array<Record<string, unknown>>): Promise<string> {
+  const api = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
+    pullsRoute([]),
+  ]);
+  const baseline = await pollRepoEvents(api, { repo: REPO }, null, {});
+  assert.deepEqual(baseline.events, []);
+  assert.ok(typeof baseline.cursor === "string");
+  return baseline.cursor as string;
+}
+
+function isGapDiagnostic(event: { eventId: string; data: Record<string, unknown> }): boolean {
+  return event.data.synthetic === true && event.data.reason === "repository_window_no_overlap";
+}
+
+test("#390: saturated window with no overlap delivers the 300 business events plus one gap diagnostic", async () => {
+  const cursor = await baselineCursorFor([gapFeedEvent("100")]);
+  const pages = cappedFeedEvents();
+  const api = pagedEventsApi(pages);
+
+  const business: string[] = [];
+  const diagnostics: Array<{ eventId: string; data: Record<string, unknown> }> = [];
+  let current = cursor;
+  let hasMore = true;
+  let polls = 0;
+  while (hasMore) {
+    const outcome = await pollRepoEvents(api, { repo: REPO }, current, {});
+    polls += 1;
+    assert.ok(outcome.events.length <= 50, `poll ${polls} exceeded the default maxEvents budget`);
+    for (const event of outcome.events) {
+      if (isGapDiagnostic(event)) {
+        diagnostics.push(event);
+      } else {
+        business.push(event.eventId);
+      }
+    }
+    current = outcome.cursor as string;
+    hasMore = outcome.hasMore;
+    assert.ok(polls < 20, "saturated gap drain did not converge");
+  }
+
+  assert.equal(business.length, 300);
+  assert.equal(new Set(business).size, 300);
+  assert.equal(diagnostics.length, 1);
+  const [diagnostic] = diagnostics;
+  assert.equal(diagnostic.data.possibleGap, true);
+  assert.equal(diagnostic.data.synthetic, true);
+  assert.equal(diagnostic.data.reason, "repository_window_no_overlap");
+  assert.equal(diagnostic.data.eventType, "RepoEventsGap");
+  assert.equal(diagnostic.eventId, `github:${REPO}:repo-gap:repository_window_no_overlap:1000`);
+  const meta = (diagnostic as { _meta?: Record<string, { subject?: string; wakeClass?: string }> })._meta?.["io.holon.inbox"];
+  assert.equal(meta?.subject, `repo:${REPO}`);
+  assert.equal(meta?.wakeClass, "immediate");
+  const state = decodeCursorJson(current);
+  assert.ok((state.seenEventIds as string[]).includes("1299"));
+});
+
+test("#390: first baseline, unsaturated scans and any overlapping ID do not report a gap", async () => {
+  // First poll over a saturated window establishes the baseline silently.
+  const saturatedApi = pagedEventsApi(cappedFeedEvents());
+  const baseline = await pollRepoEvents(saturatedApi, { repo: REPO }, null, {});
+  assert.deepEqual(baseline.events, []);
+  assert.equal(decodeCursorJson(baseline.cursor).gapAnchor, undefined);
+  // Re-polling the same window overlaps the committed IDs: no diagnostic.
+  const same = await pollRepoEvents(saturatedApi, { repo: REPO }, baseline.cursor, {});
+  assert.deepEqual(same.events, []);
+
+  // Unsaturated scan (a short page ends the window): no diagnostic.
+  const shortCursor = await baselineCursorFor([gapFeedEvent("100")]);
+  const shortApi = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([gapFeedEvent("101"), gapFeedEvent("102")]) },
+    pullsRoute([]),
+  ]);
+  const short = await pollRepoEvents(shortApi, { repo: REPO }, shortCursor, {});
+  assert.equal(short.events.length, 2);
+  assert.equal(short.events.every((event) => !isGapDiagnostic(event)), true);
+
+  // One overlapping ID is enough, even when it is only visible before the
+  // business eventTypes filter drops it.
+  const pages = cappedFeedEvents();
+  const overlapApi = pagedEventsApi(pages);
+  const overlapCursor = encodeCursorJson({
+    v: 2, kind: "repo.events", repo: REPO,
+    seenEventIds: ["1050"], pullsWatermark: "2026-12-02T11:00:00Z",
+  });
+  const filtered = await pollRepoEvents(overlapApi, { repo: REPO, eventTypes: ["PullRequestEvent"] }, overlapCursor, {});
+  assert.deepEqual(filtered.events, []);
+
+  const overlap = await pollRepoEvents(overlapApi, { repo: REPO }, overlapCursor, { maxEvents: 20 });
+  assert.equal(overlap.events.every((event) => !isGapDiagnostic(event)), true);
+  assert.ok(overlap.events.length > 0);
+
+  // A v1 cursor's anchor is the comparable baseline ID.
+  const v1Overlap = encodeCursorJson({
+    v: 1, kind: "repo.events", lastEventId: "1050", pullsWatermark: "2026-12-02T11:00:00Z",
+  });
+  const anchorOverlap = await pollRepoEvents(pagedEventsApi(pages), { repo: REPO }, v1Overlap, { maxEvents: 20 });
+  assert.equal(anchorOverlap.events.every((event) => !isGapDiagnostic(event)), true);
+});
+
+test("#390: a v1 cursor without a usable anchor has no comparable baseline and reports no gap", async () => {
+  const legacy = encodeCursorJson({ v: 1, kind: "repo.events", pullsWatermark: "2026-12-02T11:00:00Z" });
+  const outcome = await pollRepoEvents(pagedEventsApi(cappedFeedEvents()), { repo: REPO }, legacy, { maxEvents: 10 });
+  assert.equal(outcome.events.every((event) => !isGapDiagnostic(event)), true);
+  assert.equal(outcome.events.length, 10);
+});
+
+test("#390: an upstream failure stays a failure, reports no gap and does not advance the cursor", async () => {
+  const cursor = await baselineCursorFor([gapFeedEvent("100")]);
+  const failing = createFakeApi([
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse({ message: "boom" }, 500) },
+    pullsRoute([]),
+  ]);
+  await assert.rejects(() => pollRepoEvents(failing, { repo: REPO }, cursor, {}), /boom/);
+
+  // Retrying the unchanged cursor still detects the gap once the feed is readable.
+  const recovered = await pollRepoEvents(pagedEventsApi(cappedFeedEvents()), { repo: REPO }, cursor, { maxEvents: 50 });
+  assert.equal(recovered.events.filter(isGapDiagnostic).length, 1);
+});
+
+test("#390: maxEvents=1 drains the saturated window without ever exceeding the budget", async () => {
+  const cursor = await baselineCursorFor([gapFeedEvent("100")]);
+  const api = pagedEventsApi(cappedFeedEvents());
+  let current = cursor;
+  const business: string[] = [];
+  let diagnosticId: string | undefined;
+  let first = true;
+  for (let polls = 0; polls < 400; polls += 1) {
+    const outcome = await pollRepoEvents(api, { repo: REPO }, current, { maxEvents: 1 });
+    assert.ok(outcome.events.length <= 1, `poll ${polls + 1} exceeded maxEvents=1`);
+    for (const event of outcome.events) {
+      if (isGapDiagnostic(event)) {
+        assert.equal(diagnosticId, undefined);
+        diagnosticId = event.eventId;
+      } else {
+        business.push(event.eventId);
+      }
+    }
+    if (first) {
+      // The diagnostic alone must not checkpoint undelivered business events.
+      const seen = decodeCursorJson(outcome.cursor).seenEventIds as string[];
+      assert.deepEqual(seen, ["100"]);
+      assert.equal(decodeCursorJson(outcome.cursor).gapAnchor, "1000");
+      first = false;
+    }
+    current = outcome.cursor as string;
+    if (!outcome.hasMore) break;
+  }
+
+  assert.equal(business.length, 300);
+  assert.equal(new Set(business).size, 300);
+  assert.ok(diagnosticId);
+  assert.equal(decodeCursorJson(current).seenEventIds instanceof Array, true);
+  assert.equal((decodeCursorJson(current).seenEventIds as string[]).length, 301);
+});
+
+test("#390: gap event IDs are stable across retries and the committed window is not re-enqueued", async () => {
+  const cursor = await baselineCursorFor([gapFeedEvent("100")]);
+  const api = pagedEventsApi(cappedFeedEvents());
+  const first = await pollRepoEvents(api, { repo: REPO }, cursor, { maxEvents: 200 });
+  const firstDiag = first.events.find(isGapDiagnostic);
+  assert.ok(firstDiag);
+  // The gap diagnostic took one slot, so the shared /pulls compensation
+  // budget was exhausted on this poll.
+  assert.equal(first.hasMore, true);
+  // Same cursor, same upstream window: replay yields identical IDs.
+  const retry = await pollRepoEvents(api, { repo: REPO }, cursor, { maxEvents: 200 });
+  assert.deepEqual(retry.events.map((event) => event.eventId), first.events.map((event) => event.eventId));
+
+  const business = first.events.filter((event) => !isGapDiagnostic(event)).map((event) => event.eventId);
+  assert.equal(business.length, 199);
+  // Committing the diagnostic cursor and re-polling the same window delivers
+  // only the remaining business events, never the diagnostic again.
+  const second = await pollRepoEvents(api, { repo: REPO }, first.cursor, { maxEvents: 200 });
+  assert.equal(second.events.some(isGapDiagnostic), false);
+  assert.equal(second.events.length, 101);
+  assert.equal(new Set([...business, ...second.events.map((event) => event.eventId)]).size, 300);
+  const settled = await pollRepoEvents(api, { repo: REPO }, second.cursor, { maxEvents: 200 });
+  assert.deepEqual(settled.events, []);
+  assert.equal(settled.hasMore, false);
+});
+
+test("#390: two cursors sharing one cached window produce independent gap results", async () => {
+  const counts = { events: 0 };
+  const api = pagedEventsApi(cappedFeedEvents(), counts);
+  const overlapCursor = encodeCursorJson({
+    v: 2, kind: "repo.events", repo: REPO,
+    seenEventIds: ["1050"], pullsWatermark: "2026-12-02T11:00:00Z",
+  });
+  const gapCursor = encodeCursorJson({
+    v: 2, kind: "repo.events", repo: REPO,
+    seenEventIds: ["100"], pullsWatermark: "2026-12-02T11:00:00Z",
+  });
+  const withOverlap = await pollRepoEvents(api, { repo: REPO }, overlapCursor, { maxEvents: 5 });
+  const withoutOverlap = await pollRepoEvents(api, { repo: REPO }, gapCursor, { maxEvents: 5 });
+  assert.equal(withOverlap.events.some(isGapDiagnostic), false);
+  assert.equal(withoutOverlap.events.some(isGapDiagnostic), true);
+  // Three feed pages were fetched once and served to both polls.
+  assert.equal(counts.events, 3);
+});

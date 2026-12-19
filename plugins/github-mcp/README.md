@@ -42,7 +42,7 @@ The plugin never reads `~/.uxc/`, Holon stores, or agent state.
 
 | Event | Scope | Notable behavior |
 | --- | --- | --- |
-| `github.repo.events` | one repository | full 100-item `/events` page with bounded catch-up (#282); `/pulls` compensation for PR-opened events the feed dropped (#221); review/comment activity is windowed, lifecycle transitions immediate |
+| `github.repo.events` | one repository | full 100-item `/events` page with bounded catch-up (#282); `/pulls` compensation for PR-opened events the feed dropped (#221); saturated windows that share no ID with the committed cursor emit a synthetic `possibleGap` diagnostic (#390); review/comment activity is windowed, lifecycle transitions immediate |
 | `github.pr.activity` | one pull request | repository feed plus PR-specific comment/review reconciliation; first poll delivers a baseline snapshot (#221); closed/merged events carry `lifecycle.terminal` |
 | `github.pr.checks_settled` | one pull request | converged CI outcome (#292): expected workflow set learned from observed run history (or explicit `expectedWorkflowIds` barrier); emits only settled outcomes — first actionable failure, all-terminal completion, hard timeout, or PR merged/closed with `lifecycle.terminal` — and stays silent on intermediate states |
 | `github.repo.ci_runs` | one repository | GitHub Actions run states and attempts, including push and scheduled runs with no PR; never terminates on PR closure or run completion |
@@ -143,6 +143,38 @@ submissions, but not every edit, deletion, or transient lifecycle occurrence.
 For reconciliation failures other than rate limits, `events/poll` returns
 JSON-RPC error `-32001`; retry with the same cursor (after any supplied
 `retryAfterMs`). The error does not advance the checkpoint.
+
+`github.repo.events` reports its own saturated-window gap (#390): when a poll
+scans the full three pages (300 items, no short page) and the raw visible
+window shares no ID with this subscription's committed cursor (a v1
+`lastEventId` anchor or v2 `seenEventIds`), it emits one synthetic advisory
+event alongside the normal events. It carries `data.eventType:
+"RepoEventsGap"`, `data.action: "events_gap"`, `data.reason:
+"repository_window_no_overlap"`, `data.possibleGap: true` and
+`data.synthetic: true`. Its `eventId` is
+`github:<repo>:repo-gap:repository_window_no_overlap:<anchor>`, anchored on
+the visible window (falling back to the last checkpointed feed ID, never the
+wall clock): retrying the same cursor before the host commits replays the
+same ID, and an already-committed cursor does not enqueue it again for the
+same window.
+
+The diagnostic reports possibility only. It does not guess how many events
+were missed and does not promise they can be replayed, and it never advances
+the cursor past undelivered business events. It is not emitted on the first
+baseline poll, on an unsaturated scan, or when any committed ID overlaps the
+raw window, including an overlap with an event that `eventTypes` filters out.
+`eventTypes` filters business events only, so a subscription with:
+
+```json
+{"repo": "owner/name", "eventTypes": ["PullRequestEvent"]}
+```
+
+still receives the gap diagnostic when the saturated window contains no
+committed ID. Recognize it by `data.synthetic === true` and
+`data.eventType === "RepoEventsGap"` instead of the normal event payload
+shape; like normal events it is delivered through `events/poll` and carries
+`_meta["io.holon.inbox"]` hints (`subject: "repo:owner/name"`,
+`wakeClass: "immediate"`).
 
 Polls in one plugin process coalesce identical in-flight GitHub GETs and
 reuse successful responses for up to one second from the start of the

@@ -12,6 +12,10 @@
  *   event-id dedup cannot see it; the suppression is per subscription and
  *   decided from the subscription's own delivery record plus the activation
  *   checkpoint, never from a hard-coded time threshold;
+ * - #390: a saturated 3-page scan whose raw visible window shares no ID with
+ *   the subscription's committed cursor emits one synthetic advisory event
+ *   (`possibleGap: true`, `reason: "repository_window_no_overlap"`) instead
+ *   of silently truncating history;
  * - event payload normalization identical in spirit to
  *   `normalizeGithubRepoEvent`, plus `_meta["io.holon.inbox"]` hints
  *   mirroring the daemon's notification grouping families.
@@ -21,7 +25,7 @@ import { pullBaseRepoId, pullBusinessKeys, reviewCommentBusinessKeys } from "./b
 import { HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
-import { checkpointFeedWindow, decodeSeenFeedIds, MAX_REPO_FEED_PAGES, readRepoFeedWindow, unseenFeedEntries } from "./repo_feed";
+import { checkpointFeedWindow, decodeSeenFeedIds, MAX_REPO_FEED_PAGES, readRepoFeedWindowInfo, unseenFeedEntries } from "./repo_feed";
 import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, asStringArray, parseRepoRef, truncateText } from "./shared";
 
 export const REPO_EVENTS_EVENT_NAME = "github.repo.events";
@@ -70,6 +74,13 @@ interface RepoEventsCursorState {
   repo?: string;
   /** #352: last suppressed opening, so the filter reason stays traceable. */
   issueOpenedFiltered?: IssueOpenedFiltered;
+  /**
+   * #390: anchor of the last emitted repository-window gap diagnostic.
+   * A retry with the same cursor and window derives the same anchor and
+   * does not re-emit it; a different saturated non-overlapping window gets
+   * a new anchor and a new advisory event.
+   */
+  gapAnchor?: string;
 }
 
 export type IssueOpenedFilterReason = "already_delivered" | "created_before_activation";
@@ -122,7 +133,7 @@ export async function pollRepoEvents(
   const cursorState = decodeCursorState(rawCursor, args, argsScope);
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS) * 1000);
   const maxEvents = clampMaxEvents(options.maxEvents);
-  const window = await readRepoFeedWindow(api, owner, repo, args.perPage);
+  const { entries: window, saturated } = await readRepoFeedWindowInfo(api, owner, repo, args.perPage);
 
   if (!cursorState) {
     const pullsBaseline = newestPullsWatermark(window.map(({ raw }) => raw), api.now());
@@ -156,6 +167,18 @@ export async function pollRepoEvents(
   const seenIssueOpened = new Set(state.seenIssueOpened ?? []);
   const activationSecond = toEpochSecond(state.issuesBaseline);
   const seen = new Set(state.seenEventIds);
+  // #390: compare the raw visible window against this subscription's own
+  // committed IDs (v1 anchor or v2 seenEventIds) before any business filter.
+  // A saturated scan with a comparable baseline and zero overlap means the
+  // upstream may have moved past items this subscription never saw.
+  const committed = new Set(state.seenEventIds);
+  const overlap = window.some(({ id }) => committed.has(id));
+  const possibleGap = saturated && committed.size > 0 && !overlap;
+  const gapAnchor = possibleGap ? stableRepoGapAnchor(window, state) : undefined;
+  const gapDue = gapAnchor !== undefined && state.gapAnchor !== gapAnchor;
+  // Reserve one delivery slot for the diagnostic so a full event budget can
+  // never starve it (including maxEvents=1 continuation drains).
+  const eventBudget = gapDue ? Math.max(0, maxEvents - 1) : maxEvents;
   let hasMore = false;
   let events: PluginEvent[] = [];
   for (const { id, raw } of unseenFeedEntries(window, seen)) {
@@ -197,7 +220,7 @@ export async function pollRepoEvents(
       options.log?.(describeIssueOpenedSuppression(suppression));
       continue;
     }
-    if (events.length >= maxEvents) {
+    if (events.length >= eventBudget) {
       hasMore = true;
       continue;
     }
@@ -209,6 +232,13 @@ export async function pollRepoEvents(
     if (openedIssueNumber !== undefined) {
       seenIssueOpened.add(openedIssueNumber);
     }
+  }
+
+  if (gapDue && gapAnchor !== undefined) {
+    // Emit the advisory diagnostic without marking any window ID as handled:
+    // it must never advance the checkpoint past undelivered business events.
+    events.push(repoGapEvent(args, gapAnchor, api.now()));
+    state.gapAnchor = gapAnchor;
   }
 
   state.seenEventIds = checkpointFeedWindow(window, seen);
@@ -283,6 +313,7 @@ function decodeCursorState(
     issuesBaseline: asString(record.issuesBaseline),
     repo: asString(record.repo),
     issueOpenedFiltered: decodeIssueOpenedFilter(record.issueOpenedFiltered),
+    gapAnchor: asString(record.gapAnchor),
   };
 }
 
@@ -326,6 +357,46 @@ function isOlderThan(timestamp: string, maxAgeMs: number, now: Date): boolean {
   const eventMs = Date.parse(timestamp);
   const nowMs = now.getTime();
   return Number.isFinite(eventMs) && Number.isFinite(nowMs) && nowMs - eventMs > maxAgeMs;
+}
+
+const REPO_WINDOW_GAP_REASON = "repository_window_no_overlap";
+
+/**
+ * #390: advisory diagnostic for a saturated repository feed scan whose raw
+ * window shares no ID with the committed cursor. It reports the possibility
+ * of a gap only: no lost count is guessed and nothing is promised to replay.
+ */
+function repoGapEvent(args: RepoEventsArguments, anchor: string, now: Date): PluginEvent {
+  return {
+    eventId: `github:${args.repo}:repo-gap:${REPO_WINDOW_GAP_REASON}:${anchor}`,
+    name: REPO_EVENTS_EVENT_NAME,
+    timestamp: now.toISOString(),
+    data: {
+      repo: args.repo,
+      eventType: "RepoEventsGap",
+      action: "events_gap",
+      reason: REPO_WINDOW_GAP_REASON,
+      possibleGap: true,
+      synthetic: true,
+    },
+    _meta: { "io.holon.inbox": {
+      subject: `repo:${args.repo}`,
+      summary: `Repository ${args.repo}: possible GitHub event gap (${REPO_WINDOW_GAP_REASON})`,
+      wakeClass: "immediate",
+    } },
+  };
+}
+
+/**
+ * #390: keep the diagnostic eventId stable across retries of the same cursor.
+ * Anchor on the current feed window, then the last checkpointed feed ID,
+ * never the wall clock.
+ */
+function stableRepoGapAnchor(window: Array<{ id: string }>, state: RepoEventsCursorState): string {
+  if (window[0]?.id !== undefined) return window[0].id;
+  const lastSeen = state.seenEventIds[state.seenEventIds.length - 1];
+  if (lastSeen !== undefined) return lastSeen;
+  return "unknown";
 }
 
 function needsHydration(raw: Record<string, unknown>): boolean {
