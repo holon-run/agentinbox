@@ -93,7 +93,7 @@ export const EVENT_PLANES: EventPlane[] = [
     descriptor: {
       name: REPO_EVENTS_EVENT_NAME,
       description:
-        "GitHub repository event stream (issues, comments, pull requests, reviews). Polls the public /events feed with the full 100-item page and bounded catch-up (#282), plus /pulls compensation for PR-opened events the feed dropped (#221). Review/comment activity is windowed; lifecycle transitions are immediate.",
+        "GitHub repository event stream (issues, comments, pull requests, reviews). Polls the public /events feed with the full 100-item page and bounded catch-up (#282), plus /pulls compensation for PR-opened events the feed dropped (#221). When a saturated 3-page scan shares no ID with the committed cursor, a synthetic advisory event reports possibleGap: true with reason repository_window_no_overlap instead of a silent truncation (#390). Review/comment activity is windowed; lifecycle transitions are immediate.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -104,7 +104,7 @@ export const EVENT_PLANES: EventPlane[] = [
             type: "array",
             items: { type: "string" },
             description:
-              "GitHub event type allowlist. Defaults to IssuesEvent, IssueCommentEvent, PullRequestEvent, PullRequestReviewEvent, PullRequestReviewCommentEvent.",
+              "GitHub event type allowlist for business events. Defaults to IssuesEvent, IssueCommentEvent, PullRequestEvent, PullRequestReviewEvent, PullRequestReviewCommentEvent. The synthetic repository gap diagnostic is not filtered by this allowlist.",
           },
           perPage: { type: "integer", minimum: 1, maximum: 100, description: "Feed page size, default 100." },
           compensatePrOpened: {
@@ -132,6 +132,7 @@ export const EVENT_PLANES: EventPlane[] = [
           merged: { type: "boolean" },
           synthetic: { type: "boolean" },
           reason: { type: "string" },
+          possibleGap: { type: "boolean" },
         },
       },
       delivery: ["poll"],
