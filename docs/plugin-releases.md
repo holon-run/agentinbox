@@ -1,8 +1,8 @@
 # Standalone MCP plugin releases
 
-An MCP host can run a standalone plugin over stdio without the AgentInbox
-daemon. The plugin's release version comes from its own workspace `package.json`,
-not from the daemon version. The current packages require Node.js
+An MCP host can run a standalone plugin over stdio without the retired
+AgentInbox Runtime. The plugin's release version comes from its own workspace
+`package.json`; there is no shared Runtime version. The current packages require Node.js
 `^22.23.4 || ^24.22.1 || >=26.12.1`.
 
 | Workspace | npm package | Installed executable | Release trigger |

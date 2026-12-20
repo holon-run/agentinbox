@@ -6,7 +6,11 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-const REPO_ROOT = resolve(__dirname, "..");
+// Node may reparse these TypeScript tests as native ESM when no package-level
+// module type is declared, in which case CommonJS's `__dirname` is unavailable.
+// The release tests are always launched from the workspace root (and npm
+// preserves that location in INIT_CWD), so use the invocation root instead.
+const REPO_ROOT = resolve(process.env.INIT_CWD ?? process.cwd());
 const VALIDATE_SCRIPT = join(REPO_ROOT, "scripts", "validate_plugin_release.mjs");
 
 // TypeScript compiles `import()` under module: CommonJS into `require()`, which cannot load ESM `.mjs`
