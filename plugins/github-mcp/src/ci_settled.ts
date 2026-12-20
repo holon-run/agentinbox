@@ -19,10 +19,21 @@
 
 import { createHash } from "node:crypto";
 import { pullBaseRepoId, pullBusinessKeys } from "./business_keys";
-import { invalidParams, PluginEvent } from "./contract";
+import { encodeCursor, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
-import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, asNumberArray, shortSha, truncateText } from "./shared";
+import {
+  argumentScopeDigest,
+  asBoolean,
+  asNumber,
+  asNumberArray,
+  asRecord,
+  asString,
+  shortSha,
+  sortedUniqueNumbers,
+  sortedUniqueStrings,
+  truncateText,
+} from "./shared";
 
 export const PR_CHECKS_SETTLED_EVENT_NAME = "github.pr.checks_settled";
 
@@ -129,12 +140,16 @@ export async function pollChecksSettled(
   api: GithubApi,
   rawArgs: Record<string, unknown>,
   rawCursor: string | null | undefined,
-  options: { maxEvents?: number; maxAgeMs?: number },
+  options: { maxEvents?: number; maxAgeMs?: number; log?: (message: string) => void },
 ): Promise<ChecksSettledPollOutcome> {
   const args = parseChecksSettledArguments(rawArgs);
   const [owner, repo] = args.repo.split("/");
   const argsScope = checksSettledCursorScope(args);
-  const cursorState = decodeCursorState(rawCursor, argsScope);
+  const decoded = decodeCursorState(rawCursor, args, argsScope);
+  const cursorState = decoded.state;
+  if (decoded.diagnostic) {
+    options.log?.(decoded.diagnostic);
+  }
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_CHECKS_POLL_INTERVAL_SECS) * 1000);
   const timeoutMs = Math.max(0, (args.timeoutSecs ?? DEFAULT_SETTLE_TIMEOUT_SECS) * 1000);
 
@@ -190,11 +205,15 @@ export async function pollChecksSettled(
   // alone cannot tell us whether the current listing covers this head.
   const missingObserved = Object.keys(state.selected).filter((key) => !selected[key]);
 
-  if (!state.startedAt) {
+  if (runs.length === 0) {
+    // No runs exist yet: omit startedAt instead of writing api.now(), so
+    // staggered subscriptions created before CI starts stay byte-identical.
+    state.startedAt = undefined;
+  } else if (!state.startedAt) {
     state.startedAt = runs
       .map((run) => run.createdAt)
       .filter(Boolean)
-      .sort()[0] ?? api.now().toISOString();
+      .sort()[0] ?? asString(pull.updated_at) ?? asString(pull.created_at);
   }
 
   // Learn the per-trigger-event workflow history used to derive the expected
@@ -289,6 +308,11 @@ function settlementBarrier(
     return expected;
   }
   const fingerprint = evidenceFingerprint(runs);
+  if (state.finalFingerprint === fingerprint) {
+    // This exact green subset already settled earlier; omit the grace-window
+    // wall-clock timestamp so settled cursors converge identically.
+    return undefined;
+  }
   state.observedSuccess = previous?.fingerprint === fingerprint ? previous : { fingerprint, sinceMs: nowMs };
   return nowMs - state.observedSuccess.sinceMs >= OBSERVED_SUCCESS_GRACE_MS ? undefined : expected;
 }
@@ -400,9 +424,14 @@ function applyOutcomeState(state: ChecksSettledCursorState, outcome: SettlementO
   } else if (outcome.phase === "incomplete") {
     state.incompleteFingerprint = outcome.fingerprint;
   }
-  state.notifiedFailures = runs
-    .filter((run) => ACTIONABLE_CI_FAILURES.has(run.conclusion ?? ""))
-    .map(failureEvidenceKey);
+  if (state.observedSuccess && state.finalFingerprint === state.observedSuccess.fingerprint) {
+    state.observedSuccess = undefined;
+  }
+  state.notifiedFailures = sortedUniqueStrings(
+    runs
+      .filter((run) => ACTIONABLE_CI_FAILURES.has(run.conclusion ?? ""))
+      .map(failureEvidenceKey),
+  );
 }
 
 function settlementEvent(
@@ -764,7 +793,7 @@ function learnObservedWorkflows(
   const events = Object.keys(learned).sort();
   const bounded: Record<string, number[]> = {};
   for (const event of events.slice(-MAX_OBSERVED_TRIGGER_EVENTS)) {
-    bounded[event] = learned[event];
+    bounded[event] = sortedUniqueNumbers(learned[event]).slice(-MAX_OBSERVED_WORKFLOWS_PER_EVENT);
   }
   return bounded;
 }
@@ -787,9 +816,18 @@ function isPlainStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function decodeCursorState(rawCursor: string | null | undefined, scope: string): ChecksSettledCursorState | null {
+interface DecodedChecksSettledCursor {
+  state: ChecksSettledCursorState | null;
+  diagnostic?: string;
+}
+
+function decodeCursorState(
+  rawCursor: string | null | undefined,
+  args: ChecksSettledArguments,
+  scope: string,
+): DecodedChecksSettledCursor {
   if (rawCursor === null || rawCursor === undefined || rawCursor === "") {
-    return null;
+    return { state: null };
   }
   let value: unknown;
   try {
@@ -806,7 +844,10 @@ function decodeCursorState(rawCursor: string | null | undefined, scope: string):
     // Legacy cursor (pre-scope): it records neither repo nor number, so its
     // settlement markers cannot be attributed safely. Fall back to a fresh
     // baseline poll instead of a blind cast.
-    return null;
+    return {
+      state: null,
+      diagnostic: `github.pr.checks_settled legacy cursor reset reason=legacy_missing_scope repo=${args.repo} number=${args.number}`,
+    };
   }
   if (recordScope !== scope) {
     throw invalidParams("cursor does not belong to these arguments", { field: "cursor", reason: "wrong_scope" });
@@ -842,9 +883,9 @@ function decodeCursorState(rawCursor: string | null | undefined, scope: string):
       throw bad();
     }
   }
-  return record as unknown as ChecksSettledCursorState;
+  return { state: record as unknown as ChecksSettledCursorState };
 }
 
 function encodeState(state: ChecksSettledCursorState): string {
-  return Buffer.from(JSON.stringify(state), "utf8").toString("base64url");
+  return encodeCursor(state);
 }

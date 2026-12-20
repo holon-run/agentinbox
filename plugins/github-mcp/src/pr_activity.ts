@@ -14,12 +14,22 @@
  */
 
 import { pullBaseRepoId, pullBusinessKeys } from "./business_keys";
-import { invalidParams, PluginEvent, PluginRpcError } from "./contract";
+import { encodeCursor, invalidParams, PluginEvent, PluginRpcError } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { DEFAULT_REPO_EVENT_TYPES, normalizeRepoEventItem } from "./repo_events";
-import { checkpointFeedWindow, decodeSeenFeedIds, readRepoFeedWindowInfo, unseenFeedEntries } from "./repo_feed";
+import { checkpointFeedWindow, decodeSeenFeedIds, FeedEntry, readRepoFeedWindowInfo, unseenFeedEntries } from "./repo_feed";
 import { activityKey, decodeReconcileState, newReconcileState, reconcilePrActivity, ReconcileState, rememberActivity } from "./pr_reconcile";
-import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
+import {
+  argumentScopeDigest,
+  asBoolean,
+  asNumber,
+  asRecord,
+  asString,
+  maxIsoTimestamp,
+  parseRepoRef,
+  sortedUniqueStrings,
+  truncateText,
+} from "./shared";
 
 export const PR_ACTIVITY_EVENT_NAME = "github.pr.activity";
 
@@ -115,12 +125,16 @@ export async function pollPrActivity(
   api: GithubApi,
   rawArgs: Record<string, unknown>,
   rawCursor: string | null | undefined,
-  options: { maxEvents?: number; maxAgeMs?: number },
+  options: { maxEvents?: number; maxAgeMs?: number; log?: (message: string) => void },
 ): Promise<PrActivityPollOutcome> {
   const args = parsePrActivityArguments(rawArgs);
   const { owner, name: repo } = parseRepoRef(args.repo);
   const argsScope = prActivityCursorScope(args);
-  const cursorState = decodeCursorState(rawCursor, argsScope);
+  const decoded = decodeCursorState(rawCursor, args, argsScope);
+  const cursorState = decoded.state;
+  if (decoded.diagnostic) {
+    options.log?.(decoded.diagnostic);
+  }
   const now = api.now();
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_PR_POLL_INTERVAL_SECS) * 1000);
 
@@ -136,6 +150,8 @@ export async function pollPrActivity(
   const prKeys = pullBusinessKeys(api.businessInstance, repoId, pull.number);
   const fingerprint = terminalFingerprint(pull);
   const { entries: window, saturated } = await readRepoFeedWindowInfo(api, owner, repo);
+  const eventTypes = args.eventTypes ?? DEFAULT_REPO_EVENT_TYPES.filter((type) => type.startsWith("PullRequest") || type === "IssueCommentEvent");
+  const upstreamReconcileSince = derivePrReconcileSince(pull, window, args, eventTypes, api.businessInstance);
 
   if (!cursorState) {
     // Baseline poll: capture the feed head without replaying history, then
@@ -148,7 +164,7 @@ export async function pollPrActivity(
       baselineDone: true,
       seenEventIds: window.map(({ id }) => id),
       feedHead: window.map(({ id }) => id),
-      reconcile: newReconcileState(now),
+      reconcile: newReconcileState(upstreamReconcileSince),
       pending: {},
       terminalFingerprint: fingerprint,
     };
@@ -161,14 +177,16 @@ export async function pollPrActivity(
   }
 
   const state = cursorState;
-  const eventTypes = args.eventTypes ?? DEFAULT_REPO_EVENT_TYPES.filter((type) => type.startsWith("PullRequest") || type === "IssueCommentEvent");
   const seen = new Set(state.seenEventIds);
   const previous = new Set(state.feedHead ?? state.seenEventIds);
   const overlap = window.some(({ id }) => previous.has(id));
   const possibleGap = !overlap && (saturated || (state.feedHead !== undefined && previous.size > 0));
-  // Old cursors do not encode a baseline time. Start REST reconciliation now
-  // rather than replaying older comments that may already have been delivered.
-  const reconcile = state.reconcile ?? newReconcileState(now);
+  // Legacy v1/v2 cursors lack a reconciliation watermark; derive one
+  // deterministically from upstream PR state instead of local wall clock.
+  if (state.reconcile === undefined) {
+    options.log?.(`github.pr.activity legacy cursor compatibility reason=legacy_missing_reconcile repo=${args.repo} number=${args.number}`);
+  }
+  const reconcile = state.reconcile ?? newReconcileState(upstreamReconcileSince);
   const keys = new Set(reconcile.keys);
   const maxEvents = clampPrMaxEvents(options.maxEvents);
   const events: PluginEvent[] = [];
@@ -242,11 +260,11 @@ export async function pollPrActivity(
     }, options.maxAgeMs, now, repoId);
     hasMore ||= more;
     if (!more) {
-      reconcile.nextScanAt = now.getTime() + RECONCILE_INTERVAL_MS;
+      reconcile.nextScanAt = nextReconcileBucketMs(now.getTime(), RECONCILE_INTERVAL_MS);
       if (checkTerminal) reconcile.checkedTerminal = fingerprint;
     }
   }
-  reconcile.keys = [...keys];
+  reconcile.keys = sortedUniqueStrings(keys);
   state.reconcile = reconcile;
 
   const expired = Object.entries(state.pending).filter(([, first]) => now.getTime() - first >= PENDING_TTL_MS);
@@ -450,9 +468,44 @@ function syntheticTerminalEvent(repoRef: string, number: number, pull: Record<st
   };
 }
 
-function decodeCursorState(rawCursor: string | null | undefined, scope: string): PrActivityCursorState | null {
+interface DecodedPrActivityCursor {
+  state: PrActivityCursorState | null;
+  diagnostic?: string;
+}
+
+function derivePrReconcileSince(
+  pull: Record<string, unknown>,
+  window: FeedEntry[],
+  args: PrActivityArguments,
+  eventTypes: string[],
+  instance: string | undefined,
+): string | undefined {
+  const timestamps: Array<string | undefined> = [
+    asString(pull.updated_at),
+    asString(pull.closed_at),
+    asString(pull.merged_at),
+    asString(pull.created_at),
+  ];
+  for (const { raw } of window) {
+    const item = normalizeRepoEventItem(args.repo, raw, { eventTypes, instance });
+    if (item && attributeToPull(item, raw, args) === "target") {
+      timestamps.push(asString(raw.created_at));
+    }
+  }
+  return maxIsoTimestamp(...timestamps);
+}
+
+function nextReconcileBucketMs(nowMs: number, intervalMs: number): number {
+  return Math.floor(nowMs / intervalMs + 1) * intervalMs;
+}
+
+function decodeCursorState(
+  rawCursor: string | null | undefined,
+  args: PrActivityArguments,
+  scope: string,
+): DecodedPrActivityCursor {
   if (rawCursor === null || rawCursor === undefined || rawCursor === "") {
-    return null;
+    return { state: null };
   }
   let value: unknown;
   try {
@@ -469,7 +522,10 @@ function decodeCursorState(rawCursor: string | null | undefined, scope: string):
     // Legacy cursor (pre-scope): it records neither repo nor number, so its
     // terminal fingerprints, reconciliation and pending state cannot be
     // attributed safely. Fall back to a fresh baseline poll.
-    return null;
+    return {
+      state: null,
+      diagnostic: `github.pr.activity legacy cursor reset reason=legacy_missing_scope repo=${args.repo} number=${args.number}`,
+    };
   }
   if (recordScope !== scope) {
     throw invalidParams("cursor does not belong to these arguments", { field: "cursor", reason: "wrong_scope" });
@@ -485,23 +541,28 @@ function decodeCursorState(rawCursor: string | null | undefined, scope: string):
     for (const [id, first] of entries) pending[id] = first as number;
   }
   return {
-    v: 3,
-    kind: "pr.activity",
-    scope,
-    seenEventIds: decodeSeenFeedIds(modern ? { ...record, v: 2 } : record),
-    baselineDone: asBoolean(record.baselineDone),
-    terminalFingerprint: asString(record.terminalFingerprint),
-    ...(modern ? {
-      reconcile: decodeReconcileState(record.reconcile),
-      feedHead: record.feedHead === undefined ? undefined : decodeSeenFeedIds({ v: 2, seenEventIds: record.feedHead }),
-      gapReported: asBoolean(record.gapReported),
-    } : {}),
-    pending,
+    state: {
+      v: 3,
+      kind: "pr.activity",
+      scope,
+      seenEventIds: decodeSeenFeedIds(modern ? { ...record, v: 2 } : record),
+      baselineDone: asBoolean(record.baselineDone),
+      terminalFingerprint: asString(record.terminalFingerprint),
+      ...(modern ? {
+        reconcile: decodeReconcileState(record.reconcile),
+        feedHead: record.feedHead === undefined ? undefined : decodeSeenFeedIds({ v: 2, seenEventIds: record.feedHead }),
+        gapReported: asBoolean(record.gapReported),
+      } : {}),
+      pending,
+    },
+    ...(modern ? {} : {
+      diagnostic: `github.pr.activity legacy cursor compatibility reason=legacy_pre_v3_cursor repo=${args.repo} number=${args.number}`,
+    }),
   };
 }
 
 function encodeState(state: PrActivityCursorState): string {
-  return Buffer.from(JSON.stringify(state), "utf8").toString("base64url");
+  return encodeCursor(state);
 }
 
 function isOlderThan(timestamp: string, maxAgeMs: number, now: Date): boolean {

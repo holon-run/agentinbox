@@ -41,7 +41,10 @@ function fixture() {
       switch (new URL(String(input)).pathname) {
         case `/repos/${repo}/events`: return jsonResponse(state.feed);
         case `/repos/${repo}/pulls`: return jsonResponse(state.pulls);
-        case `/repos/${repo}/pulls/7`: return jsonResponse(pr);
+        case `/repos/${repo}/pulls/7`: {
+          const at = new Date(state.now).toISOString().replace(".000Z", "Z");
+          return jsonResponse({ ...pr, created_at: baseline, updated_at: at });
+        }
         case `/repos/${repo}/pulls/7/comments`: return jsonResponse(state.inline);
         case `/repos/${repo}/pulls/7/reviews`:
         case `/repos/${repo}/issues/7/comments`: return jsonResponse([]);
@@ -57,6 +60,7 @@ function fixture() {
 
 test("#316: feed and pulls compensation correlate without sharing eventId or cursor", async () => {
   const f = fixture();
+  f.state.feed = [{ id: "500", type: "PushEvent", repo: { id: 42 }, created_at: baseline, payload: {} }];
   const [feed, repair] = await Promise.all([
     pollRepoEvents(f.api, { repo, compensatePrOpened: false }, null, {}),
     pollRepoEvents(f.api, { repo }, null, {}),

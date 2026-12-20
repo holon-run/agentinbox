@@ -194,8 +194,31 @@ export function decodeCursor<T>(cursor: string | null | undefined): T | null {
   }
 }
 
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/**
+ * Deterministically encode an opaque cursor using recursively sorted object
+ * keys and omitting undefined properties, so semantically identical states
+ * always serialize to byte-identical cursor tokens.
+ */
 export function encodeCursor(value: unknown): string {
-  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  return Buffer.from(JSON.stringify(canonicalizeJsonValue(value)), "utf8").toString("base64url");
 }
 
 /** Modern (2026-07-28) discovery result advertising the events extension. */
