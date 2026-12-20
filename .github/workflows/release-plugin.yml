@@ -184,7 +184,16 @@ jobs:
 
       - name: Publish with npm trusted publishing
         if: steps.registry.outputs.state == 'new-version'
-        run: npm publish "./$TARBALL_NAME" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
+        env:
+          # actions/setup-node writes //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
+          # and a placeholder NODE_AUTH_TOKEN when registry-url is set. npm then treats
+          # auth as already configured and skips the OIDC token exchange, and the registry
+          # rejects the publish with E404. Publish with an empty npm user config so npm
+          # performs trusted publishing instead.
+          NODE_AUTH_TOKEN: ''
+        run: |
+          : > "$RUNNER_TEMP/npmrc-oidc"
+          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc-oidc" npm publish "./$TARBALL_NAME" --ignore-scripts --provenance --access public --tag "$NPM_TAG"
 
       - name: Bootstrap a new npm package
         if: steps.registry.outputs.state == 'new-package'
