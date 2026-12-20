@@ -15,7 +15,7 @@ another compatible host can run the same server without Holon internals.
 | --- | --- | --- |
 | Source | Connect to the provider, validate provider arguments and manage provider sessions | Start and stop connectors, supply scoped credentials and schedule polls |
 | Routing | Advertise events and preserve provider identifiers and payloads | Own subscriptions, match per-agent filters and route entries |
-| Progress | Decode the incoming cursor, fetch bounded pages, encode the next cursor and report gaps | Store opaque checkpoints at the correct scope and resume after restart |
+| Progress | Decode the incoming cursor, fetch bounded pages, encode the next cursor deterministically (canonical serialization; byte-identical iff recovery semantics are equivalent) and report gaps | Store opaque checkpoints at the correct scope, batch replayable streams only by full exact-match without parsing cursors, and resume after restart |
 | Duplicates | Reconcile upstream representations of the same domain event and emit stable IDs | Ingest replayed events idempotently and track acknowledgements |
 | Actions | Expose scoped provider tools and report delivery outcomes | Authorize calls, interpret results and decide follow-up, activation and timers |
 

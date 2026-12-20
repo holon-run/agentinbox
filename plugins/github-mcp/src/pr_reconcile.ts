@@ -26,10 +26,17 @@ export interface ReconcileState {
   checkedTerminal?: string;
 }
 
-export function newReconcileState(now: Date): ReconcileState {
-  // REST creation/submission times are second-resolution. Exclude the
-  // baseline second in reconciliation; the feed still handles raw occurrences.
-  return { since: new Date(Math.floor(now.getTime() / 1000) * 1000).toISOString(), keys: [], pages: {} };
+const EPOCH_RECONCILE_SINCE = "1970-01-01T00:00:00.000Z";
+
+export function newReconcileState(sinceIso: string | undefined): ReconcileState {
+  // REST creation/submission times are second-resolution. Anchor reconciliation
+  // strictly on upstream PR timestamps (never local wall clock) so equivalent
+  // subscriptions produce identical cursors.
+  const ms = sinceIso ? Date.parse(sinceIso) : Number.NaN;
+  const since = Number.isFinite(ms)
+    ? new Date(Math.floor(ms / 1000) * 1000).toISOString()
+    : EPOCH_RECONCILE_SINCE;
+  return { since, keys: [], pages: {} };
 }
 
 export function decodeReconcileState(value: unknown): ReconcileState {

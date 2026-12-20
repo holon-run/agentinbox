@@ -36,7 +36,10 @@ function prComment(id: string, createdAt: string) {
   });
 }
 
-function feedApi(pages: Array<Array<Record<string, unknown>>>, pull = pullRequest()) {
+function feedApi(
+  pages: Array<Array<Record<string, unknown>>>,
+  pull = pullRequest({ updated_at: "2026-12-02T11:00:00Z" }),
+) {
   return createFakeApi([
     ...pages.map((page, index) => ({
       match: (url: string) => url.includes(`/repos/${REPO}/events`)
