@@ -182,6 +182,38 @@ jobs:
         if: steps.registry.outputs.state == 'published'
         run: echo "$PACKAGE_NAME@$VERSION already exists on npm; leaving it and its dist-tags unchanged."
 
+      - name: Verify npm trusted publishing exchange
+        if: steps.registry.outputs.state == 'new-version'
+        run: |
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "GitHub OIDC request env is missing; the job needs permissions: id-token: write." >&2
+            exit 1
+          fi
+          id_token="$(curl --silent --show-error --fail --max-time 30 \
+            --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org" |
+            node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).value')"
+          if [[ -z "$id_token" ]]; then
+            echo "Failed to obtain a GitHub OIDC token for npm." >&2
+            exit 1
+          fi
+          echo "::add-mask::$id_token"
+          node -e '
+            const claims = JSON.parse(Buffer.from(process.argv[1].split(".")[1], "base64url").toString("utf8"));
+            const keys = ["repository", "repository_owner", "workflow_ref", "job_workflow_ref", "environment", "ref"];
+            console.log(JSON.stringify(Object.fromEntries(keys.filter((k) => k in claims).map((k) => [k, claims[k]]))));
+          ' "$id_token"
+          encoded_pkg="$(node -p 'encodeURIComponent(process.env.PACKAGE_NAME)')"
+          status="$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/oidc-exchange.json" --write-out '%{http_code}' \
+            --request POST --header "Authorization: Bearer ${id_token}" \
+            "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${encoded_pkg}")"
+          echo "exchange_status=$status"
+          if [[ "$status" != "201" ]]; then
+            cat "$RUNNER_TEMP/oidc-exchange.json" >&2
+            echo "npm trusted publishing exchange was refused. Confirm the package Trusted Publisher entry matches: repository holon-run/agentinbox, workflow release-plugin.yml, environment plugin-release, with direct npm publish allowed." >&2
+            exit 1
+          fi
+
       - name: Publish with npm trusted publishing
         if: steps.registry.outputs.state == 'new-version'
         env:

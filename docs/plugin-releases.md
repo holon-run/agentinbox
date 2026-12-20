@@ -109,6 +109,10 @@ registry dist-tags.
      blank `NODE_AUTH_TOKEN` so the npm CLI performs the OIDC exchange. A
      placeholder token in `.npmrc` makes npm publish anonymously and the
      registry rejects it with `E404`.
+   - The publish job verifies the OIDC exchange with npm before running
+     `npm publish`, logging the resolved trusted-publisher claims; a refused
+     exchange fails with the registry response so the trusted-publisher
+     configuration can be corrected before any publish attempt.
 3. Optional dry run before tagging: manually dispatch `release-plugin.yml` on
    `main` with `plugin` set to one of `github`, `email`, `feishu`, `ntfy`, or
    `telegram` and `mode` left at the default `pack-only` (leaving `tag` empty).
