@@ -262,7 +262,7 @@ test("#221: PRs updated past the watermark without a feed opened event get a sta
   assert.equal(synthetic[0].data.reason, "pulls_compensation");
   assert.equal(synthetic[0].timestamp, "2026-12-02T10:00:00Z");
   const state = decodeCursorJson(outcome.cursor);
-  assert.deepEqual(state.seenPrOpened, [71, 70]);
+  assert.deepEqual(state.seenPrOpened, [70, 71]);
   assert.equal(state.pullsWatermark, "2026-12-02T11:50:00Z");
 
   // Re-poll: both PRs are now seen, no further synthetic events.
@@ -415,7 +415,8 @@ test("#340: later updates cannot turn pre-baseline PRs into new openings", async
 
 test("#340: compensate quick closes and delayed merges once, even across a watermark advance", async () => {
   const args = { repo: REPO };
-  const feed = { match: (url: string) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([]) };
+  const anchor = repoEvent("10", { type: "PushEvent", created_at: "2026-12-02T12:00:00Z", payload: {} });
+  const feed = { match: (url: string) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([anchor]) };
   const baseline = await pollRepoEvents(createFakeApi([feed]), args, null, {});
   const closed = { ...compPull(91, "2026-12-02T12:01:00Z"), state: "closed", created_at: "2026-12-02T12:00:01Z" };
   const pollApi = (pulls: Record<string, unknown>[]) =>
@@ -649,18 +650,22 @@ function commentEvent(id: string, issueNumber: number, createdAt: string): Recor
   });
 }
 
+function baselineAnchor(createdAt: string): Record<string, unknown> {
+  return repoEvent("1", { type: "PushEvent", created_at: createdAt, payload: {} });
+}
+
 test("#352: an opening this subscription already delivered is not delivered again", async () => {
-  let feed: Array<Record<string, unknown>> = [];
+  let feed: Array<Record<string, unknown>> = [baselineAnchor("2026-12-14T12:00:00Z")];
   let now = new Date("2026-12-14T12:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
     pullsRoute([]),
   ], () => now);
 
-  // Activation: the subscription starts from now and replays nothing.
+  // Activation: the subscription starts from the upstream feed head and replays nothing.
   const activated = await pollRepoEvents(api, { repo: REPO }, null, {});
   assert.equal(activated.events.length, 0);
-  assert.equal(decodeCursorJson(activated.cursor).issuesBaseline, "2026-12-14T12:00:00.000Z");
+  assert.equal(decodeCursorJson(activated.cursor).issuesBaseline, "2026-12-14T12:00:00Z");
 
   // The genuine opening of issue #42 arrives after the activation point.
   feed = [issueOpenedEvent({
@@ -705,7 +710,7 @@ test("#352: an opening this subscription already delivered is not delivered agai
 });
 
 test("#352: an issue created before the subscription started is not announced as new", async () => {
-  let feed: Array<Record<string, unknown>> = [];
+  let feed: Array<Record<string, unknown>> = [baselineAnchor("2026-12-14T16:00:00Z")];
   let now = new Date("2026-12-14T16:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
@@ -815,7 +820,7 @@ test("#352: pull-request shaped issues keep their delivery", async () => {
 });
 
 test("#352: a republished opening does not drop the other events of the same page", async () => {
-  let feed: Array<Record<string, unknown>> = [];
+  let feed: Array<Record<string, unknown>> = [baselineAnchor("2026-12-14T16:00:00Z")];
   let now = new Date("2026-12-14T16:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
@@ -842,7 +847,7 @@ test("#352: a republished opening does not drop the other events of the same pag
 });
 
 test("#352: a fully filtered page still advances the source cursor", async () => {
-  let feed: Array<Record<string, unknown>> = [];
+  let feed: Array<Record<string, unknown>> = [baselineAnchor("2026-12-14T16:00:00Z")];
   let now = new Date("2026-12-14T16:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
@@ -864,7 +869,7 @@ test("#352: a fully filtered page still advances the source cursor", async () =>
 });
 
 test("#352: the suppression survives a cursor round trip", async () => {
-  let feed: Array<Record<string, unknown>> = [];
+  let feed: Array<Record<string, unknown>> = [baselineAnchor("2026-12-14T16:00:00Z")];
   let now = new Date("2026-12-14T16:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },
@@ -925,7 +930,7 @@ test("#352: delivered-opening records do not leak across repositories", async ()
 });
 
 test("#352: the filter reason is logged for traceability", async () => {
-  let feed: Array<Record<string, unknown>> = [];
+  let feed: Array<Record<string, unknown>> = [baselineAnchor("2026-12-14T16:00:00Z")];
   let now = new Date("2026-12-14T16:00:00Z");
   const api = createFakeApi([
     { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse(feed) },

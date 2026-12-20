@@ -22,15 +22,28 @@
  */
 
 import { pullBaseRepoId, pullBusinessKeys, reviewCommentBusinessKeys } from "./business_keys";
-import { HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
+import { encodeCursor, HolonInboxMeta, invalidParams, PluginEvent } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
 import { checkpointFeedWindow, decodeSeenFeedIds, MAX_REPO_FEED_PAGES, readRepoFeedWindowInfo, unseenFeedEntries } from "./repo_feed";
-import { argumentScopeDigest, asBoolean, asNumber, asRecord, asString, asStringArray, parseRepoRef, truncateText } from "./shared";
+import {
+  argumentScopeDigest,
+  asBoolean,
+  asNumber,
+  asRecord,
+  asString,
+  asStringArray,
+  canonicalIsoSecond,
+  maxIsoTimestamp,
+  parseRepoRef,
+  sortedUniqueNumbers,
+  truncateText,
+} from "./shared";
 
 export const REPO_EVENTS_EVENT_NAME = "github.repo.events";
 
 const DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS = 30;
+const EPOCH_ISO_SECOND = "1970-01-01T00:00:00Z";
 const MAX_SEEN_PR_OPENED = 200;
 /** #352: delivered `IssuesEvent.opened` issue numbers kept per subscription. */
 const MAX_SEEN_ISSUE_OPENED = 500;
@@ -130,24 +143,35 @@ export async function pollRepoEvents(
   const args = parseRepoEventsArguments(rawArgs);
   const { owner, name: repo } = parseRepoRef(args.repo);
   const argsScope = repoEventsCursorScope(args);
-  const cursorState = decodeCursorState(rawCursor, args, argsScope);
+  const decoded = decodeCursorState(rawCursor, args, argsScope);
+  const cursorState = decoded.state;
+  if (decoded.diagnostic) {
+    options.log?.(decoded.diagnostic);
+  }
   const nextPollMs = Math.max(5, (args.pollIntervalSecs ?? DEFAULT_REPO_EVENTS_POLL_INTERVAL_SECS) * 1000);
   const maxEvents = clampMaxEvents(options.maxEvents);
   const { entries: window, saturated } = await readRepoFeedWindowInfo(api, owner, repo, args.perPage);
 
   if (!cursorState) {
-    const pullsBaseline = newestPullsWatermark(window.map(({ raw }) => raw), api.now());
+    const newestFeedAt = newestFeedCreatedAt(window);
+    const compensationEnabled = args.compensatePrOpened !== false
+      && (args.eventTypes ?? DEFAULT_REPO_EVENT_TYPES).includes("PullRequestEvent");
+    // Derive all baseline timestamps strictly from upstream repository state
+    // (never `api.now()`), so independently created subscriptions observing the
+    // same upstream state serialize to byte-identical cursors. When the feed
+    // window is completely empty, `/pulls` compensation seeds its watermark on
+    // its first scan without replaying historical PRs.
+    const pullsBaseline = compensationEnabled ? newestFeedAt : undefined;
+    const pullsWatermark = compensationEnabled ? newestFeedAt : undefined;
+    const issuesBaseline = newestFeedAt;
     const state: RepoEventsCursorState = {
       v: 2,
       kind: "repo.events",
       seenEventIds: window.map(({ id }) => id),
-      pullsBaseline,
-      pullsWatermark: pullsBaseline,
+      ...(pullsBaseline !== undefined ? { pullsBaseline } : {}),
+      ...(pullsWatermark !== undefined ? { pullsWatermark } : {}),
       seenPrOpened: [],
-      // #352: the instant this subscription started observing. Issues
-      // created before it were never new to this subscription, so a later
-      // `opened` event for them cannot announce a new issue.
-      issuesBaseline: api.now().toISOString(),
+      ...(issuesBaseline !== undefined ? { issuesBaseline } : {}),
       seenIssueOpened: [],
       repo: args.repo,
       scope: argsScope,
@@ -157,12 +181,6 @@ export async function pollRepoEvents(
 
   const state = cursorState;
   state.repo = args.repo;
-  if (state.issuesBaseline === undefined) {
-    // Cursor predates #352: adopt this poll as the activation point so the
-    // rule degrades to "issues created before this point are not new"
-    // instead of losing the protection.
-    state.issuesBaseline = api.now().toISOString();
-  }
   const seenPrOpened = new Set(state.seenPrOpened ?? []);
   const seenIssueOpened = new Set(state.seenIssueOpened ?? []);
   const activationSecond = toEpochSecond(state.issuesBaseline);
@@ -272,13 +290,22 @@ function clampMaxEvents(maxEvents: number | undefined): number {
   return Math.min(Math.floor(maxEvents), 200);
 }
 
+interface DecodedRepoEventsCursor {
+  state: RepoEventsCursorState | null;
+  diagnostic?: string;
+}
+
+function hasSubsecondTimestamp(value: string | undefined): boolean {
+  return value !== undefined && /\.\d+Z$/i.test(value);
+}
+
 function decodeCursorState(
   rawCursor: string | null | undefined,
   args: RepoEventsArguments,
   scope: string,
-): RepoEventsCursorState | null {
+): DecodedRepoEventsCursor {
   if (rawCursor === null || rawCursor === undefined || rawCursor === "") {
-    return null;
+    return { state: null };
   }
   let value: unknown;
   try {
@@ -299,26 +326,59 @@ function decodeCursorState(
     // Legacy cursor (pre-scope) from another repository: never partially
     // reuse it. Fall back to a fresh activation snapshot so seen IDs,
     // baselines and PR-opening records of the old repo do not leak.
-    return null;
+    return {
+      state: null,
+      diagnostic: `github.repo.events legacy cursor reset reason=legacy_repo_mismatch repo=${args.repo}`,
+    };
   }
+  const pullsBaseline = asString(record.pullsBaseline);
+  const pullsWatermark = asString(record.pullsWatermark);
+  const issuesBaseline = asString(record.issuesBaseline);
+  const legacyReasons: string[] = [];
+  if (record.v === 1) {
+    legacyReasons.push("legacy_v1_cursor");
+  }
+  if (recordScope === undefined) {
+    legacyReasons.push("legacy_missing_scope");
+  }
+  if (
+    hasSubsecondTimestamp(pullsBaseline)
+    || hasSubsecondTimestamp(pullsWatermark)
+    || hasSubsecondTimestamp(issuesBaseline)
+  ) {
+    // Preserve legacy wall-clock baseline values verbatim instead of guessing a
+    // migration: unproven equivalence must remain isolated per binding under
+    // host exact-match partitioning.
+    legacyReasons.push("legacy_wall_clock_baseline_preserved");
+  }
+  const diagnostic = legacyReasons.length > 0
+    ? `github.repo.events legacy cursor compatibility reason=${legacyReasons.join(",")} repo=${args.repo}`
+    : undefined;
   return {
-    v: 2,
-    kind: "repo.events",
-    scope,
-    seenEventIds: decodeSeenFeedIds(record),
-    pullsBaseline: asString(record.pullsBaseline),
-    pullsWatermark: asString(record.pullsWatermark),
-    seenPrOpened: Array.isArray(record.seenPrOpened) ? record.seenPrOpened : undefined,
-    seenIssueOpened: decodeSeenIssueNumbers(record.seenIssueOpened),
-    issuesBaseline: asString(record.issuesBaseline),
-    repo: asString(record.repo),
-    issueOpenedFiltered: decodeIssueOpenedFilter(record.issueOpenedFiltered),
-    gapAnchor: asString(record.gapAnchor),
+    state: {
+      v: 2,
+      kind: "repo.events",
+      scope,
+      seenEventIds: decodeSeenFeedIds(record),
+      pullsBaseline,
+      pullsWatermark,
+      seenPrOpened: Array.isArray(record.seenPrOpened) ? record.seenPrOpened : undefined,
+      seenIssueOpened: decodeSeenIssueNumbers(record.seenIssueOpened),
+      issuesBaseline,
+      repo: asString(record.repo),
+      issueOpenedFiltered: decodeIssueOpenedFilter(record.issueOpenedFiltered),
+      gapAnchor: asString(record.gapAnchor),
+    },
+    diagnostic,
   };
 }
 
 function encodeState(state: RepoEventsCursorState): string {
-  return Buffer.from(JSON.stringify(state), "utf8").toString("base64url");
+  return encodeCursor(state);
+}
+
+function newestFeedCreatedAt(window: Array<{ raw: Record<string, unknown> }>): string | undefined {
+  return maxIsoTimestamp(...window.map(({ raw }) => asString(asRecord(raw).created_at)));
 }
 
 export function repoEventsCursorScope(args: RepoEventsArguments): string {
@@ -344,13 +404,22 @@ export function parseRepoEventsArguments(raw: Record<string, unknown>): RepoEven
   };
 }
 
-function newestPullsWatermark(feed: Array<Record<string, unknown>>, now: Date): string {
-  const created = feed
-    .map((raw) => asString(asRecord(raw).created_at))
-    .filter((value): value is string => Boolean(value))
-    .sort();
-  const newest = created[created.length - 1];
-  return newest && newest > now.toISOString() ? newest : now.toISOString();
+function isTimestampAtOrBefore(left: string, right: string): boolean {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+    return leftMs <= rightMs;
+  }
+  return left <= right;
+}
+
+function isTimestampAfter(left: string, right: string): boolean {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs)) {
+    return leftMs > rightMs;
+  }
+  return left > right;
 }
 
 function isOlderThan(timestamp: string, maxAgeMs: number, now: Date): boolean {
@@ -537,7 +606,7 @@ function describeIssueOpenedSuppression(suppression: IssueOpenedSuppression): st
 }
 
 function boundSeenIssueOpened(seen: Set<number>): number[] {
-  return Array.from(seen).slice(-MAX_SEEN_ISSUE_OPENED);
+  return sortedUniqueNumbers(seen).slice(-MAX_SEEN_ISSUE_OPENED);
 }
 
 function decodeSeenIssueNumbers(raw: unknown): number[] | undefined {
@@ -770,13 +839,37 @@ async function compensateMissingPrOpened(
   seenPrOpened: Set<number>,
   options: { eventTypes?: string[]; maxAgeMs?: number; budget: number; now: Date },
 ): Promise<{ events: PluginEvent[]; hasMore: boolean }> {
-  const watermark = state.pullsWatermark;
-  if (!watermark) {
-    return { events: [], hasMore: false };
-  }
   // Compensation only synthesizes PullRequestEvent.opened; a projection that
   // excludes that type has nothing to deliver, so the scan is skipped.
   if (!(options.eventTypes ?? DEFAULT_REPO_EVENT_TYPES).includes("PullRequestEvent")) {
+    return { events: [], hasMore: false };
+  }
+  const watermark = state.pullsWatermark;
+  if (!watermark) {
+    // Baseline feed was empty so no upstream timestamp was available yet.
+    // Seed the pulls watermark/baseline from page 1 of /pulls without replaying
+    // historical PRs; an empty /pulls list proves no prior PRs exist.
+    let pulls: Array<Record<string, unknown>>;
+    try {
+      pulls = await api.listPulls(owner, repo, {
+        state: "all",
+        sort: "updated",
+        direction: "desc",
+        perPage: MAX_PULLS_PER_POLL,
+        page: 1,
+      });
+    } catch (error) {
+      if (error instanceof GithubApiError && (error.status === 403 || error.status === 404)) {
+        return { events: [], hasMore: false };
+      }
+      throw error;
+    }
+    const newestUpdated = maxIsoTimestamp(...pulls.map((raw) => asString(asRecord(raw).updated_at)));
+    const newestCreated = maxIsoTimestamp(...pulls.map((raw) => asString(asRecord(raw).created_at)));
+    state.pullsWatermark = newestUpdated ?? EPOCH_ISO_SECOND;
+    if (newestCreated !== undefined) {
+      state.pullsBaseline = newestCreated;
+    }
     return { events: [], hasMore: false };
   }
   // Never infer activation from a legacy watermark: it may have advanced
@@ -809,12 +902,12 @@ async function compensateMissingPrOpened(
       const pull = asRecord(raw);
       const number = asNumber(pull.number);
       const updatedAt = asString(pull.updated_at);
-      if (updatedAt && (!newestUpdated || updatedAt > newestUpdated)) {
+      if (updatedAt && (!newestUpdated || isTimestampAfter(updatedAt, newestUpdated))) {
         newestUpdated = updatedAt;
       }
       // Sorted by updated desc: the first pull at or before the watermark
       // closes the eligible window for this scan.
-      if (updatedAt && updatedAt <= watermark) {
+      if (updatedAt && isTimestampAtOrBefore(updatedAt, watermark)) {
         windowExhausted = true;
         break scan;
       }
@@ -852,8 +945,8 @@ async function compensateMissingPrOpened(
   // processed. An interrupted scan (budget exhausted or the pagination
   // bound reached) keeps it in place so the next poll resumes the walk.
   const scanComplete = windowExhausted && !truncated;
-  if (scanComplete && newestUpdated && newestUpdated > watermark) {
-    state.pullsWatermark = newestUpdated;
+  if (scanComplete && newestUpdated && isTimestampAfter(newestUpdated, watermark)) {
+    state.pullsWatermark = canonicalIsoSecond(newestUpdated) ?? newestUpdated;
   }
   return { events, hasMore: !scanComplete };
 }
@@ -898,7 +991,7 @@ function syntheticPrOpenedEvent(repoRef: string, pull: Record<string, unknown>, 
 }
 
 function boundSeenPrOpened(seen: Set<number>): number[] {
-  return Array.from(seen).slice(-MAX_SEEN_PR_OPENED);
+  return sortedUniqueNumbers(seen).slice(-MAX_SEEN_PR_OPENED);
 }
 
 function extractLabels(raw: unknown): string[] {

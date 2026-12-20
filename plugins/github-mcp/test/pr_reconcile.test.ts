@@ -32,7 +32,10 @@ function fixture() {
           assert.ok(page <= 3, "the repository event feed must not use a fourth page");
           return jsonResponse(slice(state.feed));
         case `/repos/${REPO}/pulls/55`:
-          return jsonResponse(pullRequest(state.close ? { state: "closed", merged: true, closed_at: created } : {}));
+          return jsonResponse(pullRequest({
+            updated_at: baselineAt,
+            ...(state.close ? { state: "closed", merged: true, closed_at: created } : {}),
+          }));
         case `/repos/${REPO}/issues/55/comments`:
           return jsonResponse(slice(state.comments));
         case `/repos/${REPO}/pulls/55/reviews`:

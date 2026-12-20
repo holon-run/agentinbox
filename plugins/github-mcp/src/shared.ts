@@ -72,3 +72,46 @@ export function parseRepoRef(repo: string): { owner: string; name: string } {
   }
   return { owner: parts[0], name: parts[1] };
 }
+
+/**
+ * Normalize an upstream timestamp to canonical UTC second resolution
+ * (`YYYY-MM-DDTHH:MM:SSZ`) so equivalent upstream instants serialize
+ * identically regardless of millisecond suffix formatting.
+ */
+export function canonicalIsoSecond(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    return undefined;
+  }
+  return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
+}
+
+/** Return the newest valid timestamp among inputs in canonical UTC second format. */
+export function maxIsoTimestamp(...values: Array<string | undefined>): string | undefined {
+  let maxMs: number | undefined;
+  for (const value of values) {
+    if (!value) {
+      continue;
+    }
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms)) {
+      continue;
+    }
+    const floored = Math.floor(ms / 1000) * 1000;
+    if (maxMs === undefined || floored > maxMs) {
+      maxMs = floored;
+    }
+  }
+  return maxMs === undefined ? undefined : new Date(maxMs).toISOString().replace(".000Z", "Z");
+}
+
+export function sortedUniqueNumbers(values: Iterable<number>): number[] {
+  return Array.from(new Set(values)).sort((left, right) => left - right);
+}
+
+export function sortedUniqueStrings(values: Iterable<string>): string[] {
+  return Array.from(new Set(values)).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+}

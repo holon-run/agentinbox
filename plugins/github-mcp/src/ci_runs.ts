@@ -1,6 +1,6 @@
 /** Repository Actions snapshots. This plane never queries or follows a PR. */
 import { createHash } from "node:crypto";
-import { EventDescriptor, JsonRpcError, PluginEvent, PluginRpcError, replayableConsumptionMeta } from "./contract";
+import { encodeCursor, EventDescriptor, JsonRpcError, PluginEvent, PluginRpcError, replayableConsumptionMeta } from "./contract";
 import { GithubApi, GithubApiError } from "./github_api";
 import { asRecord, asString } from "./shared";
 
@@ -167,6 +167,8 @@ function normalizeRun(value: unknown): RunSnapshot | null {
     const pr = asRecord(value);
     if (isId(pr.number)) pullRequests.push({ number: pr.number, url: asString(pr.html_url) ?? asString(pr.url) ?? null });
   }
+  pullRequests.sort((left, right) =>
+    left.number - right.number || ((left.url ?? "") < (right.url ?? "") ? -1 : (left.url ?? "") > (right.url ?? "") ? 1 : 0));
   return {
     runId: raw.id,
     attempt: isId(raw.run_attempt) ? raw.run_attempt : 1,
@@ -234,7 +236,7 @@ export async function pollCiRuns(
   api: GithubApi,
   rawArgs: Record<string, unknown>,
   rawCursor: string | null | undefined,
-  options: { maxEvents?: number; maxAgeMs?: number },
+  options: { maxEvents?: number; maxAgeMs?: number; log?: (message: string) => void },
 ) {
   const { pollIntervalSecs, ...args } = parseArgs(rawArgs);
   const scope = createHash("sha256").update(JSON.stringify(args)).digest("hex");
@@ -287,10 +289,11 @@ export async function pollCiRuns(
   const limit = Math.min(options.maxEvents || 50, 200);
   const events = pending.slice(0, limit).map((run) => toEvent(args.repo, run));
   state.pending = pending.slice(limit);
-  state.seen = [...seen];
+  state.seen = [...seen].sort((left, right) =>
+    (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : left[1] - right[1]));
   return {
     events,
-    cursor: Buffer.from(JSON.stringify(state), "utf8").toString("base64url"),
+    cursor: encodeCursor(state),
     hasMore: state.pending.length > 0,
     nextPollMs: pollIntervalSecs * 1000,
   };

@@ -95,6 +95,34 @@ The declaration reflects actual plugin behavior:
   than page positions. Synthetic gap and terminal IDs anchor on the current
   feed window, the last checkpointed feed position or upstream PR timestamps
   (falling back to `updated_at`), never the wall clock.
+- **Deterministic canonical cursors (`holon-run/holon#5632`)**: The outer
+  `cursor` field follows MCP Events while Holon keeps the cursor string
+  strictly opaque and batches Replayable Source Streams by full exact-match.
+  This plugin therefore encodes every cursor with recursively sorted JSON keys
+  and canonical set ordering, deriving baseline timestamps strictly from
+  upstream GitHub state (never creation-time `api.now()`):
+  - `github.repo.events` derives `pullsBaseline`, `pullsWatermark`, and
+    `issuesBaseline` from the newest upstream feed timestamp (and seeds `/pulls`
+    deterministically on the first scan when the baseline feed is empty), with
+    `seenPrOpened` / `seenIssueOpened` sorted numerically.
+  - `github.pr.activity` derives `reconcile.since` from upstream PR timestamps,
+    aligns `reconcile.nextScanAt` to deterministic 2-minute epoch buckets so
+    staggered peers converge, and sorts `reconcile.keys`.
+  - `github.pr.checks_settled` omits `startedAt` while no runs exist, clears
+    `observedSuccess` once a green subset has settled, and sorts
+    `notifiedFailures` and learned workflow lists.
+  - `github.repo.ci_runs` sorts `seen` tuples and `pullRequests` deterministically.
+- **Legacy cursor compatibility & rollback**: Cursors keep existing schema
+  versions (`v: 2` for `repo.events`, `v: 3` for `pr.activity`, `v: 1` for
+  `pr.checks` and `ci_runs`) so rolling back to an older plugin keeps cursors
+  readable. Legacy cursors written by `0.1.0` or pre-fix candidates are read
+  compatibly: when complete recovery equivalence cannot be proven (for example,
+  legacy wall-clock `pullsBaseline`/`issuesBaseline` or `reconcile.since`), the
+  plugin preserves the legacy values verbatim—keeping those bindings separate
+  under host exact-match without guessed migration—and logs a sanitized
+  compatibility diagnostic on stderr. Older plugins without
+  `_meta["io.holon.consumption"]` (such as published `0.1.0`) remain
+  per-binding fail-closed on the host.
 
 Replay windows and limits: `github.repo.events` scans at most three repository
 feed pages (300 items) and keeps up to 600 seen IDs, plus up to three `/pulls`
