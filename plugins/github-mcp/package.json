@@ -1,6 +1,6 @@
 {
   "name": "@holon-run/agentinbox-plugin-github",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Standard MCP server plugin for GitHub events and reply tools (SEP-3415 io.modelcontextprotocol/events); example connector extraction from AgentInbox (#293).",
   "license": "Apache-2.0",
   "repository": {
