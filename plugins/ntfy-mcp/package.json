@@ -1,6 +1,6 @@
 {
   "name": "@holon-run/agentinbox-plugin-ntfy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Standard MCP event and publish-tool plugin for ntfy topics (SEP-3415 io.modelcontextprotocol/events).",
   "license": "Apache-2.0",
   "repository": {

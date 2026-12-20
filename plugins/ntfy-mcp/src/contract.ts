@@ -13,7 +13,7 @@ export const LEGACY_PROTOCOL_VERSION = "2025-11-25";
 export const EVENTS_EXTENSION = "io.modelcontextprotocol/events";
 
 export const SERVER_NAME = "agentinbox-ntfy-mcp";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.2.0";
 
 /** JSON-RPC error codes used by the events extension and this server. */
 export const JsonRpcError = {

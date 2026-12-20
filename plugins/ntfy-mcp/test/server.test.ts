@@ -14,7 +14,7 @@ test("server/discover advertises the events extension", async () => {
     "io.modelcontextprotocol/events": {},
   });
   assert.deepEqual(result._meta, {
-    "io.modelcontextprotocol/serverInfo": { name: "agentinbox-ntfy-mcp", version: "0.1.0" },
+    "io.modelcontextprotocol/serverInfo": { name: "agentinbox-ntfy-mcp", version: "0.2.0" },
   });
 });
 

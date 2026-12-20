@@ -40,7 +40,7 @@ const VERSION = "2026-07-28";
 const LEGACY_VERSION = "2025-11-25";
 const jsonrpc = "2.0";
 const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
-const serverInfo = { name: "agentinbox-feishu-mcp", version: "0.1.0" };
+const serverInfo = { name: "agentinbox-feishu-mcp", version: "0.2.0" };
 // Modern discovery carries server identity in `_meta`; `initialize` keeps the top-level field.
 const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
 

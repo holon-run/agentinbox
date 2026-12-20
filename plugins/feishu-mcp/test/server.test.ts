@@ -116,7 +116,7 @@ test("discovers push-only MCP event descriptors without credentials, pollInterva
     resultType: "complete",
     supportedVersions: ["2026-07-28"],
     capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } },
-    _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-feishu-mcp", version: "0.1.0" } },
+    _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-feishu-mcp", version: "0.2.0" } },
   });
   assert.match(JSON.stringify(await call("initialize")), /2025-11-25/);
 

@@ -19,7 +19,7 @@ test("server/discover returns the modern handshake with the events extension", a
     "io.modelcontextprotocol/events": {},
   });
   assert.deepEqual(result._meta, {
-    "io.modelcontextprotocol/serverInfo": { name: "agentinbox-github-mcp", version: "0.1.0" },
+    "io.modelcontextprotocol/serverInfo": { name: "agentinbox-github-mcp", version: "0.2.0" },
   });
   assert.equal(result.serverInfo, undefined);
   assert.deepEqual(discoverResult(), result);
