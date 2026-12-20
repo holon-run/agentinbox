@@ -8,8 +8,9 @@ Holon runs the server, manages subscriptions and delivers events to agents.
 **Migrating from the standalone Runtime?** Start with the
 [cutover and rollback guide](./docs/runtime-migration.md).
 [v1.15.0](https://github.com/holon-run/agentinbox/releases/tag/v1.15.0)
-is the final Runtime release. The root package, CLI, daemon and old Skill
-are not prerequisites for these plugins.
+is the final Runtime release and is retained only as a historical rollback
+reference. The retired root CLI, daemon and Skill are not part of this
+source tree or prerequisites for these plugins.
 
 ## Choose a plugin
 

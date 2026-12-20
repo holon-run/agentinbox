@@ -8,48 +8,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  node-tests:
-    name: Node Tests (${{ matrix.node }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ['22.23.4', '24.22.1', '26.12.1']
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build
-        run: npm run build
-
-      - name: Run tests
-        run: npm test
-
-      - name: Pack dry run
-        run: npm pack --dry-run
-
-      - name: Pack tarball
-        run: npm pack --json > pack.json
-
-      - name: Smoke install packaged CLI
-        run: |
-          PACK_FILE=$(node -e "const fs=require('fs'); const data=JSON.parse(fs.readFileSync('pack.json','utf8')); process.stdout.write(data[0].filename)")
-          mkdir -p /tmp/agentinbox-smoke
-          cd /tmp/agentinbox-smoke
-          npm init -y
-          npm install "$GITHUB_WORKSPACE/$PACK_FILE"
-          npx agentinbox --version
-          npx agentinbox --help
-
   plugin-pack:
     name: MCP Plugin Pack (${{ matrix.plugin }})
     runs-on: ubuntu-latest

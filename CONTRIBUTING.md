@@ -13,9 +13,9 @@ npm test --workspace plugins/github-mcp
 npm pack --workspace plugins/github-mcp --dry-run
 ```
 
-Run the full build and test suite before submitting. During the transition
-these also exercise the legacy Runtime; use an isolated checkout and test
-state, never a live inbox or production credentials.
+Run the full plugin build and test suite before submitting. These checks
+exercise only the standalone MCP workspaces; use isolated test state and
+never live accounts or production credentials.
 
 ```bash
 npm run build

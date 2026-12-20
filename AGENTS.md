@@ -13,11 +13,11 @@ the event or delivery contract. Use `plugins/github-mcp` as the example.
   checkpoints, inbox deduplication, acknowledgements, activation and
   timers in Holon. A shared source is not an agent's private inbox.
 - Do not add a daemon, database, workflow engine, prompt policy or
-  cross-provider message model. Plugins must not import legacy root
-  `src`, read host state or depend on a running UXC service.
-- The standalone Runtime is frozen at `v1.15.0`. While its files remain,
-  use them only for compatibility checks and migration. Do not remove
-  historical data or restart a retired installation.
+  cross-provider message model. Plugins must not read host state or depend
+  on a running UXC service.
+- The standalone Runtime ended at `v1.15.0` and is no longer part of this
+  source tree. Use the tagged release and migration guide only for
+  compatibility checks; never restore or restart a retired installation.
 
 ## Changes and checks
 

@@ -1,67 +1,36 @@
 {
-  "name": "@holon-run/agentinbox",
-  "version": "1.15.0",
-  "description": "Local event subscription and delivery service for agents.",
+  "name": "@holon-run/agentinbox-workspace",
+  "version": "0.0.0",
+  "description": "Workspace for the official AgentInbox MCP plugins.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/holon-run/agentinbox.git"
   },
-  "homepage": "https://agentinbox.holon.run",
-  "bugs": {
-    "url": "https://github.com/holon-run/agentinbox/issues"
-  },
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
   },
-  "publishConfig": {
-    "access": "public"
-  },
-  "files": [
-    "dist/src/",
-    "scripts/",
-    "skills/",
-    "drizzle/",
-    "README.md",
-    "LICENSE"
-  ],
-  "bin": {
-    "agentinbox": "dist/src/cli.js"
-  },
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run build --workspaces --if-present",
-    "dev": "node --watch --loader ts-node/esm src/cli.ts",
+    "build": "npm run build --workspaces --if-present",
     "docs:dev": "mdorigin dev --root docs/site",
-    "docs:search": "mdorigin build search --root docs/site",
+    "docs:search": "mdorigin build search --root docs/site --embedding-backend hashing",
     "docs:index": "mdorigin build index --root docs/site",
     "docs:build": "npm run docs:search && mdorigin build cloudflare --root docs/site --search dist/search",
     "docs:build:cloudflare": "npm run docs:build",
     "docs:deploy": "npm run docs:index && npm run docs:build && npx wrangler@4 deploy --config wrangler.jsonc",
-    "db:migrations:generate": "drizzle-kit generate --config drizzle.config.ts",
-    "prepack": "npm run build",
-    "smoke:release": "bash scripts/release_smoke.sh",
-    "test": "npm run test:core && npm run test:plugins",
-    "test:core": "node --require ts-node/register --test --test-force-exit test/*.test.ts",
+    "test": "npm run test:release && npm run test:plugins",
+    "test:release": "node --require ts-node/register --test --test-force-exit test/*.test.ts",
     "test:plugins": "npm run test --workspaces --if-present"
   },
-  "dependencies": {
-    "@fastify/swagger": "^9.5.2",
-    "@holon-run/uxc-daemon-client": "^0.21.1",
-    "better-sqlite3": "^12.10.0",
-    "commander": "^14.0.3",
-    "fastify": "^5.6.1",
-    "jexl": "^2.3.0"
-  },
+  "dependencies": {},
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.5.2",
-    "drizzle-kit": "1.0.0-beta.21",
-    "drizzle-orm": "^0.45.2",
     "mdorigin": "^0.5.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.2"
   },
   "workspaces": [
     "plugins/*"
-  ]
+  ],
+  "private": true
 }

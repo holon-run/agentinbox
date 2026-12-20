@@ -1,33 +1,21 @@
 {
   "siteTitle": "AgentInbox",
-  "siteDescription": "Documentation for AgentInbox, the local event subscription and delivery service for agents.",
+  "siteDescription": "Official standalone MCP plugins for Holon Inbox.",
   "siteUrl": "https://agentinbox.holon.run",
   "showHomeIndex": false,
   "showSummary": true,
   "topNav": [
     {
-      "label": "Getting Started",
-      "href": "/guides/getting-started"
+      "label": "Plugins",
+      "href": "/"
     },
     {
-      "label": "Guides",
-      "href": "/guides/"
+      "label": "Boundary",
+      "href": "/plugin-boundary"
     },
     {
-      "label": "Skills",
-      "href": "/skills/"
-    },
-    {
-      "label": "Reference",
-      "href": "/reference/"
-    },
-    {
-      "label": "Concepts",
-      "href": "/concepts/"
-    },
-    {
-      "label": "RFCs",
-      "href": "/rfcs/"
+      "label": "Releases",
+      "href": "/plugin-releases"
     },
     {
       "label": "GitHub",
@@ -44,7 +32,7 @@
     {
       "icon": "npm",
       "label": "npm",
-      "href": "https://www.npmjs.com/package/@holon-run/agentinbox"
+      "href": "https://www.npmjs.com/search?q=%40holon-run%2Fagentinbox-plugin"
     },
     {
       "icon": "home",
