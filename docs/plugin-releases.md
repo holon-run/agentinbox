@@ -105,6 +105,10 @@ registry dist-tags.
      publish, revoke and remove the token and configure npm trusted publishing
      for `holon-run/agentinbox`, `release-plugin.yml`, environment
      `plugin-release`, with direct `npm publish` allowed.
+   - The trusted-publishing step publishes with an empty npm user config and a
+     blank `NODE_AUTH_TOKEN` so the npm CLI performs the OIDC exchange. A
+     placeholder token in `.npmrc` makes npm publish anonymously and the
+     registry rejects it with `E404`.
 3. Optional dry run before tagging: manually dispatch `release-plugin.yml` on
    `main` with `plugin` set to one of `github`, `email`, `feishu`, `ntfy`, or
    `telegram` and `mode` left at the default `pack-only` (leaving `tag` empty).
