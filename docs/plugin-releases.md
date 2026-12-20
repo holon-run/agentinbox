@@ -88,8 +88,12 @@ registry dist-tags.
 ## Maintainer release checklist (all MCP plugins)
 
 1. Get explicit operator approval before creating a release tag, configuring
-   credentials, or publishing. Land the approved workspace version and
-   corresponding lockfile update on `main` and verify CI is green.
+   credentials, or publishing. Land the approved workspace version,
+   corresponding lockfile update, and the version reported by the plugin
+   (`serverInfo`/`SERVER_VERSION`, plus the ntfy `User-Agent`) on `main` and
+   verify CI is green. `scripts/mcp_plugin_smoke.mjs` compares the reported
+   version with `package.json`, so a mismatch fails the MCP Plugin Pack
+   checks.
 2. Configure the dedicated GitHub `plugin-release` environment: allow only
    `main`, require a reviewer, and prevent self-review.
    - To allow publishing npm packages, set `NPM_PLUGIN_RELEASE_ENABLED` to

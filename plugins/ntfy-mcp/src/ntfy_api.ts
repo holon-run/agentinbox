@@ -14,7 +14,7 @@ import { NtfyRequests, ntfyRequests, pollKey } from "./ntfy_requests";
 const REPLAY_BYTE_LIMIT = 12 * 1024 * 1024;
 const PUBLISH_BYTE_LIMIT = 64 * 1024;
 const MAX_LINES = 20_000;
-const USER_AGENT = "agentinbox-ntfy-mcp/0.1.0";
+const USER_AGENT = "agentinbox-ntfy-mcp/0.2.0";
 
 export interface NtfyAttachment {
   name: string;

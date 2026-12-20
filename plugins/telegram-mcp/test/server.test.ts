@@ -97,12 +97,12 @@ test("discovers push-only SEP events extension without legacy consumption metada
       resultType: "complete",
       supportedVersions: ["2026-07-28"],
       capabilities,
-      _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-telegram-mcp", version: "0.1.0" } },
+      _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-telegram-mcp", version: "0.2.0" } },
     });
     assert.deepEqual((await call("initialize", { protocolVersion: "2025-11-25" }))?.result, {
       protocolVersion: "2025-11-25",
       capabilities,
-      serverInfo: { name: "agentinbox-telegram-mcp", version: "0.1.0" },
+      serverInfo: { name: "agentinbox-telegram-mcp", version: "0.2.0" },
     });
     assert.deepEqual((await call("ping"))?.result, {});
 
