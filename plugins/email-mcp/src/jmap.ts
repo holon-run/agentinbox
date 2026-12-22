@@ -220,13 +220,19 @@ export class Jmap implements Provider {
   private readonly headers: { authorization: string };
   // A mailbox without submission support keeps the legacy two-capability request.
   private readonly canSubmit: boolean;
+  private readonly outboundEndpoint?: URL;
+  private readonly outboundMailbox?: string;
   private accountPromise?: Promise<Account>;
+  private outboundAccountPromise?: Promise<Account>;
 
   constructor(
     token: string,
     private readonly mailbox: string,
     private readonly options: {
       endpoint: string; accountId?: string; downloadUrl?: string; fetcher?: typeof fetch; submit?: boolean;
+      // A separate submission endpoint (Session URL) and drafts/sent mailbox for
+      // servers whose inbound and outbound mailboxes do not share one binding.
+      outboundEndpoint?: string; outboundMailbox?: string;
     },
   ) {
     this.endpoint = secureUrl(options.endpoint);
@@ -234,6 +240,11 @@ export class Jmap implements Provider {
     this.canSubmit = options.submit === true;
     if (options.accountId !== undefined && !isId(options.accountId)) {
       throw new PluginError("Invalid configured JMAP account ID.");
+    }
+    this.outboundEndpoint = options.outboundEndpoint === undefined ? undefined : secureUrl(options.outboundEndpoint);
+    this.outboundMailbox = options.outboundMailbox;
+    if (this.outboundEndpoint && options.accountId !== undefined) {
+      throw new PluginError("Remove EMAIL_JMAP_ACCOUNT_ID before using EMAIL_JMAP_OUTBOUND_ENDPOINT.");
     }
   }
 
@@ -245,14 +256,31 @@ export class Jmap implements Provider {
     return this.accountPromise;
   }
 
+  // The outbound submission may live on another Session URL than inbound reads.
+  // Discover it separately and cache it; without a configured outbound endpoint
+  // both directions share the inbound account.
+  private getOutboundAccount(): Promise<Account> {
+    if (!this.outboundEndpoint) return this.getAccount();
+    this.outboundAccountPromise ??= this.discoverSession(this.outboundEndpoint).catch((error: unknown) => {
+      this.outboundAccountPromise = undefined;
+      throw error;
+    });
+    return this.outboundAccountPromise;
+  }
+
   private async discoverAccount(): Promise<Account> {
-    const { accountId, downloadUrl, fetcher } = this.options;
+    const { accountId, downloadUrl } = this.options;
     // Explicit account + API URL supports deployments whose API accepts POST only.
     if (accountId !== undefined) return { api: this.endpoint, id: accountId, downloadUrl };
-
     // Otherwise the configured endpoint is the Session URL (often /.well-known/jmap).
     // The transport rejects redirects, and any discovered URL used with OAuth must match this origin.
-    const session = await requestJson(this.endpoint, { method: "GET", headers: this.headers }, fetcher);
+    const account = await this.discoverSession(this.endpoint);
+    return { ...account, downloadUrl: downloadUrl ?? account.downloadUrl };
+  }
+
+  private async discoverSession(endpoint: URL): Promise<Account> {
+    const { fetcher } = this.options;
+    const session = await requestJson(endpoint, { method: "GET", headers: this.headers }, fetcher);
     const account = id(record(session.primaryAccounts)[MAIL]);
     const capabilities = record(record(record(session.accounts)[account]).accountCapabilities);
     if (!Object.hasOwn(capabilities, MAIL)) throw new PluginError("JMAP account does not support mail.");
@@ -260,10 +288,10 @@ export class Jmap implements Provider {
     const maxObjectsInGet = uint(maxObjects);
     if (!maxObjectsInGet) throw malformed();
     return {
-      api: pinnedUrl(session.apiUrl, this.endpoint.origin),
+      api: pinnedUrl(session.apiUrl, endpoint.origin),
       id: account,
       maxObjectsInGet,
-      downloadUrl: downloadUrl ?? optionalString(session.downloadUrl),
+      downloadUrl: optionalString(session.downloadUrl),
       uploadUrl: optionalString(session.uploadUrl),
     };
   }
@@ -305,13 +333,13 @@ export class Jmap implements Provider {
   // A mailbox may be named by an ID, by a display name, or by an address that is
   // wrapped in display text (`jolestar <jolestar@holon.run>`), so a configured
   // address resolves against the address embedded in the name as a fallback.
-  private async mailboxId(account: Account): Promise<string> {
+  private async mailboxId(account: Account, name: string = this.mailbox): Promise<string> {
     const result = await this.call(account, "Mailbox/get", { ids: null, properties: ["id", "name", "role"] });
     const mailboxes = array(result.list).map(record);
-    const wanted = this.mailbox.toLowerCase();
-    const matches = this.mailbox.toUpperCase() === "INBOX"
+    const wanted = name.toLowerCase();
+    const matches = name.toUpperCase() === "INBOX"
       ? mailboxes.filter((item) => item.role === "inbox")
-      : mailboxes.filter((item) => id(item.id) === this.mailbox || optionalString(item.name)?.toLowerCase() === wanted);
+      : mailboxes.filter((item) => id(item.id) === name || optionalString(item.name)?.toLowerCase() === wanted);
     if (!matches.length) {
       matches.push(...mailboxes.filter((item) => optionalString(item.name)?.toLowerCase().includes(`<${wanted}>`)));
     }
@@ -518,7 +546,9 @@ export class Jmap implements Provider {
   // the search to this provider's configured mailbox and only fall back to a
   // unique account-wide role when that mailbox exposes none.
   private async sendMailbox(account: Account): Promise<string> {
-    const home = await this.mailboxId(account);
+    // A separate outbound mailbox may be a root mailbox (not necessarily the
+    // inbound folder), so resolve its drafts/sent roles around that mailbox.
+    const home = await this.mailboxId(account, this.outboundMailbox ?? this.mailbox);
     const result = await this.call(account, "Mailbox/get", { ids: null, properties: ["id", "role", "parentId"] });
     const mailboxes = array(result.list).map(record);
     const owned = mailboxes.filter(item => item.parentId === home);
@@ -580,6 +610,7 @@ export class Jmap implements Provider {
     const account = await this.getAccount();
     const mailboxes = record(data.mailboxIds);
     if (!(await this.folderIds(account)).some(folder => mailboxes[folder] === true)) throw malformed();
+    const outbound = await this.getOutboundAccount();
     // A server may refuse a draft without an explicit `from` (Mailflare reports
     // `invalidProperties: ["from"]`), so the host-configured sender is always set;
     // the original message's own From is never copied into the reply.
@@ -608,13 +639,13 @@ export class Jmap implements Provider {
     compose.bodyValues = { b1: { value } };
     compose.textBody = [{ partId: "b1", type: optionalString(structure.type) ?? "text/plain" }];
     compose.htmlBody = [];
-    if (attachments?.length) compose.attachments = await this.uploadAttachments(account, attachments);
-    const drafts = await this.sendMailbox(account);
+    if (attachments?.length) compose.attachments = await this.uploadAttachments(outbound, attachments);
+    const drafts = await this.sendMailbox(outbound);
     compose.mailboxIds = { [drafts]: true };
     // The drafts mailbox's role already marks the message; a server that keeps an
     // explicit `$draft` keyword may refuse to submit a draft it re-evaluates.
     compose.keywords = { $seen: true };
-    const draft = await this.call(account, "Email/set", { create: { d: compose } });
+    const draft = await this.call(outbound, "Email/set", { create: { d: compose } });
     const created = record(record(draft.created).d);
     if (Object.keys(record(draft.notCreated)).length || !created.id) throw new PluginError("JMAP draft creation failed.");
     return { headers: replyThread(data), subject: optionalString(data.subject), draftId: id(created.id) };
@@ -623,7 +654,7 @@ export class Jmap implements Provider {
   // New mail has no original to copy, so the plugin supplies only routing fields,
   // the plain text body and uploaded attachments; the server still owns MIME composition and the RFC Message-ID.
   async submissionDraft(letter: { from: string; to: string; subject: string; text: string; cc?: string[]; attachments?: OutboundAttachment[] }): Promise<string> {
-    const account = await this.getAccount();
+    const account = await this.getOutboundAccount();
     const compose: Json = {
       from: [{ email: letter.from }],
       to: [{ email: letter.to }],
@@ -648,7 +679,7 @@ export class Jmap implements Provider {
   // the draft ID would then reject a real submission. Only existence, identity and
   // a final undoStatus can be verified, and anything else stays unproven.
   async submit(messageId: string, sender?: string): Promise<string> {
-    const account = await this.getAccount();
+    const account = await this.getOutboundAccount();
     // The identity lookup happens before the submission exists, so a failure
     // here is still definite and retrying cannot duplicate a delivery.
     const identityId = await this.sendIdentity(account, sender);
