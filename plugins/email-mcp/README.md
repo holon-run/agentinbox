@@ -27,6 +27,7 @@ the process when the OAuth token changes.
 | `EMAIL_JMAP_ENDPOINT` | HTTPS Session URL, or POST-only API URL when `EMAIL_JMAP_ACCOUNT_ID` is set. Discoveries and downloads must remain on the configured origin. |
 | `EMAIL_JMAP_ACCOUNT_ID`, `EMAIL_JMAP_DOWNLOAD_URL` | Explicit JMAP account ID enables POST-only mode. In that mode, attachment downloads also require a same-origin JMAP download URL template; outbound attachments are refused because the session upload URL is not discovered. |
 | `EMAIL_JMAP_SUBMIT` | `true` lets an authenticated JMAP mailbox compose a reply draft and submit it through `EmailSubmission/set`; outbound tools (`send_text`, `reply_text`) also require it on a JMAP mailbox. Off by default: the plugin then requests mail-only capabilities, so a server without submission support still serves reads. |
+| `EMAIL_JMAP_OUTBOUND_ENDPOINT`, `EMAIL_JMAP_OUTBOUND_MAILBOX` | Optional separate JMAP Session URL and draft/sent mailbox for submission, for deployments whose inbound and outbound mailboxes do not share one binding. Both must be set together; `EMAIL_JMAP_ACCOUNT_ID` is refused while they are used. Reads stay on `EMAIL_JMAP_ENDPOINT` and `EMAIL_MAILBOX`. |
 | `EMAIL_ATTACHMENT_DIR` | Optional existing private directory for controlled attachment downloads. Defaults to a plugin-managed directory inside the connector temporary root (`TMPDIR`). |
 | `EMAIL_ATTACHMENT_POLICY` | Optional JSON limits and content-type policy for controlled attachment downloads. Defaults to bounded sizes with no MIME allowlist. |
 

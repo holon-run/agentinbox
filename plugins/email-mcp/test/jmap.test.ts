@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Jmap } from "../src/jmap";
+import { configuredMailbox } from "../src/config";
 import { pollEvents } from "../src/events";
 import { outboundPolicy, send, type submit } from "../src/outbound";
 import type { Json } from "../src/provider";
@@ -17,6 +18,8 @@ const MAIL = "urn:ietf:params:jmap:mail";
 const SUBMISSION = "urn:ietf:params:jmap:submission";
 const TOKEN = "mock-oauth-value";
 const ACCOUNT = "acct1";
+const OUTBOUND_SESSION = "https://outbound.example.test/.well-known/jmap";
+const OUTBOUND_API = "https://outbound.example.test/jmap/api";
 const ATTACHMENT = { blobId: "blob1", name: "../a&b.txt", type: "text/plain", size: 3 };
 
 function harness() {
@@ -72,6 +75,37 @@ function harness() {
         assert.equal(args.accountId, ACCOUNT);
         argsCheck?.(args);
         return Response.json({ methodResponses: [[responseMethod, { accountId: ACCOUNT, ...result }, callId]] });
+      });
+    },
+    // Script a Session URL other than the default inbound one, e.g. a separate
+    // outbound submission session on another origin.
+    sessionAt(url: string, overrides: Json = {}) {
+      steps.push((target, init) => {
+        assert.equal(init.method, "GET");
+        assert.equal(target.href, url);
+        return Response.json({
+          capabilities: { [CORE]: { maxObjectsInGet: 1 }, [MAIL]: {} },
+          accounts: { [ACCOUNT]: { accountCapabilities: { [MAIL]: {} } } },
+          primaryAccounts: { [MAIL]: ACCOUNT },
+          apiUrl: OUTBOUND_API,
+          downloadUrl: DOWNLOAD,
+          uploadUrl: UPLOAD,
+          ...overrides,
+        });
+      });
+    },
+    // Script a JMAP method call to an API URL other than the default inbound one.
+    callAt(api: string, method: string, result: Json, argsCheck?: (args: Json) => void) {
+      steps.push((url, init) => {
+        assert.equal(init.method, "POST");
+        assert.equal(url.href, api);
+        const { using, methodCalls } = JSON.parse(String(init.body));
+        assert.deepEqual(using, [CORE, MAIL, SUBMISSION]);
+        const [[actualMethod, args, callId]] = methodCalls;
+        assert.equal(actualMethod, method);
+        assert.equal(args.accountId, ACCOUNT);
+        argsCheck?.(args);
+        return Response.json({ methodResponses: [[method, { accountId: ACCOUNT, ...result }, callId]] });
       });
     },
     // Script an HTTP response that carries no JMAP result, e.g. a gateway error
@@ -886,4 +920,63 @@ test("JMAP submission refuses non plain text originals", async () => {
   await attempt({ partId: "p1", type: "text/plain", parts: [] });
   await attempt({ partId: "p1", type: "text/plain", isTruncated: true });
   mock.done();
+});
+
+
+// Inbound and outbound bindings differ: reads stay on the mail endpoint while
+// drafts, identity, uploads and submission use the outbound Session and mailbox.
+test("JMAP outbound session and mailbox are independent of inbound reads", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "inbox~mbx", {
+    endpoint: SESSION, fetcher: mock.fetcher, submit: true,
+    outboundEndpoint: OUTBOUND_SESSION, outboundMailbox: "outbox~mbx",
+  });
+  // Only the outbound session is discovered for a send: reads stay on the
+  // configured inbound endpoint and never touch the outbound session.
+  mock.sessionAt(OUTBOUND_SESSION);
+  // Drafts/sent roles are resolved inside the configured outbound mailbox.
+  mock.callAt(OUTBOUND_API, "Mailbox/get", { list: [
+    { id: "outbox~mbx", name: "Outbox", role: "inbox" },
+    { id: "outbound~drafts", role: "drafts", parentId: "outbox~mbx" },
+  ] });
+  // The drafts/sent role lookup reads the outbound mailbox's own folders.
+  mock.callAt(OUTBOUND_API, "Mailbox/get", { list: [
+    { id: "outbox~mbx", role: "inbox" },
+    { id: "outbound~drafts", role: "drafts", parentId: "outbox~mbx" },
+  ] });
+  mock.callAt(OUTBOUND_API, "Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
+    assert.deepEqual(args.create, { d: {
+      from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], subject: "Hello",
+      bodyValues: { b1: { value: "Hi" } }, textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
+      mailboxIds: { "outbound~drafts": true }, keywords: { $seen: true },
+    } });
+  });
+  mock.callAt(OUTBOUND_API, "Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" });
+  mock.callAt(OUTBOUND_API, "EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} });
+  mock.callAt(OUTBOUND_API, "EmailSubmission/get", { list: [{ id: "sub1", undoStatus: "final" }] });
+  assert.equal(await provider.submissionDraft({ from: "me@example.test", to: "peer@example.test", subject: "Hello", text: "Hi" }), "draft1");
+  assert.equal(await provider.submit("draft1", "me@example.test"), "sub1");
+  mock.done();
+});
+
+test("JMAP configuration rejects outbound settings that do not pair up", () => {
+  const base = {
+    EMAIL_PROVIDER: "jmap", EMAIL_ACCOUNT_ID: "acct1", EMAIL_JMAP_ACCOUNT_ID: ACCOUNT,
+    EMAIL_MAILBOX: "inbox~mbx", EMAIL_ACCESS_TOKEN: TOKEN, EMAIL_JMAP_ENDPOINT: SESSION,
+  };
+  assert.throws(() => configuredMailbox({ ...base, EMAIL_JMAP_OUTBOUND_ENDPOINT: OUTBOUND_SESSION }),
+    /EMAIL_JMAP_OUTBOUND_MAILBOX/);
+  assert.throws(() => configuredMailbox({ ...base, EMAIL_JMAP_OUTBOUND_MAILBOX: "outbox~mbx" }),
+    /EMAIL_JMAP_OUTBOUND_ENDPOINT/);
+  assert.throws(() => configuredMailbox({
+    ...base, EMAIL_JMAP_OUTBOUND_ENDPOINT: OUTBOUND_SESSION, EMAIL_JMAP_OUTBOUND_MAILBOX: "outbox~mbx",
+  }), /EMAIL_JMAP_ACCOUNT_ID/);
+  assert.throws(() => configuredMailbox({
+    ...base, EMAIL_JMAP_ACCOUNT_ID: undefined,
+    EMAIL_JMAP_OUTBOUND_ENDPOINT: "http://outbound.example.test/", EMAIL_JMAP_OUTBOUND_MAILBOX: "outbox~mbx",
+  }), /HTTPS/);
+  assert.doesNotThrow(() => configuredMailbox({
+    ...base, EMAIL_JMAP_ACCOUNT_ID: undefined,
+    EMAIL_JMAP_OUTBOUND_ENDPOINT: OUTBOUND_SESSION, EMAIL_JMAP_OUTBOUND_MAILBOX: "outbox~mbx",
+  }));
 });
