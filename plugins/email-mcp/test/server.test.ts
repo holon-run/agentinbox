@@ -53,7 +53,7 @@ test("discovers SEP events and read-only tools without connecting", async () => 
   assert.deepEqual((await call("server/discover"))?.result, {
     resultType: "complete", supportedVersions: ["2026-07-28"],
     capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } },
-    _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-email-mcp", version: "0.2.0" } },
+    _meta: { "io.modelcontextprotocol/serverInfo": { name: "agentinbox-email-mcp", version: "0.2.1" } },
   });
   assert.match(JSON.stringify(await call("events/list")), /email.message.received/);
   const tools = JSON.stringify(await call("tools/list"));
