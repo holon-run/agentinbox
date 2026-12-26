@@ -216,10 +216,12 @@ with a warning on stderr.
 
 A generated tool returns the upstream Bot API result object unchanged (for
 example `message_id`). A transport failure of a generated write tool reports
-that delivery is unknown and is never retried automatically. Anything the
-document gains later, such as new methods or parameters for paid broadcasts,
-business connections, or reply targets, stays closed until a maintainer adds
-it to the review record and regenerates the catalog.
+that delivery is unknown and is never retried automatically; this also covers
+a response whose body cannot be read or parsed after Telegram has answered,
+and a success response that lacks a result is rejected. Anything the document
+gains later, such as new methods or parameters for paid broadcasts, business
+connections, or reply targets, stays closed until a maintainer adds it to the
+review record and regenerates the catalog.
 
 ### Refreshing the pinned document
 

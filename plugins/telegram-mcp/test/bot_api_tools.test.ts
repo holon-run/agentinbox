@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { BotApiError, TelegramBotApi, type RecordValue } from "../src/bot_api";
+import { BotApiError, BotApiTransportError, TelegramBotApi, type RecordValue } from "../src/bot_api";
 import { InvalidParams } from "../src/errors";
 import { buildGeneratedRequest, callGeneratedTool, parseGeneratedToolGrants, type GeneratedTool } from "../src/bot_api_tools";
 import { AttachmentStore } from "../src/files";
@@ -224,7 +224,65 @@ test("generated requests map reviewed arguments to Bot API parameters and reject
   rejects(sendPoll, { ...poll, openPeriod: 5.5 }, /Invalid send_poll\.openPeriod\./);
   rejects(sendPhoto, { chatId: 5, photo: "https://example.com/a.png" }, /Invalid send_photo\.photo\./);
   rejects(sendPhoto, { chatId: 5, photo: "" }, /Invalid send_photo\.photo\./);
+  // A file_id is opaque base64url text: never an upload handle, a URL, or padded input.
+  for (const photo of ["attach://photo", " ", " https://example.com/a.png", "a".repeat(513)]) {
+    rejects(sendPhoto, { chatId: 5, photo }, /Invalid send_photo\.photo\./);
+  }
+  assert.deepEqual(buildGeneratedRequest(sendPhoto, { chatId: 5, photo: "AgADBQAD-x_9" }), { chat_id: 5, photo: "AgADBQAD-x_9" });
   rejects(sendPhoto, { chatId: 5 }, /send_photo requires photo\./);
+});
+
+test("generated tools reject upload handles, URLs, and padded file IDs before any request is sent", async () => {
+  const calls: string[] = [];
+  const api = new TelegramBotApi(env, async (url) => {
+    calls.push(String(url));
+    return Response.json({ ok: true, result: { message_id: 1 } });
+  });
+  for (const photo of ["attach://photo", " ", " https://example.com/a.png"]) {
+    await assert.rejects(
+      callGeneratedTool(sendPhoto, { chatId: 1, photo }, api),
+      (error: unknown) => error instanceof InvalidParams && /Invalid send_photo\.photo\./.test(error.message),
+    );
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("a generated write whose response body fails after HTTP 200 reports unknown delivery and is sent once", async () => {
+  let attempts = 0;
+  const api = new TelegramBotApi(env, async () => {
+    attempts += 1;
+    // The status line arrives first; the body stream fails only when it is read.
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(controller) { controller.error(new TypeError("terminated")); },
+    }), { status: 200 });
+  });
+  await assert.rejects(
+    callGeneratedTool(sendPhoto, { chatId: 1, photo: "abc" }, api),
+    (error: unknown) => error instanceof BotApiError
+      && /sendPhoto response body could not be read; delivery is unknown and the request was not retried\./.test(error.message),
+  );
+  assert.equal(attempts, 1);
+});
+
+test("callGenerated distinguishes an unreadable body from invalid JSON and rejects a missing result", async () => {
+  const unreadable = new TelegramBotApi(env, async () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) { controller.error(new TypeError("terminated")); },
+  }), { status: 200 }));
+  await assert.rejects(
+    unreadable.callGenerated("sendPhoto", {}),
+    (error: unknown) => error instanceof BotApiTransportError && /sendPhoto response body could not be read\./.test(error.message),
+  );
+
+  const garbage = new TelegramBotApi(env, async () => new Response("not json", { status: 200 }));
+  const parseError = await garbage.callGenerated("sendPhoto", {}).then(() => undefined, (error: unknown) => error);
+  assert.ok(parseError instanceof BotApiError && !(parseError instanceof BotApiTransportError));
+  assert.match(parseError.message, /sendPhoto returned invalid JSON\./);
+  assert.equal(parseError.deliveryUnknown, true);
+
+  for (const body of [{ ok: true }, { ok: true, result: null }]) {
+    const empty = new TelegramBotApi(env, async () => Response.json(body));
+    await assert.rejects(empty.callGenerated("sendPhoto", {}), /sendPhoto returned a success response without a result\./);
+  }
 });
 
 test("callGenerated refuses unreviewed methods, sends one request, and drops results that echo the token", async () => {
@@ -307,6 +365,9 @@ test("server lists and calls generated tools only when their methods are granted
     const invalid = await call(granted, "tools/call", { name: "send_photo", arguments: { chatId: 5, photo: "https://example.com/a.png" } });
     assert.equal(invalid?.error, undefined);
     assert.equal((invalid?.result as any).isError, true);
+    assert.equal(requests.length, 1);
+    const handle = await call(granted, "tools/call", { name: "send_photo", arguments: { chatId: 5, photo: "attach://photo" } });
+    assert.equal((handle?.result as any).isError, true);
     assert.equal(requests.length, 1);
     assert.deepEqual(warnings, [
       "TELEGRAM_BOT_API_TOOLS lists sendPhoto, which is a write method; grant it with TELEGRAM_BOT_API_TOOLS_WRITE instead.",

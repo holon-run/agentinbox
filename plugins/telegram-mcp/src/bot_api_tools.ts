@@ -1,7 +1,10 @@
-import { BotApiError, BotApiTransportError, record, type RecordValue, type TelegramBotApi } from "./bot_api";
+import { BotApiError, record, type RecordValue, type TelegramBotApi } from "./bot_api";
 import { InvalidParams } from "./errors";
 import { TOOL_BY_NAME } from "./tools";
 import generatedCatalog from "./generated/bot-api-tools.json";
+
+/** Telegram issues file_id values as opaque base64url text; upload handles, URLs, and padding never match. */
+const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
 
 /**
  * Runtime half of the generated tools. `src/generated/bot-api-tools.json` is the only source of method
@@ -93,8 +96,10 @@ function convert(value: unknown, shape: RequestShape, path: string): unknown {
         : shape === "float" ? typeof value === "number" && Number.isFinite(value)
           : shape === "boolean" ? typeof value === "boolean"
             : shape === "integer_or_string" ? Number.isSafeInteger(value) || (typeof value === "string" && value.trim().length > 0)
-              // A media reference must be a file_id; HTTP URLs would make Telegram fetch remote content.
-              : typeof value === "string" && value.length > 0 && !/^https?:\/\//i.test(value);
+                // A media reference must be an existing file_id; URLs and upload handles would make Telegram
+                // fetch or accept other content.
+                : shape === "file_id" ? typeof value === "string" && FILE_ID_PATTERN.test(value)
+                  : false;
     if (!valid) throw new InvalidParams(`Invalid ${path}.`);
     return value;
   }
@@ -137,16 +142,21 @@ export function buildGeneratedRequest(tool: GeneratedTool, args: RecordValue): R
 }
 
 /**
- * Sends a generated tool request exactly once. A transport failure leaves delivery unknown, so write
- * tools report that explicitly instead of letting the host assume the message was not sent.
+ * Sends a generated tool request exactly once. When the request may have reached Telegram but no usable
+ * answer came back, write tools report that delivery is unknown instead of letting the host assume the
+ * message was not sent.
  */
 export async function callGeneratedTool(tool: GeneratedTool, args: RecordValue, api: TelegramBotApi): Promise<RecordValue> {
   const body = buildGeneratedRequest(tool, args);
   try {
     return await api.callGenerated(tool.method, body);
   } catch (error) {
-    if (tool.kind === "write" && error instanceof BotApiTransportError) {
-      throw new BotApiError(`Telegram ${tool.method} transport failed; delivery is unknown and the request was not retried.`);
+    if (tool.kind === "write" && error instanceof BotApiError && error.deliveryUnknown) {
+      throw new BotApiError(
+        `${error.message.replace(/\.$/, "")}; delivery is unknown and the request was not retried.`,
+        undefined,
+        true,
+      );
     }
     throw error;
   }

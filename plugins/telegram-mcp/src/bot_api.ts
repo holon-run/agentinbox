@@ -23,7 +23,8 @@ export function record(value: unknown): RecordValue | undefined {
 }
 
 export class BotApiError extends Error {
-  constructor(message: string, readonly status?: number) {
+  /** True when the request may have reached Telegram but no usable answer came back. */
+  constructor(message: string, readonly status?: number, readonly deliveryUnknown = false) {
     super(message);
   }
 }
@@ -36,7 +37,7 @@ export class BotApiAuthError extends BotApiError {
 
 export class BotApiTransportError extends BotApiError {
   constructor(message: string) {
-    super(message);
+    super(message, undefined, true);
   }
 }
 
@@ -59,7 +60,7 @@ export class BotApiHttpError extends BotApiError {
 /** Raised when a Telegram Bot API call is aborted by the caller's AbortSignal. */
 export class BotApiAbortedError extends BotApiError {
   constructor(method: BotMethod) {
-    super(`Telegram ${method} was aborted.`);
+    super(`Telegram ${method} was aborted.`, undefined, true);
   }
 }
 
@@ -179,11 +180,16 @@ export class TelegramBotApi {
     let result: RecordValue | undefined;
     try {
       result = record(await response.json());
-    } catch {
+    } catch (error) {
       if (callerSignal?.aborted) {
         throw new BotApiAbortedError(method);
       }
-      throw new BotApiError(`Telegram ${method} returned invalid JSON.`);
+      // The status line already arrived, so a write may have been applied. Only a JSON syntax error is a
+      // parse failure; any other failure means the body itself could not be read.
+      if (error instanceof SyntaxError) {
+        throw new BotApiError(`Telegram ${method} returned invalid JSON.`, undefined, true);
+      }
+      throw new BotApiTransportError(`Telegram ${method} response body could not be read.`);
     }
     if (result?.ok !== true) {
       throw new BotApiError(`Telegram ${method} was rejected.`);
@@ -206,6 +212,9 @@ export class TelegramBotApi {
       throw new BotApiError(`Telegram ${method} is not an available Bot API method.`);
     }
     const raw = await this.#request(method as BotMethod, body);
+    if (raw === undefined || raw === null) {
+      throw new BotApiError(`Telegram ${method} returned a success response without a result.`);
+    }
     const result = record(raw) ?? { result: raw };
     if (JSON.stringify(result).includes(this.#token)) {
       throw new BotApiError(`Telegram ${method} returned an unsafe result.`);
