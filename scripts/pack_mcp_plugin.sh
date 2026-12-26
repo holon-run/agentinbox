@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 || ! "$1" =~ ^(email|feishu|github|ntfy|telegram)$ ]]; then
-  echo "usage: $0 <email|feishu|github|ntfy|telegram> <output-directory>" >&2
+if [[ $# != 2 || ! "$1" =~ ^(email|feishu|github|ntfy|telegram|wecom)$ ]]; then
+  echo "usage: $0 <email|feishu|github|ntfy|telegram|wecom> <output-directory>" >&2
   exit 2
 fi
 

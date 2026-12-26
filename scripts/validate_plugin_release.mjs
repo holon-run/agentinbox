@@ -2,7 +2,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const RELEASE_PLUGINS = new Set(["github", "email", "feishu", "ntfy", "telegram"]);
+export const RELEASE_PLUGINS = new Set(["github", "email", "feishu", "ntfy", "telegram", "wecom"]);
 export const RELEASE_MODES = new Set(["pack-only", "npm"]);
 
 const SEMVER_RE =

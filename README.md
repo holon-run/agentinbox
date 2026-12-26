@@ -20,6 +20,7 @@ source tree or prerequisites for these plugins.
 | [Feishu / Lark](./plugins/feishu-mcp/README.md) | Mentions, chat messages, history and replies | `@holon-run/agentinbox-plugin-feishu` |
 | [Email](./plugins/email-mcp/README.md) | IMAP, JMAP, Gmail and Graph mail; controlled sends and replies | `@holon-run/agentinbox-plugin-email` |
 | [Telegram](./plugins/telegram-mcp/README.md) | Bot updates, messages and files | `@holon-run/agentinbox-plugin-telegram` |
+| [WeCom](./plugins/wecom-mcp/README.md) | AI bot live events, replies and optional office tools | `@holon-run/agentinbox-plugin-wecom` |
 | [ntfy](./plugins/ntfy-mcp/README.md) | Topic notifications and optional publishing | `@holon-run/agentinbox-plugin-ntfy` |
 
 ## Try GitHub from source

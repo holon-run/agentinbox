@@ -360,14 +360,20 @@ async function checkRecovery(plugin, rpc, serve) {
 }
 
 const [plugin, archive, ...rest] = process.argv.slice(2);
-assert.ok(/^(email|feishu|github|ntfy|telegram)$/.test(plugin) && archive && !rest.length,
-  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|ntfy|telegram> <tarball>");
+assert.ok(/^(email|feishu|github|ntfy|telegram|wecom)$/.test(plugin) && archive && !rest.length,
+  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|ntfy|telegram|wecom> <tarball>");
 const tarball = resolve(archive);
 const name = `@holon-run/agentinbox-plugin-${plugin}`;
 const bin = `agentinbox-${plugin}-mcp`;
 const cwd = mkdtempSync(join(realpathSync(tmpdir()), "agentinbox-mcp-smoke-"));
 
 try {
+  await smoke();
+} finally {
+  rmSync(cwd, { force: true, recursive: true });
+}
+
+async function smoke() {
   const repo = fileURLToPath(new URL("../", import.meta.url));
   const fromRepo = relative(repo, cwd);
   assert.ok(isAbsolute(fromRepo) || fromRepo.startsWith(`..${sep}`),
@@ -470,6 +476,22 @@ try {
   }
   const tools = replies.get(3)?.tools;
   assert.ok(Array.isArray(tools) && tools.length > 0, "missing tool descriptors");
+  if (plugin === "wecom") {
+    // The bot SDK uses a fixed WebSocket endpoint, not an HTTP API base.
+    assert.deepEqual(events.events.map(e => e.name), ["wecom.aibot.messages"]);
+    assert.deepEqual(events.events[0].delivery, ["push"]);
+    assert.deepEqual(tools.map(t => t.name).sort(),
+      ["get_status", "probe_office", "reply_stream", "send_markdown", "send_text"]);
+    const stream = spawnSync(executable, {
+      cwd, env, encoding: "utf8", timeout: 10_000,
+      input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/stream",
+        params: { name: "wecom.aibot.messages" } }) + "\n",
+    });
+    assert.equal(stream.status, 0, stream.stderr);
+    assert.equal(JSON.parse(stream.stdout).error.data.code, "AUTHENTICATION_FAILED");
+    console.log(`${name}@${pkg.version}: installed bin, discovery and missing credentials OK`);
+    return;
+  }
 
   // Keep the unconfigured discovery check above. Exercise the installed bin
   // again with synthetic credentials and a loopback-only provider.
@@ -571,6 +593,4 @@ try {
     server.close();
   }
   console.log(`${name}@${pkg.version}: installed bin, initialize, events/list, tools/list and ${test.tool.name} OK`);
-} finally {
-  rmSync(cwd, { force: true, recursive: true });
 }
