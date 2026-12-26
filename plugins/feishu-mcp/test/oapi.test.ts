@@ -826,11 +826,14 @@ test("stdio end-to-end executes both documented read-only examples (docx read + 
     }) + "\n",
   ]);
   const output = new PassThrough();
+  const outputChunks: Buffer[] = [];
+  output.on("data", (chunk: Buffer | string) => {
+    outputChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  });
   await runStdio(input, output, { env });
 
-  const replies = output
-    .read()
-    .toString()
+  const replies = Buffer.concat(outputChunks)
+    .toString("utf8")
     .trim()
     .split("\n")
     .map((line: string) => JSON.parse(line) as { id: number; result: Record<string, unknown> });
