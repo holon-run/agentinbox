@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { gitea } from "../src/api";
 import { InvalidCursorError, poll } from "../src/events";
 
 const activity = "gitea.pr.activity";
@@ -20,6 +21,7 @@ function fixture() {
     async get(path: string) {
       requests.push(path);
       if (path === "/repos/owner/repo/pulls/7") return pull;
+      if (path.startsWith("/repos/owner/repo/issues/7/comments")) return lists["issues/7/comments"];
       const match = /^\/repos\/owner\/repo\/(.+)\?page=(\d+)&limit=50$/.exec(path);
       assert.ok(match && lists[match[1]], `Unexpected request ${path}`);
       // Simulate an instance clamping the requested page size to one.
@@ -29,6 +31,37 @@ function fixture() {
   };
   return { pull, lists, api, requests };
 }
+
+test("issue comments ignore pagination and are bounded as one complete list", async () => {
+  const { api, lists, requests } = fixture();
+  const comments = lists["issues/7/comments"];
+  comments.push(comment(1));
+  const baseline = await poll(activity, target, null, 1, api);
+  assert.deepEqual(requests.filter(path => path.includes("/comments")), ["/repos/owner/repo/issues/7/comments"]);
+  comments.push(...Array.from({ length: 50 }, (_, i) => comment(i + 2)));
+  const result = await poll(activity, target, baseline.cursor, 50, api);
+  assert.equal(result.events.length, 50);
+  comments.push(...Array.from({ length: 450 }, (_, i) => comment(i + 52)));
+  await assert.rejects(poll(activity, target, result.cursor, 1, api), /comment limit/);
+});
+
+test("a hidden review can leave page one empty before a public review and closure", async () => {
+  const { pull, api } = fixture();
+  const baseline = await poll(activity, target, null, 1, api);
+  Object.assign(pull, { state: "closed", closed_at: later });
+  const pages: string[] = [];
+  const client = gitea({ GITEA_URL: api.instance }, async input => {
+    const url = new URL(String(input));
+    if (!url.pathname.endsWith("/reviews")) return Response.json(await api.get(url.pathname.slice(7)));
+    const page = url.searchParams.get("page")!;
+    pages.push(page);
+    return Response.json(page === "2" ? [review] : [], { headers: { "X-Total-Count": "2" } });
+  });
+  const result = await poll(activity, target, baseline.cursor, 2, client);
+  assert.deepEqual(pages, ["1", "2"]);
+  assert.equal(result.events[0].data.reviewId, review.id);
+  assert.equal(result.events[1]._meta["io.holon.inbox"].lifecycle?.terminal, true);
+});
 
 test("activity snapshots once, then replays a bounded prefix after restart, terminal last", async () => {
   const f = fixture();
@@ -173,6 +206,7 @@ test("upstream errors, malformed pages and excessive history never commit partia
   const { api, lists, requests, pull } = fixture();
   const { cursor } = await poll(activity, target, null, 10, api);
   lists["issues/7/comments"] = [comment(1)];
+  lists["pulls/7/reviews"] = [review];
   lists["statuses/abc"] = [status(1, "unit", "success")];
   const broken = {
     ...api, get(path: string) {

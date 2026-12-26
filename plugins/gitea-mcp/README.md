@@ -35,7 +35,10 @@ Changes between polls may not be observable. No webhook or GitHub-specific
 shared stream is required.
 
 The first activity poll baselines existing discussion without replaying it.
-Each list is bounded to ten nonempty pages (requesting 50 items per page).
+Issue comments are fetched once per poll (up to 500 comments). Reviews
+and commit statuses are bounded to ten pages (requesting 50 items per
+page). Preserve `X-Total-Count` through proxies: filtered review pages
+can be empty even when later pages contain public reviews.
 Overflow fails the poll without advancing the checkpoint. Resume with the
 last accepted cursor on the same instance and target; invalid cursors fail
 explicitly. To roll back, remove both subscriptions before disabling the

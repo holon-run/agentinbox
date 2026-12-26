@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 type Target = { repo: string; number: number };
-type Api = { instance: string; get(path: string): Promise<unknown> };
+type Api = { instance: string; get(path: string, onHeaders?: (headers: Headers) => void): Promise<unknown> };
 type Row = Record<string, unknown>;
 
 interface PluginEvent {
@@ -83,14 +83,27 @@ function timestamp(value: unknown): string {
   return value;
 }
 
-// Servers can clamp limit. Only an empty page proves exhaustion. Never
-// checkpoint a partial baseline or settle checks from a partial list.
-async function list(api: Api, path: string): Promise<(Row & { id: number })[]> {
+async function list(api: Api, path: string, mode: "comments" | "reviews" | "statuses") {
   const rows = new Map<number, Row & { id: number }>();
+  let minPageSize = 1;
   for (let page = 1; page <= MAX_PAGES + 1; page++) {
-    const items = await api.get(`${path}?page=${page}&limit=${PAGE_SIZE}`);
-    if (!Array.isArray(items) || items.length > PAGE_SIZE) throw new Error("Invalid Gitea page");
-    if (!items.length) return [...rows.values()];
+    // The single-issue comments endpoint returns the entire list.
+    let total: number | undefined;
+    let hasNext = false;
+    const items = await api.get(mode === "comments" ? path : `${path}?page=${page}&limit=${PAGE_SIZE}`, headers => {
+      const count = headers.get("X-Total-Count");
+      if (count !== null && /^\d+$/.test(count)) total = Number(count);
+      hasNext = /;\s*rel="?next"?(?:,|$)/i.test(headers.get("Link") ?? "");
+    });
+    if (!Array.isArray(items)) throw new Error("Invalid Gitea page");
+    if (mode === "comments") {
+      if (items.length > PAGE_SIZE * MAX_PAGES) throw new Error("Gitea event scan exceeded comment limit");
+    } else if (items.length > PAGE_SIZE) throw new Error("Invalid Gitea page");
+    // Reviews are filtered *after* pagination. The server may clamp the
+    // page size, but it is at least the largest visible page so far.
+    minPageSize = Math.max(minPageSize, items.length);
+    const possibleHiddenPage = mode === "reviews" && total !== undefined && page * minPageSize < total;
+    if (!items.length && !hasNext && !possibleHiddenPage) return [...rows.values()];
     if (page > MAX_PAGES) break;
     for (const item of items) {
       const { id } = row(item);
@@ -98,6 +111,9 @@ async function list(api: Api, path: string): Promise<(Row & { id: number })[]> {
         throw new Error("Invalid or repeated Gitea item ID");
       }
       rows.set(id, item);
+    }
+    if (mode === "comments" || (mode === "reviews" && total !== undefined && !hasNext && !possibleHiddenPage)) {
+      return [...rows.values()];
     }
   }
   throw new Error("Gitea event scan exceeded page limit");
@@ -169,7 +185,7 @@ export async function poll(
       if (previous?.marker !== marker) snapshot();
       return result();
     }
-    const statuses = await list(api, `${root}/statuses/${headSha}`);
+    const statuses = await list(api, `${root}/statuses/${headSha}`, "statuses");
     const current = new Map<string, { id: number; context: string; state: string; updatedAt: string }>();
     for (const item of statuses) {
       const context = text(item.context);
@@ -194,8 +210,8 @@ export async function poll(
     return result();
   }
 
-  const comments = await list(api, `${root}/issues/${number}/comments`);
-  const reviews = await list(api, `${root}/pulls/${number}/reviews`);
+  const comments = await list(api, `${root}/issues/${number}/comments`, "comments");
+  const reviews = await list(api, `${root}/pulls/${number}/reviews`, "reviews");
   const changes = [
     ...comments.map(item => ({
       id: digest("comment", item.id, item.updated_at ?? item.created_at), at: timestamp(item.updated_at ?? item.created_at),
