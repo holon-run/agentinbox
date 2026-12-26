@@ -317,19 +317,15 @@ test("mock upstream pagination, session reuse, SSE responses, and duplicate/nati
   // Native tools remain first and unmodified; colliding remote get_pull_request & merge_pull_request are skipped;
   // duplicate pull_request_read from page 2 is not duplicated.
   assert.deepEqual(names, [
-    "get_pull_request",
-    "add_comment",
-    "reply_to_review_comment",
-    "update_issue_state",
-    "merge_pull_request",
+    ...listGithubTools().map((t) => t.name),
     "pull_request_read",
     "list_pull_requests",
     "create_pull_request",
   ]);
   const nativeGetPr = tools.find((t) => t.name === "get_pull_request")!;
-  assert.equal(nativeGetPr.description, listGithubTools()[0].description);
+  assert.equal(nativeGetPr.description, listGithubTools().find((t) => t.name === "get_pull_request")!.description);
   const nativeMerge = tools.find((t) => t.name === "merge_pull_request")!;
-  assert.equal(nativeMerge.description, listGithubTools()[4].description);
+  assert.equal(nativeMerge.description, listGithubTools().find((t) => t.name === "merge_pull_request")!.description);
 
   // Calling colliding native get_pull_request uses local REST API, never upstream remote MCP.
   const beforeCallCount = recorded.length;

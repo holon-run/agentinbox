@@ -509,7 +509,7 @@ proxy transport/policy layer (`src/remote_mcp_proxy.ts`) is separated from
 GitHub-specific endpoint, header, and credential rules (`src/remote_mcp.ts`).
 
 When disabled (default), the plugin makes **zero** connections to any remote
-MCP endpoint and exposes only the five native tools above.
+MCP endpoint and exposes only the native tools above.
 
 #### Minimal configuration (`pull_request_read` only)
 
@@ -582,9 +582,10 @@ Additional credential safeguards:
 
 #### Permission boundaries and native tool preservation
 
-- **Native tools win on name collision**: native tools (`get_pull_request`,
-  `add_comment`, `reply_to_review_comment`, `update_issue_state`,
-  `merge_pull_request`) keep their exact names, schemas, and REST behavior.
+- **Native tools win on name collision**: native tools (`follow_list`,
+  `follow_expand`, `get_pull_request`, `add_comment`,
+  `reply_to_review_comment`, `update_issue_state`, `merge_pull_request`) keep
+  their exact names, schemas, and local/REST behavior.
   If the remote MCP server advertises a colliding name (for example,
   `merge_pull_request`), the remote entry is skipped and `tools/call` always
   routes to the native tool.
@@ -615,7 +616,7 @@ Additional credential safeguards:
 - **Fault isolation and non-replay**: discovery and call requests are bounded
   by timeouts. Upstream outages, timeouts, auth failures, or invalid remote
   configuration never block `events/poll` or native tools (`tools/list`
-  degrades to the five native tools and logs a sanitized stderr diagnostic).
+  degrades to the native tools and logs a sanitized stderr diagnostic).
   Non-read-only remote calls are **never** automatically replayed after a
   timeout, transport error, HTTP error, or session expiry; they return
   `isError: true` with `structuredContent.outcome = "unknown"` and
@@ -667,7 +668,7 @@ node plugins/github-mcp/dist/src/server.js <<'EOF'
 EOF
 ```
 
-Expect `tools/list` to return the five native tools plus `pull_request_read`,
+Expect `tools/list` to return the native tools plus `pull_request_read`,
 and request `2` to return the PR diff text. If GitHub rejects an existing
 `GITHUB_TOKEN`/`GH_TOKEN` (`401`/`403`), check organization PAT/MCP policies or
 supply a dedicated fine-grained PAT via `GITHUB_REMOTE_MCP_TOKEN`.
