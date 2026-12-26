@@ -10,8 +10,23 @@ import { CallToolResult, invalidParams, PluginRpcError, ToolDescriptor } from ".
 import { GithubApi, GithubApiError } from "./github_api";
 import { GithubRateLimitError } from "./github_requests";
 import { asNumber, asRecord, asString, parseRepoRef, truncateText } from "./shared";
+import { PR_ACTIVITY_EVENT_NAME } from "./pr_activity";
+import { PR_CHECKS_SETTLED_EVENT_NAME } from "./ci_settled";
 
 export const GITHUB_TOOLS: ToolDescriptor[] = [
+  {
+    name: "follow_list",
+    description: "List read-only follow templates without contacting GitHub.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "follow_expand",
+    description: "Expand a PR reference into a follow plan without subscribing or contacting GitHub.",
+    inputSchema: { type: "object", required: ["template", "target"], additionalProperties: false,
+      properties: { template: { type: "string", enum: ["pr"] }, target: { type: "string" } } },
+    annotations: { readOnlyHint: true },
+  },
   {
     name: "get_pull_request",
     description:
@@ -103,6 +118,24 @@ export async function callGithubTool(
 ): Promise<CallToolResult> {
   try {
     switch (name) {
+      case "follow_list":
+        if (Object.keys(rawInput).length) return failure("Expected no arguments");
+        return ok({ version: 1, templates: [{ name: "pr", target: "OWNER/REPO#NUMBER" }] });
+      case "follow_expand": {
+        const match = typeof rawInput.target === "string" &&
+          /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/.exec(rawInput.target);
+        if (Object.keys(rawInput).length !== 2 || rawInput.template !== "pr" || !match ||
+            match[1].length > 512 || match[1].split("/").some(part => part === "." || part === "..") ||
+            !Number.isSafeInteger(Number(match[2]))) return failure("Expected pr OWNER/REPO#NUMBER");
+        const common = {
+          arguments: { repo: match[1], number: Number(match[2]) },
+          delivery: "poll", policy: "coalesced", retire_on_terminal: true,
+        };
+        return ok({ version: 1, subscriptions: [
+          { ...common, event_name: PR_ACTIVITY_EVENT_NAME, quiet_window_ms: 60_000, max_hold_ms: 180_000 },
+          { ...common, event_name: PR_CHECKS_SETTLED_EVENT_NAME },
+        ] });
+      }
       case "get_pull_request":
         return ok(normalizePull(api, await toolPull(api, rawInput)));
       case "add_comment":

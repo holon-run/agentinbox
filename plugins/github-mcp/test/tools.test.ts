@@ -34,12 +34,27 @@ function initBody(init?: RequestInit): unknown {
   }
 }
 
-test("tools/list exposes the five GitHub tools", () => {
+test("tools/list exposes follow templates and the existing GitHub tools", () => {
   const tools = listGithubTools();
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["get_pull_request", "add_comment", "reply_to_review_comment", "update_issue_state", "merge_pull_request"],
+    ["follow_list", "follow_expand", "get_pull_request", "add_comment", "reply_to_review_comment", "update_issue_state", "merge_pull_request"],
   );
+});
+
+test("offline follow template preserves legacy follow-pr defaults", async () => {
+  const api = createFakeApi([]);
+  assert.deepEqual((await callGithubTool(api, "follow_list", {})).structuredContent,
+    { version: 1, templates: [{ name: "pr", target: "OWNER/REPO#NUMBER" }] });
+  const plan = await callGithubTool(api, "follow_expand", { template: "pr", target: `${REPO}#55` });
+  const common = { arguments: { repo: REPO, number: 55 }, delivery: "poll", policy: "coalesced", retire_on_terminal: true };
+  assert.deepEqual(plan.structuredContent, { version: 1, subscriptions: [
+    { ...common, event_name: "github.pr.activity", quiet_window_ms: 60_000, max_hold_ms: 180_000 },
+    { ...common, event_name: "github.pr.checks_settled" },
+  ] });
+  for (const target of ["a/b#0", "a/b#1.2", "a/b#9007199254740992", "../b#2", "a/b#1#2"]) {
+    assert.ok((await callGithubTool(api, "follow_expand", { template: "pr", target })).isError);
+  }
 });
 
 test("get_pull_request returns a normalized PR snapshot", async () => {

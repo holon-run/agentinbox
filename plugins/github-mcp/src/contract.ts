@@ -136,6 +136,7 @@ export interface ToolDescriptor {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: { readOnlyHint: boolean };
 }
 
 export interface ToolsListResult {
