@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plugin: [email, feishu, github, ntfy, telegram, wecom]
+        plugin: [email, feishu, gitea, github, ntfy, telegram, wecom]
     env:
       PLUGIN: ${{ matrix.plugin }}
     steps:

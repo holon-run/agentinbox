@@ -8,6 +8,7 @@ AgentInbox Runtime. The plugin's release version comes from its own workspace
 | Workspace | npm package | Installed executable | Release trigger |
 | --- | --- | --- | --- |
 | `plugins/github-mcp` | `@holon-run/agentinbox-plugin-github` | `agentinbox-github-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=github`, existing `github-mcp-v<version>` tag for publish) |
+| `plugins/gitea-mcp` | `@holon-run/agentinbox-plugin-gitea` | `agentinbox-gitea-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=gitea`, existing `gitea-mcp-v<version>` tag for publish) |
 | `plugins/email-mcp` | `@holon-run/agentinbox-plugin-email` | `agentinbox-email-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=email`, existing `email-mcp-v<version>` tag for publish) |
 | `plugins/feishu-mcp` | `@holon-run/agentinbox-plugin-feishu` | `agentinbox-feishu-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=feishu`, existing `feishu-mcp-v<version>` tag for publish) |
 | `plugins/telegram-mcp` | `@holon-run/agentinbox-plugin-telegram` | `agentinbox-telegram-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=telegram`, existing `telegram-mcp-v<version>` tag for publish) |

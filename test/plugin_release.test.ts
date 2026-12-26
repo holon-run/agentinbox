@@ -26,6 +26,12 @@ async function loadValidator() {
 test("all MCP plugin manifests declare standard npm package metadata without esbuild", () => {
   const expected = [
     {
+      workspace: "plugins/gitea-mcp",
+      name: "@holon-run/agentinbox-plugin-gitea",
+      bin: "agentinbox-gitea-mcp",
+      version: "0.1.0",
+    },
+    {
       workspace: "plugins/github-mcp",
       name: "@holon-run/agentinbox-plugin-github",
       bin: "agentinbox-github-mcp",
