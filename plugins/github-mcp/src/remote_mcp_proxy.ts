@@ -219,7 +219,7 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
     return { allowed: true };
   }
 
-  function buildHeaders(includeSession: boolean): Record<string, string> {
+  function buildHeaders(activeSessionId: string | null): Record<string, string> {
     const headers: Record<string, string> = {
       accept: "application/json, text/event-stream",
       "content-type": "application/json",
@@ -230,8 +230,8 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
     if (options.bearerToken) {
       headers.authorization = `Bearer ${options.bearerToken}`;
     }
-    if (includeSession && sessionId) {
-      headers["mcp-session-id"] = sessionId;
+    if (activeSessionId) {
+      headers["mcp-session-id"] = activeSessionId;
     }
     return headers;
   }
@@ -254,6 +254,7 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
       ...(params !== undefined ? { params } : {}),
     };
 
+    const usedSessionId = opts.includeSession === false ? null : sessionId;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remainingMs);
     try {
@@ -261,7 +262,7 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
       try {
         response = await fetchImpl(options.endpointUrl, {
           method: "POST",
-          headers: buildHeaders(opts.includeSession ?? true),
+          headers: buildHeaders(usedSessionId),
           redirect: "error",
           body: JSON.stringify(payload),
           signal: controller.signal,
@@ -274,7 +275,7 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
       }
 
       const returnedSessionId = response.headers.get("mcp-session-id")?.trim();
-      if (returnedSessionId) {
+      if (response.ok && returnedSessionId && (usedSessionId === null || usedSessionId === sessionId)) {
         sessionId = returnedSessionId;
       }
 
@@ -292,8 +293,9 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
         );
       }
 
-      if (response.status === 404 && sessionId) {
+      if (response.status === 404 && usedSessionId !== null) {
         void response.body?.cancel().catch(() => {});
+        invalidateSessionIfMatching(usedSessionId);
         throw new RemoteMcpError("session_expired", `${options.providerName} session expired (404)`, 404);
       }
 
@@ -516,6 +518,16 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
     sessionId = null;
   }
 
+  /**
+   * Clear session state only if it still matches the expired session ID so a
+   * delayed 404 from an older request cannot wipe a concurrently refreshed session.
+   */
+  function invalidateSessionIfMatching(staleSessionId: string): void {
+    if (sessionId === staleSessionId) {
+      resetSession();
+    }
+  }
+
   async function ensureInitialized(deadlineMs: number): Promise<void> {
     if (initialized) {
       return;
@@ -581,7 +593,6 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
             frame = await rpcPost("tools/list", cursor ? { cursor } : {}, deadlineMs);
           } catch (error) {
             if (error instanceof RemoteMcpError && error.kind === "session_expired" && page === 0) {
-              resetSession();
               await ensureInitialized(deadlineMs);
               frame = await rpcPost("tools/list", {}, deadlineMs);
             } else {
@@ -798,10 +809,10 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
         );
       } catch (error) {
         // Explicit expired-session recovery is permitted ONLY once and ONLY for explicitly read-only tools.
-        // Non-read-only or uncertain operations are NEVER automatically replayed.
+        // Non-read-only or uncertain operations are NEVER automatically replayed (their stale session has
+        // already been invalidated in `rpcPost` so the next independent call can re-initialize).
         if (error instanceof RemoteMcpError && error.kind === "session_expired" && entry.readOnly) {
           try {
-            resetSession();
             await ensureInitialized(deadlineMs);
             frame = await rpcPost(
               "tools/call",
@@ -849,7 +860,14 @@ export function createRemoteMcpProxy(options: RemoteMcpProxyOptions): RemoteMcpP
         };
       }
 
-      return normalizeToolCallResult(frame.result, secrets);
+      const normalized = normalizeToolCallResult(frame.result, secrets);
+      if (!normalized) {
+        return formatCallFailure(
+          entry,
+          new RemoteMcpError("protocol", `${options.providerName} returned an invalid CallToolResult payload`),
+        );
+      }
+      return normalized;
     },
 
     resetCache(): void {
@@ -937,34 +955,51 @@ function parseRemoteToolDescriptor(raw: unknown): RemoteToolDescriptor | null {
   };
 }
 
-function normalizeToolCallResult(raw: unknown, secrets: readonly string[]): CallToolResult {
-  const record = asRecord(raw);
-  const rawContent = Array.isArray(record.content) ? record.content : [];
+function normalizeToolCallResult(raw: unknown, secrets: readonly string[]): CallToolResult | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.content)) {
+    return null;
+  }
+  if (record.isError !== undefined && typeof record.isError !== "boolean") {
+    return null;
+  }
+  if (
+    record.structuredContent !== undefined &&
+    (!record.structuredContent || typeof record.structuredContent !== "object" || Array.isArray(record.structuredContent))
+  ) {
+    return null;
+  }
+
   const content: Array<{ type: "text"; text: string }> = [];
-  for (const item of rawContent) {
-    const block = asRecord(item);
-    if (block.type === "text" && typeof block.text === "string") {
+  for (const item of record.content) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return null;
+    }
+    const block = item as Record<string, unknown>;
+    if (typeof block.type !== "string" || block.type.length === 0) {
+      return null;
+    }
+    if (block.type === "text") {
+      if (typeof block.text !== "string") {
+        return null;
+      }
       content.push({ type: "text", text: redactSecretText(block.text, secrets) });
     } else if (block.type === "resource" && typeof asRecord(block.resource).text === "string") {
       content.push({
         type: "text",
         text: redactSecretText(asRecord(block.resource).text as string, secrets),
       });
-    } else if (Object.keys(block).length > 0) {
+    } else {
       content.push({ type: "text", text: redactSecretText(JSON.stringify(block), secrets) });
     }
   }
   const structuredContent =
-    record.structuredContent && typeof record.structuredContent === "object" && !Array.isArray(record.structuredContent)
+    record.structuredContent !== undefined
       ? (redactUnknown(record.structuredContent, secrets) as Record<string, unknown>)
       : undefined;
-
-  if (content.length === 0) {
-    content.push({
-      type: "text",
-      text: structuredContent ? JSON.stringify(structuredContent) : redactSecretText(JSON.stringify(raw ?? {}), secrets),
-    });
-  }
 
   const isError = asBoolean(record.isError);
   return {

@@ -1123,3 +1123,226 @@ test("toolset local predicate filters _meta.toolset while honoring explicit GITH
     [...listGithubTools().map((t) => t.name), "pull_request_read", "get_file_contents"],
   );
 });
+
+test("invalid remote CallToolResult shapes fail as unknown write outcome while valid empty content succeeds", async () => {
+  let writeAttempts = 0;
+  let nextResult: unknown = null;
+
+  const { fetchImpl } = makeMockRemoteFetch((call) => {
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(call.body.id, { result: { protocolVersion: "2025-11-25" } });
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, { result: { tools: [CREATE_PULL_REQUEST_TOOL] } });
+    }
+    if (call.body.method === "tools/call") {
+      writeAttempts += 1;
+      return mcpJsonResponse(call.body.id, { result: nextResult });
+    }
+    throw new Error("unexpected");
+  });
+
+  const proxy = createRemoteMcpProxy({
+    providerName: "GitHub remote MCP",
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+    bearerToken: SECRET_PAT,
+    policy: { allowTools: new Set(["create_pull_request"]), readOnly: false },
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    clientInfo: { name: "agentinbox-github-mcp", version: "0.2.0" },
+    fetchImpl,
+  });
+
+  // 1. Matching-ID `result: null` must be rejected as protocol failure (unknown write outcome, no retry).
+  nextResult = null;
+  const nullRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "a" } } },
+    { remoteProxy: proxy },
+  );
+  const nullResult = nullRes?.result as CallToolResult;
+  assert.equal(writeAttempts, 1);
+  assert.equal(nullResult.isError, true);
+  assert.equal(nullResult.structuredContent?.outcome, "unknown");
+  assert.equal(nullResult.structuredContent?.retried, false);
+  assert.equal(nullResult.structuredContent?.reason, "protocol");
+
+  // 2. Matching-ID `result: {}` (missing `content` array) must also be rejected as unknown write outcome.
+  nextResult = {};
+  const emptyObjRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "b" } } },
+    { remoteProxy: proxy },
+  );
+  const emptyObjResult = emptyObjRes?.result as CallToolResult;
+  assert.equal(writeAttempts, 2);
+  assert.equal(emptyObjResult.isError, true);
+  assert.equal(emptyObjResult.structuredContent?.outcome, "unknown");
+  assert.equal(emptyObjResult.structuredContent?.retried, false);
+  assert.equal(emptyObjResult.structuredContent?.reason, "protocol");
+
+  // 3. Valid empty `content: []` remains a successful CallToolResult.
+  nextResult = { content: [] };
+  const validEmptyRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "c" } } },
+    { remoteProxy: proxy },
+  );
+  const validEmptyResult = validEmptyRes?.result as CallToolResult;
+  assert.equal(writeAttempts, 3);
+  assert.equal(validEmptyResult.isError, undefined);
+  assert.deepEqual(validEmptyResult.content, []);
+});
+
+test("404 session expiry invalidates stale session for subsequent writes without replaying or clobbering concurrent refresh", async () => {
+  // Part A: Sequential — write hitting 404 is not replayed, but invalidates stale session so the next
+  // independent write re-initializes even when the tool catalog cache hits.
+  let seqInitCount = 0;
+  let seqListCount = 0;
+  let seqWriteCalls: Array<string | undefined> = [];
+
+  const { fetchImpl: seqFetch } = makeMockRemoteFetch((call) => {
+    if (call.body.method === "initialize") {
+      seqInitCount += 1;
+      return mcpJsonResponse(
+        call.body.id,
+        { result: { protocolVersion: "2025-11-25" } },
+        { "mcp-session-id": `seq-sess-${seqInitCount}` },
+      );
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      seqListCount += 1;
+      return mcpJsonResponse(call.body.id, { result: { tools: [CREATE_PULL_REQUEST_TOOL] } });
+    }
+    if (call.body.method === "tools/call") {
+      const sid = call.headers["mcp-session-id"];
+      seqWriteCalls.push(sid);
+      if (sid === "seq-sess-1") {
+        return new Response("session expired", { status: 404 });
+      }
+      return mcpJsonResponse(call.body.id, { result: { content: [{ type: "text", text: "created" }] } });
+    }
+    throw new Error("unexpected");
+  });
+
+  const seqProxy = createRemoteMcpProxy({
+    providerName: "GitHub remote MCP",
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+    bearerToken: SECRET_PAT,
+    policy: { allowTools: new Set(["create_pull_request"]), readOnly: false },
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    clientInfo: { name: "agentinbox-github-mcp", version: "0.2.0" },
+    discoveryCacheTtlMs: 60_000,
+    fetchImpl: seqFetch,
+  });
+
+  // First write hits 404 on seq-sess-1 -> not retried.
+  const firstWrite = (await seqProxy.callTool("create_pull_request", { title: "one" })) as CallToolResult;
+  assert.equal(firstWrite.isError, true);
+  assert.equal(firstWrite.structuredContent?.outcome, "unknown");
+  assert.equal(firstWrite.structuredContent?.retried, false);
+  assert.deepEqual(seqWriteCalls, ["seq-sess-1"]);
+  assert.equal(seqInitCount, 1);
+  assert.equal(seqListCount, 1);
+
+  // Second independent write hits cached catalog, re-initializes to seq-sess-2, and succeeds.
+  const secondWrite = (await seqProxy.callTool("create_pull_request", { title: "two" })) as CallToolResult;
+  assert.equal(secondWrite.isError, undefined);
+  assert.equal(secondWrite.content[0].text, "created");
+  assert.deepEqual(seqWriteCalls, ["seq-sess-1", "seq-sess-2"]);
+  assert.equal(seqInitCount, 2);
+  assert.equal(seqListCount, 1);
+
+  // Part B: Concurrency — a delayed 404 from an older request using conc-sess-1 must NOT clear
+  // conc-sess-2 already established by a concurrent request.
+  let concInitCount = 0;
+  let releaseDelayedWrite404!: () => void;
+  const delayedWrite404Gate = new Promise<void>((resolve) => {
+    releaseDelayedWrite404 = resolve;
+  });
+  let delayedWriteStarted!: () => void;
+  const delayedWriteStartedPromise = new Promise<void>((resolve) => {
+    delayedWriteStarted = resolve;
+  });
+  const concCallSessions: Array<{ name: string; session: string | undefined }> = [];
+
+  const { fetchImpl: concFetch } = makeMockRemoteFetch(async (call) => {
+    if (call.body.method === "initialize") {
+      concInitCount += 1;
+      return mcpJsonResponse(
+        call.body.id,
+        { result: { protocolVersion: "2025-11-25" } },
+        { "mcp-session-id": `conc-sess-${concInitCount}` },
+      );
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, {
+        result: { tools: [PULL_REQUEST_READ_TOOL, CREATE_PULL_REQUEST_TOOL] },
+      });
+    }
+    if (call.body.method === "tools/call") {
+      const params = call.body.params as { name: string };
+      const sid = call.headers["mcp-session-id"];
+      concCallSessions.push({ name: params.name, session: sid });
+      if (params.name === "create_pull_request" && sid === "conc-sess-1") {
+        delayedWriteStarted();
+        await delayedWrite404Gate;
+        return new Response("stale session expired", { status: 404 });
+      }
+      if (params.name === "pull_request_read" && sid === "conc-sess-1") {
+        return new Response("session expired", { status: 404 });
+      }
+      return mcpJsonResponse(call.body.id, { result: { content: [{ type: "text", text: `ok:${sid}` }] } });
+    }
+    throw new Error("unexpected");
+  });
+
+  const concProxy = createRemoteMcpProxy({
+    providerName: "GitHub remote MCP",
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+    bearerToken: SECRET_PAT,
+    policy: { allowTools: new Set(["pull_request_read", "create_pull_request"]), readOnly: false },
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    clientInfo: { name: "agentinbox-github-mcp", version: "0.2.0" },
+    discoveryCacheTtlMs: 60_000,
+    fetchImpl: concFetch,
+  });
+
+  // Prime session conc-sess-1 + catalog cache.
+  await concProxy.listTools();
+  assert.equal(concInitCount, 1);
+
+  // Start Write A on conc-sess-1 (held before returning 404).
+  const writeAPromise = concProxy.callTool("create_pull_request", { title: "delayed" });
+  await delayedWriteStartedPromise;
+
+  // Read B hits 404 on conc-sess-1, refreshes to conc-sess-2, retries once, and succeeds.
+  const readB = await concProxy.callTool("pull_request_read", { method: "get_diff" });
+  assert.equal(readB.isError, undefined);
+  assert.equal(readB.content[0].text, "ok:conc-sess-2");
+  assert.equal(concInitCount, 2);
+
+  // Now release Write A's delayed 404 for stale conc-sess-1.
+  releaseDelayedWrite404();
+  const writeA = await writeAPromise;
+  assert.equal(writeA.isError, true);
+  assert.equal(writeA.structuredContent?.outcome, "unknown");
+  assert.equal(writeA.structuredContent?.retried, false);
+
+  // Next independent Write C MUST reuse conc-sess-2 without a 3rd initialize!
+  const writeC = await concProxy.callTool("create_pull_request", { title: "after-refresh" });
+  assert.equal(writeC.isError, undefined);
+  assert.equal(writeC.content[0].text, "ok:conc-sess-2");
+  assert.equal(concInitCount, 2);
+  assert.deepEqual(concCallSessions, [
+    { name: "create_pull_request", session: "conc-sess-1" },
+    { name: "pull_request_read", session: "conc-sess-1" },
+    { name: "pull_request_read", session: "conc-sess-2" },
+    { name: "create_pull_request", session: "conc-sess-2" },
+  ]);
+});
