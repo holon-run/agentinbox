@@ -1181,14 +1181,56 @@ test("invalid remote CallToolResult shapes fail as unknown write outcome while v
   assert.equal(emptyObjResult.structuredContent?.retried, false);
   assert.equal(emptyObjResult.structuredContent?.reason, "protocol");
 
-  // 3. Valid empty `content: []` remains a successful CallToolResult.
+  // 3. Invalid non-text content blocks (missing required MCP fields or unknown type) fail as unknown write outcome.
+  for (const [index, badResult] of [
+    { content: [{ type: "image" }] },
+    { content: [{ type: "resource" }] },
+    { content: [{ type: "resource", resource: { uri: "repo://file.ts" } }] },
+    { content: [{ type: "resource", resource: { uri: "repo://file.ts", text: "a", blob: "AQID" } }] },
+    { content: [{ type: "audio", data: "AQID" }] },
+    { content: [{ type: "resource_link", uri: "https://github.com/holon-run/agentinbox/pull/404" }] },
+    { content: [{ type: "unsupported_custom" }] },
+  ].entries()) {
+    const before: number = writeAttempts;
+    nextResult = badResult;
+    const badRes = await handleRpcMessage(
+      { jsonrpc: "2.0", id: 10 + index, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "bad" } } },
+      { remoteProxy: proxy },
+    );
+    const badCallResult = badRes?.result as CallToolResult;
+    assert.equal(writeAttempts, before + 1);
+    assert.equal(badCallResult.isError, true);
+    assert.equal(badCallResult.structuredContent?.outcome, "unknown");
+    assert.equal(badCallResult.structuredContent?.retried, false);
+    assert.equal(badCallResult.structuredContent?.reason, "protocol");
+  }
+
+  // 4. Valid non-text MCP content blocks (image, audio, resource text/blob, resource_link) succeed.
+  for (const [index, goodResult] of [
+    { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] },
+    { content: [{ type: "audio", data: "AQID", mimeType: "audio/mpeg" }] },
+    { content: [{ type: "resource", resource: { uri: "repo://a.ts", text: "export const a = 1;" } }] },
+    { content: [{ type: "resource", resource: { uri: "repo://b.bin", blob: "AQID", mimeType: "application/octet-stream" } }] },
+    { content: [{ type: "resource_link", uri: "https://github.com/holon-run/agentinbox/pull/404", name: "PR #404" }] },
+  ].entries()) {
+    nextResult = goodResult;
+    const goodRes = await handleRpcMessage(
+      { jsonrpc: "2.0", id: 30 + index, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "good" } } },
+      { remoteProxy: proxy },
+    );
+    const goodCallResult = goodRes?.result as CallToolResult;
+    assert.equal(goodCallResult.isError, undefined);
+    assert.equal(goodCallResult.content.length, 1);
+    assert.ok(goodCallResult.content[0].text.length > 0);
+  }
+
+  // 5. Valid empty `content: []` remains a successful CallToolResult.
   nextResult = { content: [] };
   const validEmptyRes = await handleRpcMessage(
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "c" } } },
+    { jsonrpc: "2.0", id: 50, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "c" } } },
     { remoteProxy: proxy },
   );
   const validEmptyResult = validEmptyRes?.result as CallToolResult;
-  assert.equal(writeAttempts, 3);
   assert.equal(validEmptyResult.isError, undefined);
   assert.deepEqual(validEmptyResult.content, []);
 });

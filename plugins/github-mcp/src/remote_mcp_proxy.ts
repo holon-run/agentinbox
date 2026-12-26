@@ -955,6 +955,82 @@ function parseRemoteToolDescriptor(raw: unknown): RemoteToolDescriptor | null {
   };
 }
 
+function normalizeContentBlock(
+  item: unknown,
+  secrets: readonly string[],
+): { type: "text"; text: string } | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return null;
+  }
+  const block = item as Record<string, unknown>;
+  switch (block.type) {
+    case "text": {
+      if (typeof block.text !== "string") {
+        return null;
+      }
+      return { type: "text", text: redactSecretText(block.text, secrets) };
+    }
+    case "image":
+    case "audio": {
+      if (
+        typeof block.data !== "string" ||
+        block.data.length === 0 ||
+        typeof block.mimeType !== "string" ||
+        block.mimeType.length === 0
+      ) {
+        return null;
+      }
+      return { type: "text", text: redactSecretText(JSON.stringify(block), secrets) };
+    }
+    case "resource": {
+      if (!block.resource || typeof block.resource !== "object" || Array.isArray(block.resource)) {
+        return null;
+      }
+      const res = block.resource as Record<string, unknown>;
+      if (typeof res.uri !== "string" || res.uri.length === 0) {
+        return null;
+      }
+      if (res.mimeType !== undefined && typeof res.mimeType !== "string") {
+        return null;
+      }
+      const hasText = res.text !== undefined;
+      const hasBlob = res.blob !== undefined;
+      if (hasText === hasBlob) {
+        return null;
+      }
+      if (hasText && typeof res.text !== "string") {
+        return null;
+      }
+      if (hasBlob && typeof res.blob !== "string") {
+        return null;
+      }
+      if (typeof res.text === "string") {
+        return { type: "text", text: redactSecretText(res.text, secrets) };
+      }
+      return { type: "text", text: redactSecretText(JSON.stringify(block), secrets) };
+    }
+    case "resource_link": {
+      if (
+        typeof block.uri !== "string" ||
+        block.uri.length === 0 ||
+        typeof block.name !== "string" ||
+        block.name.length === 0
+      ) {
+        return null;
+      }
+      if (block.title !== undefined && typeof block.title !== "string") return null;
+      if (block.description !== undefined && typeof block.description !== "string") return null;
+      if (block.mimeType !== undefined && typeof block.mimeType !== "string") return null;
+      if (block.size !== undefined && (typeof block.size !== "number" || !Number.isFinite(block.size) || block.size < 0)) {
+        return null;
+      }
+      return { type: "text", text: redactSecretText(JSON.stringify(block), secrets) };
+    }
+    default:
+      return null;
+  }
+}
+
 function normalizeToolCallResult(raw: unknown, secrets: readonly string[]): CallToolResult | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
@@ -975,26 +1051,11 @@ function normalizeToolCallResult(raw: unknown, secrets: readonly string[]): Call
 
   const content: Array<{ type: "text"; text: string }> = [];
   for (const item of record.content) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
+    const normalizedBlock = normalizeContentBlock(item, secrets);
+    if (!normalizedBlock) {
       return null;
     }
-    const block = item as Record<string, unknown>;
-    if (typeof block.type !== "string" || block.type.length === 0) {
-      return null;
-    }
-    if (block.type === "text") {
-      if (typeof block.text !== "string") {
-        return null;
-      }
-      content.push({ type: "text", text: redactSecretText(block.text, secrets) });
-    } else if (block.type === "resource" && typeof asRecord(block.resource).text === "string") {
-      content.push({
-        type: "text",
-        text: redactSecretText(asRecord(block.resource).text as string, secrets),
-      });
-    } else {
-      content.push({ type: "text", text: redactSecretText(JSON.stringify(block), secrets) });
-    }
+    content.push(normalizedBlock);
   }
   const structuredContent =
     record.structuredContent !== undefined
