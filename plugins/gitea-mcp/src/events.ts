@@ -39,12 +39,13 @@ function digest(...parts: unknown[]): string {
 
 // Keep only identities, not upstream text, in the checkpoint. The marker is
 // the last delivered PR state (activity) or outcome (checks).
-type Checkpoint = { v: 1; scope: string; marker: string | null; seen: string[] };
+type Checkpoint = { v: 1; scope: string; marker: string | null; seen: string[]; sequence: number };
 
 export class InvalidCursorError extends Error {}
 
-function encodeCursor({ v, scope, marker, seen }: Checkpoint): string {
-  return Buffer.from(JSON.stringify({ v, scope, marker, seen })).toString("base64url");
+function encodeCursor({ v, scope, marker, seen, sequence }: Checkpoint): string {
+  // Pre-sequence v1 cursors resume at zero.
+  return Buffer.from(JSON.stringify({ v, scope, marker, seen, sequence: sequence || undefined })).toString("base64url");
 }
 
 function resume(cursor: string | null, scope: string, activity: boolean): Checkpoint | null {
@@ -58,7 +59,9 @@ function resume(cursor: string | null, scope: string, activity: boolean): Checkp
         || !state.seen.every((id: unknown, i: number) => hash(id) && (!i || state.seen[i - 1] < id))) {
       throw new Error();
     }
-    const value: Checkpoint = { v: 1, scope, marker: state.marker, seen: state.seen };
+    const sequence = state.sequence ?? 0;
+    if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error();
+    const value: Checkpoint = { v: 1, scope, marker: state.marker, seen: state.seen, sequence };
     if (encodeCursor(value) !== cursor) throw new Error();
     return value;
   } catch {
@@ -107,7 +110,7 @@ export async function poll(
   const { repo, number } = target;
   const scope = digest(api.instance, name, repo, number);
   const previous = resume(cursor, scope, name === ACTIVITY);
-  const next: Checkpoint = { v: 1, scope, marker: previous?.marker ?? null, seen: [] };
+  const next: Checkpoint = { v: 1, scope, marker: previous?.marker ?? null, seen: [], sequence: previous?.sequence ?? 0 };
   const root = `/repos/${repo}`;
   const pull = row(await api.get(`${root}/pulls/${number}`));
   if (pull.number !== number || (pull.state !== "open" && pull.state !== "closed") || typeof pull.merged !== "boolean") {
@@ -142,15 +145,23 @@ export async function poll(
     };
   }
 
+  // A marker can recur after a force-push. Count only emitted transitions,
+  // not polls or deferred snapshots, so replay from the same cursor is stable.
+  function transitionId(action: string, marker: string): string {
+    if (next.sequence === Number.MAX_SAFE_INTEGER) throw new InvalidCursorError("Gitea sequence exhausted");
+    next.marker = marker;
+    next.sequence++;
+    return digest(action, marker, next.sequence);
+  }
+
   const closedAt = text(pull.merged_at) ?? text(pull.closed_at);
   const marker = closed ? digest("closed", pull.merged, closedAt) : digest("open", headSha);
   function snapshot(): void {
     const action = !previous && name === ACTIVITY ? "observed" : closed ? "closed" : "synchronize";
-    emit(digest(action, marker), closed && closedAt ? timestamp(closedAt) : updatedAt, {
+    emit(transitionId(action, marker), closed && closedAt ? timestamp(closedAt) : updatedAt, {
       eventType: "PullRequestEvent", action, state: pull.state, merged: pull.merged, headSha,
       title: text(pull.title), url: text(pull.html_url), updatedAt, closedAt,
     }, pull.merged ? "merged" : closed ? "closed" : action, closed);
-    next.marker = marker;
   }
 
   if (name === CHECKS) {
@@ -172,12 +183,13 @@ export async function poll(
     if (!checks.length || checks.some(({ state }) => !["success", "failure", "error", "warning"].includes(state))) {
       return result();
     }
-    const id = digest("checks", headSha, checks.map(check => [check.id, check.state]));
-    if (id !== previous?.marker) {
+    const outcome = digest("checks", headSha, checks.map(check => [check.id, check.state]));
+    if (outcome !== previous?.marker) {
       const state = ["error", "failure", "warning", "success"].find(s => checks.some(check => check.state === s));
       const at = checks.reduce((a, b) => Date.parse(a.updatedAt) > Date.parse(b.updatedAt) ? a : b).updatedAt;
-      emit(id, at, { eventType: "CommitStatusEvent", action: "settled", headSha, state, checks }, `checks ${state}`);
-      next.marker = id;
+      emit(transitionId("settled", outcome), at, {
+        eventType: "CommitStatusEvent", action: "settled", headSha, state, checks,
+      }, `checks ${state}`);
     }
     return result();
   }

@@ -84,6 +84,31 @@ test("comment edits, review dismissals and head changes are distinct and replaya
   assert.deepEqual((await poll(activity, target, page.cursor, 10, api)).events, []);
 });
 
+for (const name of [activity, checks]) {
+  test(`${name}: revisiting a SHA emits a distinct transition, retries are stable`, async () => {
+    const { api, lists, pull } = fixture();
+    lists["statuses/abc"] = [status(1, "unit", "success")];
+    lists["statuses/def"] = [status(2, "unit", "success")];
+    const read = (cursor: string | null) => poll(name, target, cursor, 1, api);
+    let cursor: string | null = null;
+    const ids: string[] = [];
+    for (const sha of ["abc", "def", "abc", "def"]) {
+      pull.head.sha = sha;
+      pull.updated_at = new Date(Date.parse(at) + ids.length * 1000).toISOString();
+      const page = await read(cursor);
+      assert.deepEqual(page.events.map(e => e.data.headSha), [sha]);
+      assert.deepEqual(await read(cursor), page);
+      ids.push(page.events[0].eventId);
+      cursor = page.cursor;
+      const unchanged = await read(cursor);
+      assert.deepEqual(unchanged.events, []);
+      assert.equal(unchanged.cursor, cursor);
+    }
+    assert.notEqual(ids[1], ids[3]);
+    assert.equal(new Set(ids).size, 4);
+  });
+}
+
 test("checks require a nonempty terminal set, taking the latest status per context across all pages", async () => {
   const { lists, api, pull } = fixture();
   const read = (cursor: string | null) => poll(checks, target, cursor, 1, api);
@@ -130,6 +155,10 @@ test("malformed or foreign cursors fail before I/O, and instances namespace even
   requests.length = 0;
   const { cursor } = first;
   const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString());
+  for (const sequence of [-1, 0.5, "1", Number.MAX_SAFE_INTEGER + 1]) {
+    const invalid = Buffer.from(JSON.stringify({ ...parsed, sequence })).toString("base64url");
+    await assert.rejects(poll(activity, target, invalid, 1, api), InvalidCursorError);
+  }
   for (const bad of ["", "not-json", cursor + "=", Buffer.from(JSON.stringify({ ...parsed, seen: [1] })).toString("base64url")]) {
     await assert.rejects(poll(activity, target, bad, 1, api), InvalidCursorError);
   }
