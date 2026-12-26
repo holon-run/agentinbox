@@ -1,0 +1,347 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "botApiVersion": "10.5",
+    "sha256": "f20247405b8849a4b5ed3352384ae88dc266022c550ff48649902a74babce71c",
+    "url": "https://core.telegram.org/bots/api"
+  },
+  "tools": [
+    {
+      "name": "send_photo",
+      "method": "sendPhoto",
+      "kind": "write",
+      "description": "Use this method to send photos. On success, the sent Message is returned.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "chatId": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ],
+            "description": "Unique identifier for the target chat or username of the target bot, supergroup, or channel in the format @username; required unless the message is sent as an ephemeral reply to a callback query"
+          },
+          "messageThreadId": {
+            "type": "integer",
+            "description": "Unique identifier for the target message thread (topic) of a forum; for forum supergroups and private chats of bots with forum topic mode enabled only"
+          },
+          "photo": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Photo to send. Only a file_id of a file that already exists on the Telegram servers is accepted; uploads and URLs are rejected."
+          },
+          "caption": {
+            "type": "string",
+            "description": "Photo caption (may also be used when resending photos by file_id), 0-1024 characters after entities parsing"
+          },
+          "parseMode": {
+            "type": "string",
+            "description": "Mode for parsing entities in the photo caption. See formatting options for more details."
+          },
+          "showCaptionAboveMedia": {
+            "type": "boolean",
+            "description": "Pass True if the caption must be shown above the message media"
+          },
+          "hasSpoiler": {
+            "type": "boolean",
+            "description": "Pass True if the photo needs to be covered with a spoiler animation"
+          },
+          "disableNotification": {
+            "type": "boolean",
+            "description": "Sends the message silently. Users will receive a notification with no sound."
+          },
+          "protectContent": {
+            "type": "boolean",
+            "description": "Protects the contents of the sent message from forwarding and saving"
+          }
+        },
+        "required": [
+          "chatId",
+          "photo"
+        ]
+      },
+      "request": [
+        {
+          "name": "chatId",
+          "api": "chat_id",
+          "required": true,
+          "shape": "integer_or_string"
+        },
+        {
+          "name": "messageThreadId",
+          "api": "message_thread_id",
+          "required": false,
+          "shape": "integer"
+        },
+        {
+          "name": "photo",
+          "api": "photo",
+          "required": true,
+          "shape": "file_id"
+        },
+        {
+          "name": "caption",
+          "api": "caption",
+          "required": false,
+          "shape": "string"
+        },
+        {
+          "name": "parseMode",
+          "api": "parse_mode",
+          "required": false,
+          "shape": "string"
+        },
+        {
+          "name": "showCaptionAboveMedia",
+          "api": "show_caption_above_media",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "hasSpoiler",
+          "api": "has_spoiler",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "disableNotification",
+          "api": "disable_notification",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "protectContent",
+          "api": "protect_content",
+          "required": false,
+          "shape": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "send_poll",
+      "method": "sendPoll",
+      "kind": "write",
+      "description": "Use this method to send a native poll. On success, the sent Message is returned.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "chatId": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ],
+            "description": "Unique identifier for the target chat or username of the target bot, supergroup, or channel in the format @username. Polls can't be sent to channel direct messages chats."
+          },
+          "messageThreadId": {
+            "type": "integer",
+            "description": "Unique identifier for the target message thread (topic) of a forum; for forum supergroups and private chats of bots with forum topic mode enabled only"
+          },
+          "question": {
+            "type": "string",
+            "description": "Poll question, 1-300 characters"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "textParseMode": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text"
+              ]
+            },
+            "description": "A JSON-serialized list of 1-12 answer options"
+          },
+          "type": {
+            "type": "string",
+            "description": "Poll type, “quiz” or “regular”, defaults to “regular”"
+          },
+          "isAnonymous": {
+            "type": "boolean",
+            "description": "True, if the poll needs to be anonymous, defaults to True"
+          },
+          "allowsMultipleAnswers": {
+            "type": "boolean",
+            "description": "Pass True if the poll allows multiple answers, defaults to False"
+          },
+          "correctOptionIds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "A JSON-serialized list of monotonically increasing 0-based identifiers of the correct answer options, required for polls in quiz mode"
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Text that is shown when a user chooses an incorrect answer or taps on the lamp icon in a quiz-style poll, 0-200 characters with at most 2 line feeds after entities parsing"
+          },
+          "openPeriod": {
+            "type": "integer",
+            "description": "Amount of time in seconds the poll will be active after creation, 5-2628000. Can't be used together with close_date."
+          },
+          "closeDate": {
+            "type": "integer",
+            "description": "Point in time (Unix timestamp) when the poll will be automatically closed. Must be at least 5 and no more than 2628000 seconds in the future. Can't be used together with open_period."
+          },
+          "isClosed": {
+            "type": "boolean",
+            "description": "Pass True if the poll needs to be immediately closed. This can be useful for poll preview."
+          },
+          "countryCodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A JSON-serialized list of 0-12 two-letter ISO 3166-1 alpha-2 country codes indicating the countries from which users can vote in the poll; for channel chats only. Use “FT” as a country code to allow users with anonymous numbers to vote. If omitted or empty, then users from any country can participate in the poll."
+          },
+          "disableNotification": {
+            "type": "boolean",
+            "description": "Sends the message silently. Users will receive a notification with no sound."
+          },
+          "protectContent": {
+            "type": "boolean",
+            "description": "Protects the contents of the sent message from forwarding and saving"
+          }
+        },
+        "required": [
+          "chatId",
+          "question",
+          "options"
+        ]
+      },
+      "request": [
+        {
+          "name": "chatId",
+          "api": "chat_id",
+          "required": true,
+          "shape": "integer_or_string"
+        },
+        {
+          "name": "messageThreadId",
+          "api": "message_thread_id",
+          "required": false,
+          "shape": "integer"
+        },
+        {
+          "name": "question",
+          "api": "question",
+          "required": true,
+          "shape": "string"
+        },
+        {
+          "name": "options",
+          "api": "options",
+          "required": true,
+          "shape": {
+            "array": {
+              "object": [
+                {
+                  "name": "text",
+                  "api": "text",
+                  "required": true,
+                  "shape": "string"
+                },
+                {
+                  "name": "textParseMode",
+                  "api": "text_parse_mode",
+                  "required": false,
+                  "shape": "string"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "type",
+          "api": "type",
+          "required": false,
+          "shape": "string"
+        },
+        {
+          "name": "isAnonymous",
+          "api": "is_anonymous",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "allowsMultipleAnswers",
+          "api": "allows_multiple_answers",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "correctOptionIds",
+          "api": "correct_option_ids",
+          "required": false,
+          "shape": {
+            "array": "integer"
+          }
+        },
+        {
+          "name": "explanation",
+          "api": "explanation",
+          "required": false,
+          "shape": "string"
+        },
+        {
+          "name": "openPeriod",
+          "api": "open_period",
+          "required": false,
+          "shape": "integer"
+        },
+        {
+          "name": "closeDate",
+          "api": "close_date",
+          "required": false,
+          "shape": "integer"
+        },
+        {
+          "name": "isClosed",
+          "api": "is_closed",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "countryCodes",
+          "api": "country_codes",
+          "required": false,
+          "shape": {
+            "array": "string"
+          }
+        },
+        {
+          "name": "disableNotification",
+          "api": "disable_notification",
+          "required": false,
+          "shape": "boolean"
+        },
+        {
+          "name": "protectContent",
+          "api": "protect_content",
+          "required": false,
+          "shape": "boolean"
+        }
+      ]
+    }
+  ]
+}

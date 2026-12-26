@@ -1,11 +1,15 @@
 import { openAsBlob } from "node:fs";
 import { basename } from "node:path";
+import generatedCatalog from "./generated/bot-api-tools.json";
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const TRANSFER_TIMEOUT_MS = 120_000;
 const DEFAULT_LONG_POLL_TIMEOUT_SECS = 25;
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 export const MAX_RETRY_AFTER_MS = 600_000;
+
+/** Reviewed methods callable through `callGenerated`; no other name can use that path. */
+const GENERATED_METHODS: ReadonlySet<string> = new Set(generatedCatalog.tools.map((tool) => tool.method));
 
 export type RecordValue = Record<string, unknown>;
 
@@ -19,7 +23,8 @@ export function record(value: unknown): RecordValue | undefined {
 }
 
 export class BotApiError extends Error {
-  constructor(message: string, readonly status?: number) {
+  /** True when the request may have reached Telegram but no usable answer came back. */
+  constructor(message: string, readonly status?: number, readonly deliveryUnknown = false) {
     super(message);
   }
 }
@@ -32,7 +37,7 @@ export class BotApiAuthError extends BotApiError {
 
 export class BotApiTransportError extends BotApiError {
   constructor(message: string) {
-    super(message);
+    super(message, undefined, true);
   }
 }
 
@@ -55,7 +60,7 @@ export class BotApiHttpError extends BotApiError {
 /** Raised when a Telegram Bot API call is aborted by the caller's AbortSignal. */
 export class BotApiAbortedError extends BotApiError {
   constructor(method: BotMethod) {
-    super(`Telegram ${method} was aborted.`);
+    super(`Telegram ${method} was aborted.`, undefined, true);
   }
 }
 
@@ -94,6 +99,11 @@ function normalizeEnvironment(base: URL): string {
   return environment;
 }
 
+export interface TelegramBotApiOptions {
+  /** Timeout in milliseconds for each JSON Bot API request (default `10000`). */
+  requestTimeoutMs?: number;
+}
+
 /** Standalone Bot API adapter, derived from src/sources/telegram.ts. Never expose upstream error text. */
 export class TelegramBotApi {
   readonly botId: string;
@@ -101,8 +111,13 @@ export class TelegramBotApi {
   readonly env: NodeJS.ProcessEnv;
   readonly #base: string;
   readonly #token: string;
+  readonly #requestTimeoutMs: number;
 
-  constructor(env: NodeJS.ProcessEnv = process.env, private readonly transport: typeof fetch = fetch) {
+  constructor(
+    env: NodeJS.ProcessEnv = process.env,
+    private readonly transport: typeof fetch = fetch,
+    options: TelegramBotApiOptions = {},
+  ) {
     this.env = env;
     const token = env.TELEGRAM_BOT_TOKEN;
     const match = token?.match(/^([1-9]\d*):[A-Za-z0-9_-]+$/);
@@ -111,6 +126,11 @@ export class TelegramBotApi {
     }
     this.botId = match[1];
     this.#token = token;
+    const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0) {
+      throw new BotApiError("Telegram request timeout is invalid.");
+    }
+    this.#requestTimeoutMs = requestTimeoutMs;
     try {
       const base = new URL(env.TELEGRAM_API_BASE ?? "https://api.telegram.org");
       if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
@@ -160,11 +180,16 @@ export class TelegramBotApi {
     let result: RecordValue | undefined;
     try {
       result = record(await response.json());
-    } catch {
+    } catch (error) {
       if (callerSignal?.aborted) {
         throw new BotApiAbortedError(method);
       }
-      throw new BotApiError(`Telegram ${method} returned invalid JSON.`);
+      // The status line already arrived, so a write may have been applied. Only a JSON syntax error is a
+      // parse failure; any other failure means the body itself could not be read.
+      if (error instanceof SyntaxError) {
+        throw new BotApiError(`Telegram ${method} returned invalid JSON.`, undefined, true);
+      }
+      throw new BotApiTransportError(`Telegram ${method} response body could not be read.`);
     }
     if (result?.ok !== true) {
       throw new BotApiError(`Telegram ${method} was rejected.`);
@@ -173,8 +198,28 @@ export class TelegramBotApi {
   }
 
   async #request(method: BotMethod, body: RecordValue,
-    signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS), callerSignal?: AbortSignal): Promise<unknown> {
+    signal = AbortSignal.timeout(this.#requestTimeoutMs), callerSignal?: AbortSignal): Promise<unknown> {
     return this.#post(method, JSON.stringify(body), "application/json", signal, callerSignal);
+  }
+
+  /**
+   * Calls one reviewed method of the generated catalog. The method name is checked here as well as in
+   * the server, so no arbitrary method can reach the network, and a result that echoes the token is
+   * dropped. The request is sent exactly once: a timed-out write is never repeated automatically.
+   */
+  async callGenerated(method: string, body: RecordValue): Promise<RecordValue> {
+    if (!GENERATED_METHODS.has(method)) {
+      throw new BotApiError(`Telegram ${method} is not an available Bot API method.`);
+    }
+    const raw = await this.#request(method as BotMethod, body);
+    if (raw === undefined || raw === null) {
+      throw new BotApiError(`Telegram ${method} returned a success response without a result.`);
+    }
+    const result = record(raw) ?? { result: raw };
+    if (JSON.stringify(result).includes(this.#token)) {
+      throw new BotApiError(`Telegram ${method} returned an unsafe result.`);
+    }
+    return result;
   }
 
   /** Side-effect-free upstream identity verification against Telegram Bot API `getMe`. */
