@@ -24,6 +24,9 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "bot-api:update": "node scripts/update-bot-api.mjs",
+    "bot-api:generate": "node scripts/generate-bot-api-tools.mjs",
+    "bot-api:check": "node scripts/generate-bot-api-tools.mjs --check",
     "pretest": "npm run build",
     "test": "node --require ts-node/register --test --test-force-exit test/*.test.ts"
   },

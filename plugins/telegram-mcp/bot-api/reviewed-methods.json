@@ -1,0 +1,33 @@
+{
+  "reviewNote": "Human review record for generated Bot API tools. Only methods listed under \"reviewed\" are ever generated, and only the parameters named under \"parameters\" are exposed; new methods or parameters in a refreshed document stay closed until they are added here. Types are taken from the pinned snapshot unless a \"types\" override is reviewed.",
+  "native": {
+    "getMe": "identity",
+    "getUpdates": "events/stream",
+    "sendMessage": "send_message",
+    "editMessageText": "edit_message",
+    "deleteMessage": "delete_message",
+    "getChat": "get_chat",
+    "getChatMemberCount": "get_chat",
+    "setMessageReaction": "set_message_reaction",
+    "sendDocument": "send_document",
+    "getFile": "download_file"
+  },
+  "reviewed": {
+    "sendPhoto": {
+      "kind": "write",
+      "parameters": [
+        "chat_id", "message_thread_id", "photo", "caption", "parse_mode",
+        "show_caption_above_media", "has_spoiler", "disable_notification", "protect_content"
+      ],
+      "types": { "photo": "FileId" }
+    },
+    "sendPoll": {
+      "kind": "write",
+      "parameters": [
+        "chat_id", "message_thread_id", "question", "options", "type", "is_anonymous",
+        "allows_multiple_answers", "correct_option_ids", "explanation", "open_period",
+        "close_date", "is_closed", "country_codes", "disable_notification", "protect_content"
+      ]
+    }
+  }
+}

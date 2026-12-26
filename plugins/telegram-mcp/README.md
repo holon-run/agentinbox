@@ -36,6 +36,8 @@ see [File transfers](#file-transfers).
 | `TELEGRAM_BACKOFF_INITIAL_MS` | Optional initial retry backoff in milliseconds for 429/5xx/transient failures (default `500`, range `1`–`60000`). |
 | `TELEGRAM_BACKOFF_MAX_MS` | Optional maximum exponential retry backoff in milliseconds for 5xx/transient failures (default `30000`, range `1`–`300000`). Explicit Telegram 429 `Retry-After` / `parameters.retry_after` values take precedence up to 600000 ms. |
 | `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS` | Optional comma-separated bounded retry delays in milliseconds (default `1000,2000`, max 4 entries) used only on the first `getUpdates` after a local last-stream abort to tolerate upstream drain races before reporting `GET_UPDATES_CONFLICT`. |
+| `TELEGRAM_BOT_API_TOOLS` | Optional comma-separated Bot API method names from `bot-api/reviewed-methods.json` whose generated read-only tools are enabled. Unset enables none of them. |
+| `TELEGRAM_BOT_API_TOOLS_WRITE` | Optional comma-separated reviewed method names whose generated write tools (currently `sendPhoto` and `sendPoll`) are enabled. Unset enables none of them. |
 | `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout in milliseconds (default `30000`, range `1`–`2147483647`) when stdout remains backpressured without `drain`. |
 
 ## Multi-Bot Topology
@@ -165,9 +167,10 @@ notifications afterward:
 
 ## Tools
 
-Every tool calls the Bot API with the installed bot. Reply with the event's
-`data.chatId` as `chatId`, `data.messageId` as `replyToMessageId`, and (for a
-forum topic) `data.messageThreadId` as `messageThreadId`.
+Every tool calls the Bot API with the installed bot. Use the event's
+`data.chatId` as `chatId`; where a tool accepts `replyToMessageId`, reply with
+`data.messageId`, and (for a forum topic) `data.messageThreadId` as
+`messageThreadId`.
 
 | Tool | Arguments and behavior |
 | --- | --- |
@@ -183,6 +186,50 @@ The reply fails rather than falling back to a new message if Telegram cannot
 resolve the reply target. Do not blindly retry an ambiguous send or upload
 failure: Telegram may already have accepted it. Acknowledgements return the
 sent message ID and chat ID.
+
+### Generated Bot API tools
+
+Additional Bot API methods are generated from the official Telegram Bot API
+reference instead of being hand-written, so the long-polling subscription and
+the native tools above stay untouched:
+
+- `bot-api/telegram-bot-api.json` pins the reviewed document: the Bot API
+  version and the SHA-256 of the reference page, plus every method parameter
+  and object type.
+- `bot-api/reviewed-methods.json` is the review record. It names each method
+  that may become a tool and the exact parameters it exposes.
+- `npm run bot-api:generate` turns those two files, offline and
+  deterministically, into `src/generated/bot-api-tools.json`, the only thing
+  the server reads. `npm run bot-api:check` fails when the catalog is out of
+  date.
+
+Generated tools are closed by default. An installation grants them by Bot API
+method name: `TELEGRAM_BOT_API_TOOLS` lists reviewed read-only methods and
+`TELEGRAM_BOT_API_TOOLS_WRITE` lists reviewed write methods, so sending media
+and polls stays a separate opt-in. Unknown or misplaced entries are ignored
+with a warning on stderr.
+
+| Tool | Arguments and behavior |
+| --- | --- |
+| `send_photo` | `chatId`, `photo` as the `file_id` of a photo already on Telegram's servers (uploads and URLs are rejected), optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, and `protectContent`. |
+| `send_poll` | `chatId`, `question`, and `options` (1-12 items, each with `text`), optional `type` (`quiz` or `regular`), `isAnonymous`, `allowsMultipleAnswers`, `correctOptionIds`, `explanation`, `openPeriod`, `closeDate`, `isClosed`, `countryCodes`, `messageThreadId`, `disableNotification`, and `protectContent`. |
+
+A generated tool returns the upstream Bot API result object unchanged (for
+example `message_id`). A transport failure of a generated write tool reports
+that delivery is unknown and is never retried automatically. Anything the
+document gains later, such as new methods or parameters for paid broadcasts,
+business connections, or reply targets, stays closed until a maintainer adds
+it to the review record and regenerates the catalog.
+
+### Refreshing the pinned document
+
+Maintainers refresh the snapshot with `npm run bot-api:update`, or with
+`npm run bot-api:update -- --file <saved-page.html>` for an offline copy of the
+reference page. The command pins the new document and regenerates the catalog;
+review the differences in `bot-api/telegram-bot-api.json`,
+`bot-api/methods.generated.json` (the status of every method and the parameters
+that were not exposed), and `src/generated/bot-api-tools.json` before
+committing.
 
 ## File transfers
 
@@ -221,6 +268,9 @@ npm run build
 npm test
 ```
 
+`npm run bot-api:check` verifies that the generated catalog matches the pinned
+document and review record.
+
 The unit and built-process stdio suites (`test/server.test.ts`,
 `test/push_stdio.test.ts`, `test/poll-conflict-stdio.test.ts`) verify the Push
 wire contract, 10-stream shared long-polling, multi-Bot isolation, cross-filtering,
@@ -228,4 +278,6 @@ scope enforcement, deduplication, independent cancellation, slow-stream overflow
 last-stream abort, 409 stop without `deleteWebhook`, 429/5xx bounded backoff,
 contiguous offset progression, same-epoch catch-up, invalid/expired cursors, the
 best-effort unrecoverable crash window, and all message/file tools against a
-loopback mock Bot API.
+loopback mock Bot API. `test/bot_api_tools.test.ts` verifies that the generator
+exposes only reviewed methods and parameters, that document additions stay
+closed, and that generated tools are granted, validated, and sent once.
