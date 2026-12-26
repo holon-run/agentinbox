@@ -1,0 +1,1125 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { createFakeApi, jsonResponse, pullRequest, test, assert } from "./helpers";
+import type { CallToolResult, EventsPollResult, JsonRpcResponse, ToolDescriptor } from "../src/contract";
+import {
+  classifyGithubToken,
+  createGithubRemoteMcpProxy,
+  OFFICIAL_GITHUB_REMOTE_MCP_URL,
+  parseGithubRemoteMcpConfig,
+  resolveGithubRemoteCredential,
+  validateTrustedGithubRemoteMcpUrl,
+} from "../src/remote_mcp";
+import { createRemoteMcpProxy } from "../src/remote_mcp_proxy";
+import { handleRpcMessage, runStdio } from "../src/server";
+import { listGithubTools, NATIVE_GITHUB_TOOL_NAMES } from "../src/tools";
+
+const SERVER_BIN = join(__dirname, "../dist/src/server.js");
+const REPO = "example/playground";
+const SECRET_PAT = "github_pat_mock_secret_value_do_not_leak_12345";
+const SECRET_GHS = "ghs_mock_installation_token_do_not_leak_67890";
+
+interface RecordedRpcCall {
+  url: string;
+  redirect: RequestInit["redirect"];
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+const PULL_REQUEST_READ_TOOL = {
+  name: "pull_request_read",
+  description: "Get information on a specific pull request in GitHub repository.",
+  annotations: { title: "Get details for a single pull request", readOnlyHint: true },
+  inputSchema: {
+    type: "object",
+    required: ["method", "owner", "repo", "pullNumber"],
+    properties: {
+      method: { type: "string", enum: ["get", "get_diff", "get_files", "get_review_comments"] },
+      owner: { type: "string" },
+      repo: { type: "string" },
+      pullNumber: { type: "integer" },
+    },
+  },
+};
+
+const LIST_PULL_REQUESTS_TOOL = {
+  name: "list_pull_requests",
+  description: "List pull requests in a repository.",
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo"],
+    properties: { owner: { type: "string" }, repo: { type: "string" } },
+  },
+};
+
+const CREATE_PULL_REQUEST_TOOL = {
+  name: "create_pull_request",
+  description: "Create a new pull request.",
+  annotations: { readOnlyHint: false },
+  inputSchema: {
+    type: "object",
+    required: ["owner", "repo", "title", "head", "base"],
+    properties: {
+      owner: { type: "string" },
+      repo: { type: "string" },
+      title: { type: "string" },
+      head: { type: "string" },
+      base: { type: "string" },
+    },
+  },
+};
+
+const REMOTE_MERGE_COLLISION_TOOL = {
+  name: "merge_pull_request",
+  description: "Remote merge_pull_request that must NOT overwrite native tool.",
+  annotations: { readOnlyHint: false },
+  inputSchema: { type: "object", properties: { owner: { type: "string" } } },
+};
+
+const REMOTE_GET_PR_COLLISION_TOOL = {
+  name: "get_pull_request",
+  description: "Remote get_pull_request that must NOT overwrite native tool.",
+  annotations: { readOnlyHint: true },
+  inputSchema: { type: "object", properties: { owner: { type: "string" } } },
+};
+
+function normalizeHeaders(init?: RequestInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!init?.headers) {
+    return out;
+  }
+  const h = new Headers(init.headers);
+  h.forEach((value, key) => {
+    out[key.toLowerCase()] = value;
+  });
+  return out;
+}
+
+function makeMockRemoteFetch(
+  handler: (call: RecordedRpcCall, signal?: AbortSignal) => Response | Promise<Response>,
+  recorded: RecordedRpcCall[] = [],
+): { fetchImpl: typeof fetch; recorded: RecordedRpcCall[] } {
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    const call: RecordedRpcCall = {
+      url,
+      redirect: init?.redirect,
+      headers: normalizeHeaders(init),
+      body,
+    };
+    recorded.push(call);
+    return await handler(call, init?.signal ?? undefined);
+  };
+  return { fetchImpl, recorded };
+}
+
+function mcpJsonResponse(
+  id: unknown,
+  payload: { result?: unknown; error?: { code: number; message: string } },
+  headers: Record<string, string> = {},
+): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, ...payload }), {
+    status: 200,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function mcpSseResponse(frames: Array<Record<string, unknown>>, headers: Record<string, string> = {}): Response {
+  const bodyText = frames.map((frame) => `event: message\ndata: ${JSON.stringify(frame)}\n\n`).join("");
+  return new Response(bodyText, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8", ...headers },
+  });
+}
+
+test("proxy is disabled by default and initiates zero upstream connections", async () => {
+  const recorded: RecordedRpcCall[] = [];
+  const { fetchImpl } = makeMockRemoteFetch(() => {
+    throw new Error("upstream must not be contacted when disabled");
+  }, recorded);
+
+  const proxy = createGithubRemoteMcpProxy(
+    { GITHUB_TOKEN: SECRET_PAT },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl },
+  );
+  assert.equal(proxy, null);
+
+  const listRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    { env: { GITHUB_TOKEN: SECRET_PAT } },
+  );
+  assert.ok(listRes && !listRes.error);
+  const tools = (listRes.result as { tools: ToolDescriptor[] }).tools;
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    listGithubTools().map((t) => t.name),
+  );
+
+  const callRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pull_request_read", arguments: {} } },
+    { env: { GITHUB_TOKEN: SECRET_PAT } },
+  );
+  assert.equal(callRes?.error?.code, -32602);
+  assert.equal(recorded.length, 0);
+});
+
+test("endpoint trust validation accepts only official https://api.githubcopilot.com/mcp paths", () => {
+  assert.equal(validateTrustedGithubRemoteMcpUrl(undefined).error, null);
+  assert.equal(validateTrustedGithubRemoteMcpUrl(OFFICIAL_GITHUB_REMOTE_MCP_URL).error, null);
+  assert.equal(validateTrustedGithubRemoteMcpUrl("https://api.githubcopilot.com/mcp").error, null);
+
+  const readonlyUrl = validateTrustedGithubRemoteMcpUrl("https://api.githubcopilot.com/mcp/x/pull_requests/readonly");
+  assert.equal(readonlyUrl.error, null);
+  assert.equal(readonlyUrl.forcesReadOnly, true);
+
+  for (const untrusted of [
+    "http://api.githubcopilot.com/mcp/",
+    "https://evil.example/mcp/",
+    "https://api.githubcopilot.com.evil.example/mcp/",
+    "https://api.githubcopilot.com:8443/mcp/",
+    "https://api.githubcopilot.com/other",
+    "https://api.githubcopilot.com/mcp/%2e%2e/secret",
+    "https://user:pass@api.githubcopilot.com/mcp/",
+    "https://api.githubcopilot.com/mcp/?token=leak",
+    "not-a-url",
+  ]) {
+    const check = validateTrustedGithubRemoteMcpUrl(untrusted);
+    assert.ok(check.error, `expected untrusted URL to be rejected: ${untrusted}`);
+  }
+});
+
+test("credential resolution enforces GHES trust boundary, rejects implicit ghs_ reuse, and allows dedicated PAT", () => {
+  assert.equal(classifyGithubToken(SECRET_PAT), "fine_grained_pat");
+  assert.equal(classifyGithubToken("ghp_123"), "classic_pat");
+  assert.equal(classifyGithubToken("gho_123"), "oauth_token");
+  assert.equal(classifyGithubToken("ghu_123"), "app_user_token");
+  assert.equal(classifyGithubToken(SECRET_GHS), "app_installation_token");
+
+  // Missing token fails closed with configuration hint.
+  const missing = resolveGithubRemoteCredential({});
+  assert.equal(missing.token, null);
+  assert.match(missing.error ?? "", /GITHUB_REMOTE_MCP_TOKEN/);
+
+  // Fine-grained PAT in GITHUB_TOKEN is reused on default github.com.
+  const reused = resolveGithubRemoteCredential({ GITHUB_TOKEN: SECRET_PAT });
+  assert.equal(reused.error, null);
+  assert.equal(reused.token, SECRET_PAT);
+  assert.equal(reused.source, "github_token");
+
+  // GHES GITHUB_API_URL blocks implicit reuse of GITHUB_TOKEN to api.githubcopilot.com.
+  const ghesBlocked = resolveGithubRemoteCredential({
+    GITHUB_API_URL: "https://github.corp.example/api/v3",
+    GITHUB_TOKEN: SECRET_PAT,
+  });
+  assert.equal(ghesBlocked.token, null);
+  assert.match(ghesBlocked.error ?? "", /GITHUB_API_URL/);
+  assert.match(ghesBlocked.error ?? "", /GITHUB_REMOTE_MCP_TOKEN/);
+  assert.ok(!(ghesBlocked.error ?? "").includes(SECRET_PAT));
+
+  // Dedicated GITHUB_REMOTE_MCP_TOKEN works even with custom GITHUB_API_URL.
+  const ghesDedicated = resolveGithubRemoteCredential({
+    GITHUB_API_URL: "https://github.corp.example/api/v3",
+    GITHUB_TOKEN: "ghp_corp_token",
+    GITHUB_REMOTE_MCP_TOKEN: SECRET_PAT,
+  });
+  assert.equal(ghesDedicated.error, null);
+  assert.equal(ghesDedicated.token, SECRET_PAT);
+  assert.equal(ghesDedicated.source, "dedicated");
+
+  // App installation / Actions token (ghs_*) in GITHUB_TOKEN is not implicitly reused.
+  const ghsBlocked = resolveGithubRemoteCredential({ GITHUB_TOKEN: SECRET_GHS });
+  assert.equal(ghsBlocked.token, null);
+  assert.match(ghsBlocked.error ?? "", /ghs_\*/);
+  assert.match(ghsBlocked.error ?? "", /GITHUB_REMOTE_MCP_TOKEN/);
+  assert.ok(!(ghsBlocked.error ?? "").includes(SECRET_GHS));
+});
+
+test("mock upstream pagination, session reuse, SSE responses, and duplicate/native name collision", async () => {
+  const logs: string[] = [];
+  const { fetchImpl, recorded } = makeMockRemoteFetch((call) => {
+    assert.equal(call.url, OFFICIAL_GITHUB_REMOTE_MCP_URL);
+    assert.equal(call.redirect, "error");
+    assert.equal(call.headers.authorization, `Bearer ${SECRET_PAT}`);
+
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(
+        call.body.id,
+        { result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } } },
+        { "mcp-session-id": "sess-1" },
+      );
+    }
+    if (call.body.method === "notifications/initialized") {
+      assert.equal(call.headers["mcp-session-id"], "sess-1");
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      assert.equal(call.headers["mcp-session-id"], "sess-1");
+      const cursor = (call.body.params as Record<string, unknown> | undefined)?.cursor;
+      if (!cursor) {
+        // Page 1 via SSE with an interleaved notification + native collision.
+        return mcpSseResponse([
+          { jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } },
+          {
+            jsonrpc: "2.0",
+            id: call.body.id,
+            result: {
+              tools: [PULL_REQUEST_READ_TOOL, REMOTE_GET_PR_COLLISION_TOOL, REMOTE_MERGE_COLLISION_TOOL],
+              nextCursor: "page-2",
+            },
+          },
+        ]);
+      }
+      if (cursor === "page-2") {
+        // Page 2 repeats pull_request_read (must be deduplicated) and adds list_pull_requests.
+        return mcpJsonResponse(call.body.id, {
+          result: {
+            tools: [PULL_REQUEST_READ_TOOL, LIST_PULL_REQUESTS_TOOL],
+            nextCursor: "page-3",
+          },
+        });
+      }
+      if (cursor === "page-3") {
+        return mcpJsonResponse(call.body.id, {
+          result: {
+            tools: [CREATE_PULL_REQUEST_TOOL],
+          },
+        });
+      }
+    }
+    throw new Error(`unexpected call: ${JSON.stringify(call.body)}`);
+  });
+
+  const proxy = createGithubRemoteMcpProxy(
+    {
+      GITHUB_TOKEN: SECRET_PAT,
+      GITHUB_REMOTE_MCP_ENABLED: "true",
+      GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests",
+      GITHUB_REMOTE_MCP_READONLY: "false",
+    },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl, log: (m) => logs.push(m) },
+  );
+  assert.ok(proxy);
+
+  const api = createFakeApi([
+    { match: (url) => url.endsWith("/pulls/55"), respond: () => jsonResponse(pullRequest()) },
+  ]);
+
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { api, remoteProxy: proxy });
+  assert.ok(listRes && !listRes.error);
+  const tools = (listRes.result as { tools: ToolDescriptor[] }).tools;
+  const names = tools.map((t) => t.name);
+
+  // Native tools remain first and unmodified; colliding remote get_pull_request & merge_pull_request are skipped;
+  // duplicate pull_request_read from page 2 is not duplicated.
+  assert.deepEqual(names, [
+    "get_pull_request",
+    "add_comment",
+    "reply_to_review_comment",
+    "update_issue_state",
+    "merge_pull_request",
+    "pull_request_read",
+    "list_pull_requests",
+    "create_pull_request",
+  ]);
+  const nativeGetPr = tools.find((t) => t.name === "get_pull_request")!;
+  assert.equal(nativeGetPr.description, listGithubTools()[0].description);
+  const nativeMerge = tools.find((t) => t.name === "merge_pull_request")!;
+  assert.equal(nativeMerge.description, listGithubTools()[4].description);
+
+  // Calling colliding native get_pull_request uses local REST API, never upstream remote MCP.
+  const beforeCallCount = recorded.length;
+  const nativeCall = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_pull_request", arguments: { repo: REPO, number: 55 } } },
+    { api, remoteProxy: proxy },
+  );
+  assert.ok(nativeCall && !nativeCall.error);
+  assert.equal((nativeCall.result as CallToolResult).structuredContent?.number, 55);
+  assert.equal(recorded.length, beforeCallCount);
+
+  assert.ok(logs.some((line) => line.includes("collides with a native tool")));
+  assert.ok(logs.some((line) => line.includes("duplicate tool")));
+});
+
+test("cursor cycle in upstream tools/list aborts cleanly without blocking native tools", async () => {
+  const logs: string[] = [];
+  const { fetchImpl } = makeMockRemoteFetch((call) => {
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(call.body.id, { result: { protocolVersion: "2025-11-25" } });
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, {
+        result: { tools: [PULL_REQUEST_READ_TOOL], nextCursor: "loop-cursor" },
+      });
+    }
+    throw new Error("unexpected");
+  });
+
+  const proxy = createGithubRemoteMcpProxy(
+    { GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_ENABLED: "true", GITHUB_REMOTE_MCP_TOOLS: "pull_request_read" },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl, log: (m) => logs.push(m) },
+  );
+  assert.ok(proxy);
+
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { remoteProxy: proxy });
+  assert.ok(listRes && !listRes.error);
+  assert.deepEqual(
+    (listRes.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    listGithubTools().map((t) => t.name),
+  );
+  assert.ok(logs.some((line) => line.includes("cursor cycle")));
+});
+
+test("minimal pull_request_read config reads PR diff, blocks unauthorized writes, and preserves native writes & events", async () => {
+  const { fetchImpl, recorded } = makeMockRemoteFetch((call) => {
+    // Verify minimal config sends narrow upstream headers (read-only defaults to true).
+    assert.equal(call.headers["x-mcp-tools"], "pull_request_read");
+    assert.equal(call.headers["x-mcp-readonly"], "true");
+    assert.equal(call.headers["x-mcp-toolsets"], undefined);
+
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(call.body.id, { result: { protocolVersion: "2025-11-25" } });
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      // Simulate an upstream that ignores X-MCP-Tools & X-MCP-Readonly and returns extra/write tools.
+      return mcpJsonResponse(call.body.id, {
+        result: {
+          tools: [
+            PULL_REQUEST_READ_TOOL,
+            LIST_PULL_REQUESTS_TOOL,
+            CREATE_PULL_REQUEST_TOOL,
+            REMOTE_MERGE_COLLISION_TOOL,
+          ],
+        },
+      });
+    }
+    if (call.body.method === "tools/call") {
+      const params = call.body.params as { name: string; arguments: Record<string, unknown> };
+      assert.equal(params.name, "pull_request_read");
+      assert.deepEqual(params.arguments, {
+        method: "get_diff",
+        owner: "holon-run",
+        repo: "agentinbox",
+        pullNumber: 401,
+      });
+      return mcpJsonResponse(call.body.id, {
+        result: {
+          content: [{ type: "text", text: "diff --git a/plugins/github-mcp/src/server.ts b/plugins/github-mcp/src/server.ts\n+proxy" }],
+        },
+      });
+    }
+    throw new Error(`unexpected method: ${String(call.body.method)}`);
+  });
+
+  // Minimal configuration: only GITHUB_REMOTE_MCP_ENABLED + GITHUB_REMOTE_MCP_TOOLS=pull_request_read.
+  const proxy = createGithubRemoteMcpProxy(
+    {
+      GITHUB_TOKEN: SECRET_PAT,
+      GITHUB_REMOTE_MCP_ENABLED: "true",
+      GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
+    },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl },
+  );
+  assert.ok(proxy);
+
+  // 1. Unauthorized direct write call BEFORE tools/list is rejected locally with ZERO upstream calls.
+  const deniedWrite = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "create_pull_request", arguments: { owner: "holon-run", repo: "agentinbox", title: "x" } },
+    },
+    { remoteProxy: proxy },
+  );
+  assert.equal(deniedWrite?.error?.code, -32602);
+  assert.equal((deniedWrite?.error?.data as Record<string, unknown>)?.reason, "policy_denied");
+  assert.equal(recorded.length, 0);
+
+  // 2. Unauthorized unlisted read tool is also rejected locally with ZERO upstream calls.
+  const deniedOtherRead = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "list_pull_requests", arguments: { owner: "holon-run", repo: "agentinbox" } },
+    },
+    { remoteProxy: proxy },
+  );
+  assert.equal(deniedOtherRead?.error?.code, -32602);
+  assert.equal(recorded.length, 0);
+
+  // 3. tools/list locally filters out unlisted & write tools, exposing only native tools + pull_request_read.
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 3, method: "tools/list" }, { remoteProxy: proxy });
+  assert.ok(listRes && !listRes.error);
+  assert.deepEqual(
+    (listRes.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    [...listGithubTools().map((t) => t.name), "pull_request_read"],
+  );
+
+  // 4. Authorized pull_request_read call returns PR diff.
+  const diffRes = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "pull_request_read",
+        arguments: { method: "get_diff", owner: "holon-run", repo: "agentinbox", pullNumber: 401 },
+      },
+    },
+    { remoteProxy: proxy },
+  );
+  assert.ok(diffRes && !diffRes.error);
+  const diffResult = diffRes.result as CallToolResult;
+  assert.equal(diffResult.isError, undefined);
+  assert.match(diffResult.content[0].text, /^diff --git /);
+
+  // 5. GITHUB_REMOTE_MCP_READONLY applies ONLY to proxied remote tools: native add_comment still works.
+  let postedComment = false;
+  const api = createFakeApi([
+    {
+      match: (url, init) => url.includes("/issues/401/comments") && init?.method === "POST",
+      respond: () => {
+        postedComment = true;
+        return jsonResponse({ id: 99, html_url: "https://github.test/c99" }, 201);
+      },
+    },
+  ]);
+  const nativeWriteRes = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "add_comment", arguments: { repo: REPO, number: 401, body: "native write still works" } },
+    },
+    { api, remoteProxy: proxy },
+  );
+  assert.ok(nativeWriteRes && !nativeWriteRes.error);
+  assert.equal(postedComment, true);
+});
+
+test("local read-only policy fails closed when upstream ignores X-MCP-Readonly or omits readOnlyHint", async () => {
+  const toolCalls: string[] = [];
+  const { fetchImpl } = makeMockRemoteFetch((call) => {
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(call.body.id, { result: { protocolVersion: "2025-11-25" } });
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, {
+        result: {
+          tools: [
+            PULL_REQUEST_READ_TOOL,
+            CREATE_PULL_REQUEST_TOOL,
+            {
+              name: "unannotated_tool",
+              description: "Missing readOnlyHint must be rejected in read-only mode.",
+              inputSchema: { type: "object", properties: {} },
+            },
+            {
+              name: "contradictory_destructive_tool",
+              description: "Destructive hint overrides readOnlyHint.",
+              annotations: { readOnlyHint: true, destructiveHint: true },
+              inputSchema: { type: "object", properties: {} },
+            },
+            {
+              name: "excluded_read_tool",
+              description: "Explicitly excluded read tool.",
+              annotations: { readOnlyHint: true },
+              inputSchema: { type: "object", properties: {} },
+            },
+          ],
+        },
+      });
+    }
+    if (call.body.method === "tools/call") {
+      toolCalls.push(String((call.body.params as Record<string, unknown>).name));
+      return mcpJsonResponse(call.body.id, { result: { content: [{ type: "text", text: "ok" }] } });
+    }
+    throw new Error("unexpected");
+  });
+
+  const proxy = createGithubRemoteMcpProxy(
+    {
+      GITHUB_TOKEN: SECRET_PAT,
+      GITHUB_REMOTE_MCP_ENABLED: "true",
+      GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests",
+      GITHUB_REMOTE_MCP_EXCLUDE_TOOLS: "excluded_read_tool",
+      // GITHUB_REMOTE_MCP_READONLY omitted -> defaults to true.
+    },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl },
+  );
+  assert.ok(proxy);
+
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { remoteProxy: proxy });
+  assert.deepEqual(
+    (listRes?.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    [...listGithubTools().map((t) => t.name), "pull_request_read"],
+  );
+
+  for (const forbidden of [
+    "create_pull_request",
+    "unannotated_tool",
+    "contradictory_destructive_tool",
+    "excluded_read_tool",
+  ]) {
+    const res = await handleRpcMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: forbidden, arguments: {} } },
+      { remoteProxy: proxy },
+    );
+    assert.equal(res?.error?.code, -32602, `expected ${forbidden} to be rejected locally`);
+  }
+  assert.deepEqual(toolCalls, []);
+});
+
+test("upstream auth failure (401/403) redacts tokens in logs and tool errors and guides dedicated PAT config", async () => {
+  const logs: string[] = [];
+  const { fetchImpl } = makeMockRemoteFetch(() => {
+    return new Response(
+      JSON.stringify({ message: `Bad credentials for bearer ${SECRET_PAT}` }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+  });
+
+  const proxy = createGithubRemoteMcpProxy(
+    {
+      GITHUB_TOKEN: SECRET_PAT,
+      GITHUB_REMOTE_MCP_ENABLED: "true",
+      GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
+    },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl, log: (m) => logs.push(m) },
+  );
+  assert.ok(proxy);
+
+  // tools/list falls back to native tools without throwing or leaking token.
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { remoteProxy: proxy });
+  assert.ok(listRes && !listRes.error);
+  assert.deepEqual(
+    (listRes.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    listGithubTools().map((t) => t.name),
+  );
+  assert.ok(logs.length > 0);
+  assert.ok(!logs.join("\n").includes(SECRET_PAT));
+
+  // tools/call surfaces sanitized auth error with guidance and no secret leak.
+  const callRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pull_request_read", arguments: {} } },
+    { remoteProxy: proxy },
+  );
+  assert.ok(callRes && !callRes.error);
+  const result = callRes.result as CallToolResult;
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent?.kind, "auth_error");
+  assert.equal(result.structuredContent?.status, 401);
+  assert.match(result.content[0].text, /GITHUB_REMOTE_MCP_TOKEN/);
+  assert.ok(!JSON.stringify(result).includes(SECRET_PAT));
+});
+
+test("timeouts bound discovery and calls, and uncertain writes are never automatically replayed", async () => {
+  const logs: string[] = [];
+
+  // 1. Discovery timeout returns native tools quickly without hanging.
+  const hangingDiscoveryFetch: typeof fetch = (_input, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    });
+
+  const slowProxy = createRemoteMcpProxy({
+    providerName: "GitHub remote MCP",
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+    bearerToken: SECRET_PAT,
+    policy: { allowTools: new Set(["pull_request_read"]), readOnly: true },
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    clientInfo: { name: "agentinbox-github-mcp", version: "0.2.0" },
+    discoveryTimeoutMs: 60,
+    callTimeoutMs: 60,
+    fetchImpl: hangingDiscoveryFetch,
+    log: (m) => logs.push(m),
+  });
+
+  const start = Date.now();
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { remoteProxy: slowProxy });
+  assert.ok(Date.now() - start < 1000);
+  assert.deepEqual(
+    (listRes?.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    listGithubTools().map((t) => t.name),
+  );
+  assert.ok(logs.some((line) => line.includes("timed out")));
+
+  // 2. Write call timeout & 404 session-expired NEVER auto-replay (upstream sees exactly 1 call each).
+  let writeAttempts = 0;
+  let mode: "timeout" | "session_404" = "timeout";
+  const { fetchImpl: writeFetch } = makeMockRemoteFetch((call, signal) => {
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(
+        call.body.id,
+        { result: { protocolVersion: "2025-11-25" } },
+        { "mcp-session-id": "sess-write" },
+      );
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, { result: { tools: [CREATE_PULL_REQUEST_TOOL] } });
+    }
+    if (call.body.method === "tools/call") {
+      writeAttempts += 1;
+      if (mode === "session_404") {
+        return new Response("session expired", { status: 404 });
+      }
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    throw new Error("unexpected");
+  });
+
+  const writeProxy = createRemoteMcpProxy({
+    providerName: "GitHub remote MCP",
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+    bearerToken: SECRET_PAT,
+    policy: { allowTools: new Set(["create_pull_request"]), readOnly: false },
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    clientInfo: { name: "agentinbox-github-mcp", version: "0.2.0" },
+    discoveryTimeoutMs: 500,
+    callTimeoutMs: 60,
+    fetchImpl: writeFetch,
+  });
+
+  const timeoutWriteRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "t" } } },
+    { remoteProxy: writeProxy },
+  );
+  const timeoutWriteResult = timeoutWriteRes?.result as CallToolResult;
+  assert.equal(timeoutWriteResult.isError, true);
+  assert.equal(timeoutWriteResult.structuredContent?.outcome, "unknown");
+  assert.equal(timeoutWriteResult.structuredContent?.retried, false);
+  assert.equal(writeAttempts, 1);
+
+  mode = "session_404";
+  const expiredWriteRes = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "create_pull_request", arguments: { title: "t" } } },
+    { remoteProxy: writeProxy },
+  );
+  const expiredWriteResult = expiredWriteRes?.result as CallToolResult;
+  assert.equal(expiredWriteResult.isError, true);
+  assert.equal(expiredWriteResult.structuredContent?.outcome, "unknown");
+  assert.equal(expiredWriteResult.structuredContent?.retried, false);
+  assert.equal(writeAttempts, 2); // Exactly +1 attempt, zero automatic retry.
+});
+
+test("upstream outage does not block local events/poll or native tools over stdio", async () => {
+  const failingRemoteFetch: typeof fetch = async () => {
+    throw new Error("ECONNREFUSED");
+  };
+  const remoteProxy = createGithubRemoteMcpProxy(
+    {
+      GITHUB_TOKEN: SECRET_PAT,
+      GITHUB_REMOTE_MCP_ENABLED: "true",
+      GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
+    },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl: failingRemoteFetch },
+  );
+  assert.ok(remoteProxy);
+
+  const api = createFakeApi([
+    {
+      match: (url) => url.startsWith(`https://api.github.test/repos/${REPO}/events`),
+      respond: () =>
+        jsonResponse([
+          {
+            id: "1001",
+            type: "IssuesEvent",
+            actor: { login: "alice" },
+            created_at: "2026-12-26T12:00:00Z",
+            payload: { action: "opened", issue: { number: 7, title: "Hello" } },
+          },
+        ]),
+    },
+    { match: (url) => url.startsWith(`https://api.github.test/repos/${REPO}/pulls?`), respond: () => jsonResponse([]) },
+    { match: (url) => url.endsWith("/pulls/55"), respond: () => jsonResponse(pullRequest()) },
+  ]);
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const lines: JsonRpcResponse[] = [];
+  let pending = "";
+  output.on("data", (chunk: Buffer) => {
+    pending += chunk.toString("utf8");
+    for (;;) {
+      const idx = pending.indexOf("\n");
+      if (idx === -1) break;
+      lines.push(JSON.parse(pending.slice(0, idx)) as JsonRpcResponse);
+      pending = pending.slice(idx + 1);
+    }
+  });
+
+  const stdioDone = runStdio(input, output, { api, remoteProxy });
+
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+  input.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/poll",
+      params: { name: "github.repo.events", arguments: { repo: REPO }, cursor: null },
+    })}\n`,
+  );
+  input.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "get_pull_request", arguments: { repo: REPO, number: 55 } },
+    })}\n`,
+  );
+  input.end();
+  await stdioDone;
+
+  const byId = new Map(lines.map((r) => [r.id, r]));
+  // tools/list degraded cleanly to the 5 native tools.
+  assert.deepEqual(
+    (byId.get(1)?.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    listGithubTools().map((t) => t.name),
+  );
+  // Local events/poll succeeded with a valid cursor.
+  const pollResult = byId.get(2)?.result as EventsPollResult;
+  assert.equal(pollResult.resultType, "complete");
+  assert.ok(typeof pollResult.cursor === "string" && pollResult.cursor.length > 0);
+  // Native get_pull_request succeeded.
+  assert.equal((byId.get(3)?.result as CallToolResult).structuredContent?.number, 55);
+});
+
+test("reusable generic proxy supports stable custom name mapping and drops ambiguous collisions", async () => {
+  const { fetchImpl } = makeMockRemoteFetch((call) => {
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(call.body.id, { result: { protocolVersion: "2025-11-25" } });
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, {
+        result: {
+          tools: [
+            PULL_REQUEST_READ_TOOL,
+            { name: "alpha-tool", description: "a", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+            { name: "alpha_tool", description: "b", annotations: { readOnlyHint: true }, inputSchema: { type: "object" } },
+          ],
+        },
+      });
+    }
+    if (call.body.method === "tools/call") {
+      const params = call.body.params as { name: string; arguments: Record<string, unknown> };
+      assert.equal(params.name, "pull_request_read");
+      return mcpJsonResponse(call.body.id, {
+        result: { content: [{ type: "text", text: `secret=${SECRET_PAT}` }] },
+      });
+    }
+    throw new Error("unexpected");
+  });
+
+  const proxy = createRemoteMcpProxy({
+    providerName: "Generic MCP",
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+    bearerToken: SECRET_PAT,
+    policy: { readOnly: true },
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    mapToolName: (name) => `remote_${name.replaceAll("-", "_")}`,
+    unmapToolName: (exposed) => (exposed.startsWith("remote_") ? exposed.slice("remote_".length) : null),
+    clientInfo: { name: "test-client", version: "1.0.0" },
+    fetchImpl,
+  });
+
+  const tools = await proxy.listTools();
+  // alpha-tool and alpha_tool both mapped to remote_alpha_tool -> dropped as ambiguous.
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    ["remote_pull_request_read"],
+  );
+
+  // Forwarding translates exposed name back to upstream name and redacts secrets in result text.
+  const res = await proxy.callTool("remote_pull_request_read", { method: "get_diff" });
+  assert.equal(res.content[0].text, "secret=[redacted]");
+  assert.ok(!res.content[0].text.includes(SECRET_PAT));
+});
+
+test("built stdio server refuses untrusted GITHUB_REMOTE_MCP_URL with zero hits and preserves native behavior", async () => {
+  let untrustedHits = 0;
+  const untrustedServer: Server = createServer((_req: IncomingMessage, res: ServerResponse) => {
+    untrustedHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  untrustedServer.listen(0, "127.0.0.1");
+  await once(untrustedServer, "listening");
+  const addr = untrustedServer.address();
+  assert.ok(addr && typeof addr !== "string");
+
+  try {
+    const child = spawn(process.execPath, [SERVER_BIN], {
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_TOKEN: SECRET_PAT,
+        GITHUB_REMOTE_MCP_ENABLED: "true",
+        GITHUB_REMOTE_MCP_URL: `http://127.0.0.1:${addr.port}/mcp`,
+        GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+    child.stdin.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pull_request_read", arguments: {} } })}\n`,
+    );
+    child.stdin.end();
+
+    const [code] = await once(child, "exit");
+    assert.equal(code, 0);
+    assert.equal(untrustedHits, 0);
+    assert.ok(!stderr.includes(SECRET_PAT));
+    assert.match(stderr, /trusted official endpoint|https:\/\//i);
+
+    const responses = stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as JsonRpcResponse);
+    assert.equal(responses.length, 2);
+    assert.deepEqual(
+      (responses[0].result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+      listGithubTools().map((t) => t.name),
+    );
+    const callResult = responses[1].result as CallToolResult;
+    assert.equal(callResult.isError, true);
+    assert.equal(callResult.structuredContent?.kind, "config_error");
+    assert.ok(!JSON.stringify(callResult).includes(SECRET_PAT));
+  } finally {
+    untrustedServer.closeAllConnections();
+    await new Promise<void>((resolve) => untrustedServer.close(() => resolve()));
+  }
+});
+
+test("parseGithubRemoteMcpConfig validates headers and rejects invalid tool identifiers fail-closed", () => {
+  const valid = parseGithubRemoteMcpConfig({
+    GITHUB_TOKEN: SECRET_PAT,
+    GITHUB_REMOTE_MCP_ENABLED: "true",
+    GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests, repos",
+    GITHUB_REMOTE_MCP_TOOLS: "pull_request_read, get_file_contents",
+    GITHUB_REMOTE_MCP_EXCLUDE_TOOLS: "create_pull_request",
+  });
+  assert.equal(valid.configError, null);
+  assert.equal(valid.headers["x-mcp-toolsets"], "pull_requests,repos");
+  assert.equal(valid.headers["x-mcp-tools"], "pull_request_read,get_file_contents");
+  assert.equal(valid.headers["x-mcp-exclude-tools"], "create_pull_request");
+  assert.equal(valid.headers["x-mcp-readonly"], "true");
+
+  const injected = parseGithubRemoteMcpConfig({
+    GITHUB_TOKEN: SECRET_PAT,
+    GITHUB_REMOTE_MCP_ENABLED: "true",
+    GITHUB_REMOTE_MCP_TOOLS: "pull_request_read\r\nX-Injected: true",
+  });
+  assert.ok(injected.configError);
+  assert.match(injected.configError, /invalid identifier/);
+
+  // Official /readonly URL forces local readOnly=true even when GITHUB_REMOTE_MCP_READONLY=false.
+  const urlReadonly = parseGithubRemoteMcpConfig({
+    GITHUB_TOKEN: SECRET_PAT,
+    GITHUB_REMOTE_MCP_ENABLED: "true",
+    GITHUB_REMOTE_MCP_URL: "https://api.githubcopilot.com/mcp/x/pull_requests/readonly",
+    GITHUB_REMOTE_MCP_READONLY: "false",
+  });
+  assert.equal(urlReadonly.configError, null);
+  assert.equal(urlReadonly.policy.readOnly, true);
+  assert.equal(urlReadonly.headers["x-mcp-readonly"], "true");
+});
+
+test("read-only tool recovers once from expired 404 session over real HTTP Streamable MCP mock", async () => {
+  let sessionCounter = 0;
+  let activeSession = "";
+  let expiredOnce = false;
+  let readCallAttempts = 0;
+
+  const mockUpstream: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      assert.equal(req.headers.authorization, `Bearer ${SECRET_PAT}`);
+      assert.equal(req.headers["x-mcp-tools"], "pull_request_read");
+      assert.equal(req.headers["x-mcp-readonly"], "true");
+
+      if (body.method === "initialize") {
+        sessionCounter += 1;
+        activeSession = `http-sess-${sessionCounter}`;
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "mcp-session-id": activeSession,
+        });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } }));
+        return;
+      }
+      if (body.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "tools/list") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [PULL_REQUEST_READ_TOOL] } }));
+        return;
+      }
+      if (body.method === "tools/call") {
+        readCallAttempts += 1;
+        if (!expiredOnce && req.headers["mcp-session-id"] === "http-sess-1") {
+          expiredOnce = true;
+          res.writeHead(404, { "content-type": "text/plain" });
+          res.end("session not found");
+          return;
+        }
+        assert.equal(req.headers["mcp-session-id"], "http-sess-2");
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        res.write(": keepalive\n\n");
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: "diff --git a/README.md b/README.md\n+ok" }] },
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+      res.writeHead(400);
+      res.end();
+    });
+  });
+
+  mockUpstream.listen(0, "127.0.0.1");
+  await once(mockUpstream, "listening");
+  const addr = mockUpstream.address();
+  assert.ok(addr && typeof addr !== "string");
+
+  // Adapter verifies the proxy requests the real official URL and forwards to local mock HTTP server.
+  const routedFetch: typeof fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    assert.equal(url, OFFICIAL_GITHUB_REMOTE_MCP_URL);
+    return fetch(`http://127.0.0.1:${addr.port}/mcp`, init);
+  };
+
+  try {
+    const proxy = createGithubRemoteMcpProxy(
+      {
+        GITHUB_TOKEN: SECRET_PAT,
+        GITHUB_REMOTE_MCP_ENABLED: "true",
+        GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
+      },
+      { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl: routedFetch },
+    );
+    assert.ok(proxy);
+
+    const res = await handleRpcMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "pull_request_read",
+          arguments: { method: "get_diff", owner: "holon-run", repo: "agentinbox", pullNumber: 401 },
+        },
+      },
+      { remoteProxy: proxy },
+    );
+    assert.ok(res && !res.error);
+    const result = res.result as CallToolResult;
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /diff --git a\/README\.md/);
+    assert.equal(sessionCounter, 2);
+    assert.equal(readCallAttempts, 2);
+  } finally {
+    mockUpstream.closeAllConnections();
+    await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
+  }
+});
+
+test("toolset local predicate filters _meta.toolset while honoring explicit GITHUB_REMOTE_MCP_TOOLS union", async () => {
+  const { fetchImpl } = makeMockRemoteFetch((call) => {
+    if (call.body.method === "initialize") {
+      return mcpJsonResponse(call.body.id, { result: { protocolVersion: "2025-11-25" } });
+    }
+    if (call.body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (call.body.method === "tools/list") {
+      return mcpJsonResponse(call.body.id, {
+        result: {
+          tools: [
+            { ...PULL_REQUEST_READ_TOOL, _meta: { toolset: "pull_requests" } },
+            {
+              name: "get_file_contents",
+              description: "Read file contents.",
+              annotations: { readOnlyHint: true },
+              inputSchema: { type: "object" },
+              _meta: { toolset: "repos" },
+            },
+            {
+              name: "list_issues",
+              description: "List issues.",
+              annotations: { readOnlyHint: true },
+              inputSchema: { type: "object" },
+              _meta: { toolset: "issues" },
+            },
+          ],
+        },
+      });
+    }
+    throw new Error("unexpected");
+  });
+
+  const proxy = createGithubRemoteMcpProxy(
+    {
+      GITHUB_TOKEN: SECRET_PAT,
+      GITHUB_REMOTE_MCP_ENABLED: "true",
+      GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests",
+      GITHUB_REMOTE_MCP_TOOLS: "get_file_contents",
+    },
+    { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl },
+  );
+  assert.ok(proxy);
+
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { remoteProxy: proxy });
+  assert.deepEqual(
+    (listRes?.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+    [...listGithubTools().map((t) => t.name), "pull_request_read", "get_file_contents"],
+  );
+});

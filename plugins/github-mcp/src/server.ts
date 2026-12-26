@@ -38,7 +38,9 @@ import { CI_RUNS_DESCRIPTOR, pollCiRuns } from "./ci_runs";
 import { pollChecksSettled, PR_CHECKS_SETTLED_EVENT_NAME } from "./ci_settled";
 import { pollPrActivity, PR_ACTIVITY_EVENT_NAME } from "./pr_activity";
 import { pollRepoEvents, REPO_EVENTS_EVENT_NAME } from "./repo_events";
-import { callGithubTool, listGithubTools } from "./tools";
+import { callGithubTool, isNativeGithubTool, listGithubTools, NATIVE_GITHUB_TOOL_NAMES } from "./tools";
+import { createGithubRemoteMcpProxy } from "./remote_mcp";
+import type { RemoteMcpProxy } from "./remote_mcp_proxy";
 import { asRecord, asString } from "./shared";
 
 /** Diagnostics that must stay traceable without changing the event stream. */
@@ -251,6 +253,23 @@ export function listEventDescriptors(): EventsListResult {
 
 export interface ServerOptions {
   api?: GithubApi;
+  /**
+   * Optional remote MCP proxy override for tests or custom wiring.
+   * When omitted, derived from `env` (or `process.env`) and disabled by default.
+   */
+  remoteProxy?: RemoteMcpProxy | null;
+  env?: NodeJS.ProcessEnv;
+  log?: (message: string) => void;
+}
+
+function resolveRemoteProxy(options: ServerOptions): RemoteMcpProxy | null {
+  if (options.remoteProxy !== undefined) {
+    return options.remoteProxy;
+  }
+  return createGithubRemoteMcpProxy(options.env ?? process.env, {
+    reservedNames: NATIVE_GITHUB_TOOL_NAMES,
+    log: options.log ?? logPluginDiagnostic,
+  });
 }
 
 /** Dispatch one parsed JSON-RPC message; returns null for notifications. */
@@ -268,8 +287,9 @@ export async function handleRpcMessage(value: unknown, options: ServerOptions = 
     return null;
   }
   const api = options.api ?? new GithubApi();
+  const remoteProxy = resolveRemoteProxy(options);
   try {
-    const result = await dispatchMethod(request, api);
+    const result = await dispatchMethod(request, api, remoteProxy);
     return { jsonrpc: "2.0", id: request.id ?? null, result };
   } catch (error) {
     if (error instanceof PluginRpcError) {
@@ -315,7 +335,11 @@ export async function handleRpcMessage(value: unknown, options: ServerOptions = 
   }
 }
 
-async function dispatchMethod(request: JsonRpcRequest, api: GithubApi): Promise<unknown> {
+async function dispatchMethod(
+  request: JsonRpcRequest,
+  api: GithubApi,
+  remoteProxy: RemoteMcpProxy | null,
+): Promise<unknown> {
   traceRpcRequest(request);
   switch (request.method) {
     case "server/discover":
@@ -324,10 +348,16 @@ async function dispatchMethod(request: JsonRpcRequest, api: GithubApi): Promise<
       return initializeResult(asRecord(request.params).protocolVersion);
     case "ping":
       return {};
-    case "tools/list":
-      return { tools: listGithubTools() };
+    case "tools/list": {
+      const nativeTools = listGithubTools();
+      if (!remoteProxy) {
+        return { tools: nativeTools };
+      }
+      const remoteTools = await remoteProxy.listTools();
+      return { tools: [...nativeTools, ...remoteTools] };
+    }
     case "tools/call":
-      return dispatchToolsCall(request, api);
+      return dispatchToolsCall(request, api, remoteProxy);
     case "events/list":
       return listEventDescriptors();
     case "events/poll":
@@ -337,7 +367,11 @@ async function dispatchMethod(request: JsonRpcRequest, api: GithubApi): Promise<
   }
 }
 
-async function dispatchToolsCall(request: JsonRpcRequest, api: GithubApi): Promise<CallToolResult> {
+async function dispatchToolsCall(
+  request: JsonRpcRequest,
+  api: GithubApi,
+  remoteProxy: RemoteMcpProxy | null,
+): Promise<CallToolResult> {
   const params = asRecord(request.params);
   const name = asString(params.name);
   if (!name) {
@@ -347,7 +381,10 @@ async function dispatchToolsCall(request: JsonRpcRequest, api: GithubApi): Promi
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new PluginRpcError(JsonRpcError.InvalidParams, "tools/call params.arguments must be an object");
   }
-  return callGithubTool(api, name, args as Record<string, unknown>);
+  if (isNativeGithubTool(name) || !remoteProxy) {
+    return callGithubTool(api, name, args as Record<string, unknown>);
+  }
+  return remoteProxy.callTool(name, args as Record<string, unknown>);
 }
 
 async function dispatchEventsPoll(request: JsonRpcRequest, api: GithubApi): Promise<EventsPollResult> {
@@ -413,6 +450,11 @@ export async function runStdio(
   output: NodeJS.WritableStream,
   options: ServerOptions = {},
 ): Promise<void> {
+  const sharedOptions: ServerOptions = {
+    ...options,
+    api: options.api ?? new GithubApi(),
+    remoteProxy: resolveRemoteProxy(options),
+  };
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -431,7 +473,7 @@ export async function runStdio(
         });
         return;
       }
-      const response = await handleRpcMessage(value, options);
+      const response = await handleRpcMessage(value, sharedOptions);
       if (response) {
         writeResponse(output, response);
       }
@@ -464,8 +506,17 @@ function main(): void {
         "Runs a stdio MCP server (protocol 2026-07-28 + io.modelcontextprotocol/events).",
         "",
         "Environment:",
-        "  GITHUB_TOKEN / GH_TOKEN  GitHub token injected by the host (optional for public data).",
-        "  GITHUB_API_URL           Base URL override for GitHub Enterprise (default https://api.github.com).",
+        "  GITHUB_TOKEN / GH_TOKEN             GitHub token injected by the host (optional for public data).",
+        "  GITHUB_API_URL                      Base URL override for GitHub Enterprise (default https://api.github.com).",
+        "  GITHUB_REMOTE_MCP_ENABLED           Opt-in official remote MCP proxy (default false).",
+        "  GITHUB_REMOTE_MCP_TOKEN             Dedicated PAT for official remote MCP (falls back to GITHUB_TOKEN on github.com).",
+        "  GITHUB_REMOTE_MCP_URL               Trusted official endpoint override (https://api.githubcopilot.com/mcp/... only).",
+        "  GITHUB_REMOTE_MCP_TOOLSETS          Comma-separated remote MCP toolsets (forwarded via X-MCP-Toolsets).",
+        "  GITHUB_REMOTE_MCP_TOOLS             Comma-separated remote MCP tool names (forwarded + locally enforced).",
+        "  GITHUB_REMOTE_MCP_EXCLUDE_TOOLS     Comma-separated remote MCP tool names to exclude.",
+        "  GITHUB_REMOTE_MCP_READONLY          Restrict proxied remote tools to read-only (default true; native tools unaffected).",
+        "  GITHUB_REMOTE_MCP_DISCOVERY_TIMEOUT_MS  Discovery timeout in ms (default 5000).",
+        "  GITHUB_REMOTE_MCP_CALL_TIMEOUT_MS       Remote tool call timeout in ms (default 15000).",
         "",
       ].join("\n"),
     );

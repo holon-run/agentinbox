@@ -132,11 +132,19 @@ export interface EventsPollResult {
   nextPollMs: number;
 }
 
+export interface ToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface ToolDescriptor {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  annotations?: { readOnlyHint: boolean };
+  annotations?: ToolAnnotations;
 }
 
 export interface ToolsListResult {
