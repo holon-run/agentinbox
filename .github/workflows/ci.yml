@@ -38,6 +38,6 @@ jobs:
       - name: Install only the selected workspace
         run: npm ci --workspace "plugins/$PLUGIN-mcp" --include-workspace-root=false --ignore-scripts
       - name: Test the standalone plugin
-        run: npm test --workspace "plugins/$PLUGIN-mcp"
+        run: node scripts/run_plugin_tests.mjs "$PLUGIN"
       - name: Pack and smoke the standalone plugin
         run: bash scripts/pack_mcp_plugin.sh "$PLUGIN" "$RUNNER_TEMP/plugin-pack"

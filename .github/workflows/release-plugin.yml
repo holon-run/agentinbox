@@ -85,8 +85,8 @@ jobs:
 
       - name: Run plugin unit tests
         env:
-          WORKSPACE: ${{ steps.release.outputs.workspace }}
-        run: npm test --workspace "$WORKSPACE"
+          PLUGIN: ${{ steps.release.outputs.plugin }}
+        run: node scripts/run_plugin_tests.mjs "$PLUGIN"
 
       - name: Build, pack, and smoke the npm release tarball
         env:
@@ -149,7 +149,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
+          node-version: '26.15.1'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
