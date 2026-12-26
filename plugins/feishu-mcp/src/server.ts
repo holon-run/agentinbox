@@ -26,6 +26,7 @@ import {
   type VerifiedAppIdentity,
 } from "./feishu";
 import { callQuery, queryTools } from "./queries";
+import { createOapiExtension, FeishuOapiError, type FeishuOapiOptions, type OapiCaller } from "./oapi";
 import { callOutbound, outboundTools } from "./tools";
 import {
   DirectFrameDispatcher,
@@ -44,11 +45,18 @@ const serverInfo = { name: "agentinbox-feishu-mcp", version: "0.2.0" };
 // Modern discovery carries server identity in `_meta`; `initialize` keeps the top-level field.
 const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
 
-export type FeishuPluginClient = AppIdentityApi & Outbound & LiveFeed & MessageApi;
+export type FeishuPluginClient = AppIdentityApi & Outbound & LiveFeed & MessageApi & Partial<OapiCaller>;
+
+const RESERVED_TOOL_NAMES = new Set<string>([
+  ...outboundTools.map((tool) => tool.name),
+  ...queryTools.map((tool) => tool.name),
+]);
 
 export interface ServerRuntimeOptions {
   dispatcher?: FrameDispatcher;
   onStreamFrame?: (frame: RecordValue) => void;
+  env?: NodeJS.ProcessEnv;
+  oapiOptions?: FeishuOapiOptions;
 }
 
 export interface RunStdioOptions {
@@ -56,6 +64,8 @@ export interface RunStdioOptions {
   attachmentRoot?: string;
   eventOptions?: FeishuEventsOptions;
   writerOptions?: Omit<FairStdioWriterOptions, "onFailure">;
+  env?: NodeJS.ProcessEnv;
+  oapiOptions?: FeishuOapiOptions;
 }
 
 function errorText(error: unknown): string {
@@ -193,6 +203,8 @@ export function createServer(
   runtimeOptions: ServerRuntimeOptions = {},
 ) {
   const dispatcher = runtimeOptions.dispatcher ?? new DirectFrameDispatcher(runtimeOptions.onStreamFrame);
+  const env = runtimeOptions.env ?? process.env;
+  const oapi = createOapiExtension(env, RESERVED_TOOL_NAMES, runtimeOptions.oapiOptions);
   const openingStreams = new Map<string, { cancelled: boolean }>();
   let client: FeishuPluginClient | undefined;
   let events: FeishuEvents | undefined;
@@ -202,6 +214,20 @@ export function createServer(
   let streamsClosed = false;
   let serverClosed = false;
   const api = () => (client ??= createClient());
+  const oapiApi = (): OapiCaller => {
+    const instance = api();
+    if (
+      typeof instance.callOapi !== "function" ||
+      typeof instance.hasTenantAuth !== "function" ||
+      typeof instance.hasUserAuth !== "function"
+    ) {
+      throw new FeishuOapiError(
+        "Configured Feishu client does not support OAPI office tool requests.",
+        "upstream_unavailable",
+      );
+    }
+    return instance as OapiCaller;
+  };
 
   function abortPendingIdentityVerification(): void {
     if (!verifyingAbort) return;
@@ -376,16 +402,28 @@ export function createServer(
           }
         }
         case "tools/list":
-          return ok({ tools: [...outboundTools, ...queryTools] });
+          return ok({ tools: [...outboundTools, ...queryTools, ...oapi.list()] });
         case "tools/call":
           try {
             const args = record(params?.arguments);
             if (!args || typeof params?.name !== "string") throw new InvalidParams("tools/call requires name and arguments.");
-            const result = queryTools.some((tool) => tool.name === params.name)
-              ? await callQuery(params.name, args, api(), attachmentRoot)
-              : await callOutbound(params.name, args, api(), attachmentRoot);
+            let result: RecordValue;
+            if (queryTools.some((tool) => tool.name === params.name)) {
+              result = await callQuery(params.name, args, api(), attachmentRoot);
+            } else if (outboundTools.some((tool) => tool.name === params.name)) {
+              result = await callOutbound(params.name, args, api(), attachmentRoot);
+            } else {
+              result = await oapi.call(params.name, args, oapiApi);
+            }
             return ok({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
           } catch (error) {
+            if (error instanceof FeishuOapiError) {
+              return ok({
+                isError: true,
+                content: [{ type: "text", text: error.message }],
+                structuredContent: error.toStructuredError(),
+              });
+            }
             return ok({ isError: true, content: [{ type: "text", text: errorText(error) }] });
           }
         default:
@@ -437,10 +475,10 @@ export async function runStdio(
   });
 
   server = createServer(
-    options.createClient ?? (() => new FeishuClient()),
-    options.attachmentRoot ?? process.env.FEISHU_ATTACHMENT_DIR,
+    options.createClient ?? (() => new FeishuClient(options.env ?? process.env)),
+    options.attachmentRoot ?? (options.env ?? process.env).FEISHU_ATTACHMENT_DIR,
     options.eventOptions ?? {},
-    { dispatcher: writer },
+    { dispatcher: writer, env: options.env ?? process.env, oapiOptions: options.oapiOptions },
   );
 
   const pending = new Set<Promise<void>>();

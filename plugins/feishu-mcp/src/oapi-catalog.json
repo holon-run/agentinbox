@@ -1,0 +1,427 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "schema_format_source": "https://github.com/larksuite/cli",
+    "schema_format_version": "v1.0.102",
+    "schema_format_license": "MIT",
+    "oapi_spec_sources": [
+      {
+        "package": "@larksuiteoapi/node-sdk",
+        "version": "1.77.0",
+        "license": "MIT"
+      },
+      {
+        "repository": "https://github.com/larksuite/lark-openapi-mcp",
+        "version": "v0.5.1",
+        "license": "MIT"
+      }
+    ]
+  },
+  "services": [
+    {
+      "name": "docx",
+      "version": "v1",
+      "title": "Docx",
+      "description": "Feishu/Lark cloud document (docx) read-only metadata and content APIs.",
+      "servicePath": "/open-apis/docx/v1",
+      "resources": {
+        "document": {
+          "methods": {
+            "get": {
+              "id": "docx.v1.document.get",
+              "path": "documents/:document_id",
+              "httpMethod": "GET",
+              "description": "Get basic metadata (title, revision ID, display settings) for a Feishu docx document.",
+              "risk": "read",
+              "docUrl": "https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document/get",
+              "danger": false,
+              "scopes": ["docx:document:readonly", "docx:document"],
+              "requiredScopes": ["docx:document:readonly"],
+              "accessTokens": ["tenant", "user"],
+              "parameters": {
+                "document_id": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier (token) of the docx document."
+                }
+              }
+            },
+            "raw_content": {
+              "id": "docx.v1.document.raw_content",
+              "path": "documents/:document_id/raw_content",
+              "httpMethod": "GET",
+              "description": "Read the plain text content of a Feishu docx document.",
+              "risk": "read",
+              "docUrl": "https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document/raw_content",
+              "danger": false,
+              "scopes": ["docx:document:readonly", "docx:document"],
+              "requiredScopes": ["docx:document:readonly"],
+              "accessTokens": ["tenant", "user"],
+              "parameters": {
+                "document_id": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier (token) of the docx document."
+                },
+                "lang": {
+                  "type": "integer",
+                  "location": "query",
+                  "required": false,
+                  "description": "Language for @user mentions: 0 (Chinese, default), 1 (English), or 2 (Japanese).",
+                  "enum": [0, 1, 2]
+                }
+              }
+            }
+          },
+          "resources": {
+            "blocks": {
+              "methods": {
+                "list": {
+                  "id": "docx.v1.document.blocks.list",
+                  "path": "documents/:document_id/blocks",
+                  "httpMethod": "GET",
+                  "description": "List paginated structured blocks of a Feishu docx document.",
+                  "risk": "read",
+                  "docUrl": "https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document-block/list",
+                  "danger": false,
+                  "scopes": ["docx:document:readonly", "docx:document"],
+                  "requiredScopes": ["docx:document:readonly"],
+                  "accessTokens": ["tenant", "user"],
+                  "parameters": {
+                    "document_id": {
+                      "type": "string",
+                      "location": "path",
+                      "required": true,
+                      "description": "Unique identifier (token) of the docx document."
+                    },
+                    "page_size": {
+                      "type": "integer",
+                      "location": "query",
+                      "required": false,
+                      "description": "Number of blocks per page (1-500, default 500).",
+                      "min": "1",
+                      "max": "500"
+                    },
+                    "page_token": {
+                      "type": "string",
+                      "location": "query",
+                      "required": false,
+                      "description": "Pagination cursor returned by a previous call."
+                    },
+                    "document_revision_id": {
+                      "type": "integer",
+                      "location": "query",
+                      "required": false,
+                      "description": "Document revision ID (-1 for the latest revision).",
+                      "min": "-1"
+                    },
+                    "user_id_type": {
+                      "type": "string",
+                      "location": "query",
+                      "required": false,
+                      "description": "User ID type used in responses.",
+                      "enum": ["open_id", "union_id", "user_id"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "bitable",
+      "version": "v1",
+      "title": "Bitable",
+      "description": "Feishu/Lark Bitable (Base) read-only table, field, and record query APIs.",
+      "servicePath": "/open-apis/bitable/v1",
+      "resources": {
+        "tables": {
+          "methods": {
+            "list": {
+              "id": "bitable.v1.appTable.list",
+              "path": "apps/:app_token/tables",
+              "httpMethod": "GET",
+              "description": "List all data tables in a Feishu Bitable app.",
+              "risk": "read",
+              "docUrl": "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/bitable-v1/app-table/list",
+              "danger": false,
+              "scopes": ["bitable:app:readonly", "bitable:app", "base:table:read"],
+              "requiredScopes": ["bitable:app:readonly"],
+              "accessTokens": ["tenant", "user"],
+              "parameters": {
+                "app_token": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier (token) of the Bitable app."
+                },
+                "page_size": {
+                  "type": "integer",
+                  "location": "query",
+                  "required": false,
+                  "description": "Number of tables per page (1-100, default 20).",
+                  "min": "1",
+                  "max": "100"
+                },
+                "page_token": {
+                  "type": "string",
+                  "location": "query",
+                  "required": false,
+                  "description": "Pagination cursor returned by a previous call."
+                }
+              }
+            }
+          }
+        },
+        "fields": {
+          "methods": {
+            "list": {
+              "id": "bitable.v1.appTableField.list",
+              "path": "apps/:app_token/tables/:table_id/fields",
+              "httpMethod": "GET",
+              "description": "List all fields (columns) of a Feishu Bitable table.",
+              "risk": "read",
+              "docUrl": "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/bitable-v1/app-table-field/list",
+              "danger": false,
+              "scopes": ["bitable:app:readonly", "bitable:app", "base:field:read"],
+              "requiredScopes": ["bitable:app:readonly"],
+              "accessTokens": ["tenant", "user"],
+              "parameters": {
+                "app_token": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier (token) of the Bitable app."
+                },
+                "table_id": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier of the Bitable table."
+                },
+                "view_id": {
+                  "type": "string",
+                  "location": "query",
+                  "required": false,
+                  "description": "Optional view ID to scope returned fields."
+                },
+                "text_field_as_array": {
+                  "type": "boolean",
+                  "location": "query",
+                  "required": false,
+                  "description": "Whether to return text field metadata in array format."
+                },
+                "page_size": {
+                  "type": "integer",
+                  "location": "query",
+                  "required": false,
+                  "description": "Number of fields per page (1-100, default 20).",
+                  "min": "1",
+                  "max": "100"
+                },
+                "page_token": {
+                  "type": "string",
+                  "location": "query",
+                  "required": false,
+                  "description": "Pagination cursor returned by a previous call."
+                }
+              }
+            }
+          }
+        },
+        "records": {
+          "methods": {
+            "search": {
+              "id": "bitable.v1.appTableRecord.search",
+              "path": "apps/:app_token/tables/:table_id/records/search",
+              "httpMethod": "POST",
+              "description": "Query records in a Feishu Bitable table with optional view, field projection, sorting, filter, and pagination.",
+              "risk": "read",
+              "docUrl": "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/bitable-v1/app-table-record/search",
+              "danger": false,
+              "scopes": ["bitable:app:readonly", "bitable:app", "base:record:read"],
+              "requiredScopes": ["bitable:app:readonly"],
+              "accessTokens": ["tenant", "user"],
+              "parameters": {
+                "app_token": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier (token) of the Bitable app."
+                },
+                "table_id": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier of the Bitable table."
+                },
+                "user_id_type": {
+                  "type": "string",
+                  "location": "query",
+                  "required": false,
+                  "description": "User ID type used in responses.",
+                  "enum": ["open_id", "union_id", "user_id"]
+                },
+                "page_token": {
+                  "type": "string",
+                  "location": "query",
+                  "required": false,
+                  "description": "Pagination cursor returned by a previous call."
+                },
+                "page_size": {
+                  "type": "integer",
+                  "location": "query",
+                  "required": false,
+                  "description": "Maximum number of records per page (1-500, default 20).",
+                  "min": "1",
+                  "max": "500"
+                }
+              },
+              "requestBody": {
+                "view_id": {
+                  "type": "string",
+                  "required": false,
+                  "description": "Optional view ID to filter/order records by view."
+                },
+                "field_names": {
+                  "type": "array",
+                  "required": false,
+                  "description": "Optional list of field names to include in returned records.",
+                  "itemType": "string"
+                },
+                "sort": {
+                  "type": "array",
+                  "required": false,
+                  "description": "Optional sort specifications.",
+                  "properties": {
+                    "field_name": {
+                      "type": "string",
+                      "required": false,
+                      "description": "Field name to sort by."
+                    },
+                    "desc": {
+                      "type": "boolean",
+                      "required": false,
+                      "description": "Whether to sort descending."
+                    }
+                  }
+                },
+                "filter": {
+                  "type": "object",
+                  "required": false,
+                  "description": "Structured record filter expression.",
+                  "properties": {
+                    "conjunction": {
+                      "type": "string",
+                      "required": false,
+                      "description": "Logical conjunction across conditions.",
+                      "enum": ["and", "or"]
+                    },
+                    "conditions": {
+                      "type": "array",
+                      "required": false,
+                      "description": "Filter conditions.",
+                      "properties": {
+                        "field_name": {
+                          "type": "string",
+                          "required": true,
+                          "description": "Target field name."
+                        },
+                        "operator": {
+                          "type": "string",
+                          "required": true,
+                          "description": "Comparison operator.",
+                          "enum": [
+                            "is",
+                            "isNot",
+                            "contains",
+                            "doesNotContain",
+                            "isEmpty",
+                            "isNotEmpty",
+                            "isGreater",
+                            "isGreaterEqual",
+                            "isLess",
+                            "isLessEqual",
+                            "like",
+                            "in"
+                          ]
+                        },
+                        "value": {
+                          "type": "array",
+                          "required": false,
+                          "description": "Comparison values (array of strings).",
+                          "itemType": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                "automatic_fields": {
+                  "type": "boolean",
+                  "required": false,
+                  "description": "Whether to include automatic creator/modifier metadata fields."
+                }
+              }
+            },
+            "batch_get": {
+              "id": "bitable.v1.appTableRecord.batch_get",
+              "path": "apps/:app_token/tables/:table_id/records/batch_get",
+              "httpMethod": "POST",
+              "description": "Batch-fetch up to 100 records by record ID from a Feishu Bitable table.",
+              "risk": "read",
+              "docUrl": "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/bitable-v1/app-table-record/batch_get",
+              "danger": false,
+              "scopes": ["bitable:app:readonly", "bitable:app", "base:record:read"],
+              "requiredScopes": ["bitable:app:readonly"],
+              "accessTokens": ["tenant", "user"],
+              "parameters": {
+                "app_token": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier (token) of the Bitable app."
+                },
+                "table_id": {
+                  "type": "string",
+                  "location": "path",
+                  "required": true,
+                  "description": "Unique identifier of the Bitable table."
+                }
+              },
+              "requestBody": {
+                "record_ids": {
+                  "type": "array",
+                  "required": true,
+                  "description": "Record IDs to fetch (1-100 items).",
+                  "itemType": "string",
+                  "min": "1",
+                  "max": "100"
+                },
+                "user_id_type": {
+                  "type": "string",
+                  "required": false,
+                  "description": "User ID type used in responses.",
+                  "enum": ["open_id", "union_id", "user_id"]
+                },
+                "with_shared_url": {
+                  "type": "boolean",
+                  "required": false,
+                  "description": "Whether to return shareable record links."
+                },
+                "automatic_fields": {
+                  "type": "boolean",
+                  "required": false,
+                  "description": "Whether to include automatic creator/modifier metadata fields."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -12,6 +12,11 @@ Inject secrets via the MCP host's environment configuration; never put them in t
 | --- | --- |
 | `FEISHU_APP_ID` + `FEISHU_APP_SECRET` | Required for live push events; also authenticates tools with an SDK-managed tenant token. In Holon, map these environment keys to the credential fields `{{app_id}}` and `{{app_secret}}`. |
 | `FEISHU_TENANT_ACCESS_TOKEN` | Alternative for tools only, not for WebSocket events. Set either this token or the app pair. Replace the injected token when it expires. |
+| `FEISHU_USER_ACCESS_TOKEN` | Optional host-injected user OAuth token (`user_access_token`) for optional OAPI office tools that run as a user. Never pass tokens in tool arguments. |
+| `FEISHU_OAPI_MODULES` | Optional comma-separated list of reviewed OAPI office modules to enable (default empty/off). Currently supported: `docx`, `bitable`. Wildcards are ignored. |
+| `FEISHU_OAPI_TOOLS` | Optional comma-separated list of individual reviewed OAPI office tool names to enable (default empty/off), e.g. `docx_document_raw_content,bitable_records_search`. |
+| `FEISHU_OAPI_IDENTITY` | Optional OAPI identity mode: `auto` (default, prefers app `tenant` identity and permits explicit `identity: "user"` when `FEISHU_USER_ACCESS_TOKEN` is set), `tenant`, or `user`. Never silently switches identities. |
+| `FEISHU_OAPI_METADATA_FILE` | Optional path to an override OAPI metadata catalog JSON file. Every method is still verified against `src/oapi-pins.json`; unreadable or drifting metadata fails closed without affecting message subscriptions or handwritten tools. |
 | `FEISHU_API_BASE` | Defaults to `https://open.feishu.cn/open-apis`. For Lark, use `https://open.larksuite.com/open-apis`. |
 | `FEISHU_ATTACHMENT_DIR` | Existing absolute host-controlled directory. Required to upload local files or save attachments. Set it to a dedicated directory not writable by untrusted processes. |
 | `FEISHU_LIVE_BUFFER_CAPACITY` | Optional in-process live ring buffer size (default `512`, range `1`–`10000`) for active-epoch resume catch-up. |
@@ -117,6 +122,88 @@ Use the event's `data.messageId` as `replyToMessageId` to reply to the original 
 
 All four tools use the configured bot identity. Group discovery requires access to the bot's joined groups; history access is a separate permission. A failed lookup is not an empty result. No tool joins groups, requests additional permissions or falls back to a user identity.
 
+## Optional OAPI Office Tools (Default Off)
+
+The plugin includes an optional, default-off office tool extension driven by pinned Feishu OpenAPI metadata (`src/oapi-catalog.json` + SHA-256 contract pins in `src/oapi-pins.json`). No `lark-cli` installation is required at runtime.
+
+### Metadata provenance, pinning, and boundaries
+
+- **Schema format**: Derived from Feishu's official [`larksuite/cli`](https://github.com/larksuite/cli) (`v1.0.102`, MIT License) OAPI catalog structure (`Service / Resource / Method / Field`, `accessTokens`, `requiredScopes`) and `schema` parameter projection.
+- **Batch 1 OpenAPI specs**: `docx` v1 and `bitable` v1 endpoints, parameters, token types, and scopes were verified against `@larksuiteoapi/node-sdk` (`v1.77.0`, MIT License) and [`larksuite/lark-openapi-mcp`](https://github.com/larksuite/lark-openapi-mcp) (`v0.5.1`, MIT License). (`larksuite/cli@v1.0.102` ships 15 catalog shards such as `calendar`, `task`, `wiki`, and `drive`, while implementing `docs` and `base` via shortcut endpoints; future batches can import reviewed shards directly into the same schema format.)
+- **Fail-closed review gate**: Every compiled tool hashes its module, tool name, method ID, HTTP method, `/open-apis/...` path template, parameters, body schema, `accessTokens`, `requiredScopes`, and description against `src/oapi-pins.json`. Unreviewed or changed interfaces are dropped automatically. Tool arguments cannot specify arbitrary URLs, hosts, or path traversals.
+- **No shadowing**: Existing handwritten tools (`send_text`, `list_chats`, etc.) and `events/stream` push connections are preserved and can never be overwritten by OAPI metadata. If metadata is unavailable or an office API rejects a call, message subscriptions and replies continue working normally.
+
+### Enablement and available Batch 1 tools
+
+Leave `FEISHU_OAPI_MODULES` and `FEISHU_OAPI_TOOLS` unset to keep office tools completely disabled. Enable explicitly by module (`FEISHU_OAPI_MODULES=docx,bitable`) or by individual tool name (`FEISHU_OAPI_TOOLS=docx_document_raw_content,bitable_records_search`). Wildcards (`*`, `docx_*`) are rejected. Unauthorized tools cannot bypass `tools/list` via direct `tools/call`.
+
+| Module | Tool | Feishu OpenAPI | Identity | Minimum scope |
+| --- | --- | --- | --- | --- |
+| `docx` | `docx_document_get` | `GET /open-apis/docx/v1/documents/:document_id` | `tenant` \| `user` | `docx:document:readonly` |
+| `docx` | `docx_document_raw_content` | `GET /open-apis/docx/v1/documents/:document_id/raw_content` | `tenant` \| `user` | `docx:document:readonly` |
+| `docx` | `docx_document_blocks_list` | `GET /open-apis/docx/v1/documents/:document_id/blocks` | `tenant` \| `user` | `docx:document:readonly` |
+| `bitable` | `bitable_tables_list` | `GET /open-apis/bitable/v1/apps/:app_token/tables` | `tenant` \| `user` | `bitable:app:readonly` |
+| `bitable` | `bitable_fields_list` | `GET /open-apis/bitable/v1/apps/:app_token/tables/:table_id/fields` | `tenant` \| `user` | `bitable:app:readonly` |
+| `bitable` | `bitable_records_search` | `POST /open-apis/bitable/v1/apps/:app_token/tables/:table_id/records/search` | `tenant` \| `user` | `bitable:app:readonly` |
+| `bitable` | `bitable_records_batch_get` | `POST /open-apis/bitable/v1/apps/:app_token/tables/:table_id/records/batch_get` | `tenant` \| `user` | `bitable:app:readonly` |
+
+### Identity separation and error classification
+
+- **App identity first**: Dual-identity tools reuse the configured app credentials (`FEISHU_APP_ID` + `FEISHU_APP_SECRET`, or `FEISHU_TENANT_ACCESS_TOKEN`) by default. Pass `"identity": "user"` (or set `FEISHU_OAPI_IDENTITY=user`) to use `FEISHU_USER_ACCESS_TOKEN`.
+- **No silent fallback**: Operations restricted to `user` identity are omitted from `tools/list` when `FEISHU_USER_ACCESS_TOKEN` is unset and fail closed with `identity_mismatch` if invoked directly. Requesting an unsupported or unconfigured identity never silently switches between `tenant` and `user`.
+- **Sanitized error categories**: OAPI failures return `isError: true` with a sanitized message and `structuredContent.error.category` distinguishing `missing_permission` (missing API scope, with required scope names), `resource_not_shared` (document or Bitable not shared with the app/bot or user), `credential_invalid` (invalid/expired app or user token), and `identity_mismatch`. Raw upstream error messages and configured secrets are never echoed.
+
+### Read-only Example 1: Read a Feishu Docx document
+
+1. **Minimum app permission**: In Feishu Open Platform -> App -> **Permissions & Scopes**, enable `docx:document:readonly` (tenant scope for app identity, or user scope if using user OAuth) and publish the app version.
+2. **Share the resource**: Open the target Feishu document -> click **Share** (or `...` -> **Add Document Applications**) -> add your Feishu app/bot with at least **Can view** permission (or ensure the app/bot is in a chat that has read permission on the document).
+3. **Enable and call**: Start the plugin with `FEISHU_OAPI_MODULES=docx` (or `FEISHU_OAPI_TOOLS=docx_document_raw_content`) alongside your existing `FEISHU_APP_ID` / `FEISHU_APP_SECRET`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "method": "tools/call",
+  "params": {
+    "name": "docx_document_raw_content",
+    "arguments": {
+      "path": { "document_id": "doxcnExample123" },
+      "query": { "lang": 0 }
+    }
+  }
+}
+```
+
+### Read-only Example 2: Query Feishu Bitable records
+
+1. **Minimum app permission**: In Feishu Open Platform -> App -> **Permissions & Scopes**, enable `bitable:app:readonly` (or granular `base:table:read` + `base:record:read`) and publish the app version.
+2. **Share the resource**: Open the target Bitable -> click **`...`** -> **More** -> **Add Document Applications** -> add your Feishu app/bot with **Can view** (read) permission. Obtain `app_token` from the Bitable URL (`/base/<app_token>`) and discover `table_id` with `bitable_tables_list` if needed.
+3. **Enable and call**: Start the plugin with `FEISHU_OAPI_MODULES=bitable` (or `FEISHU_OAPI_TOOLS=bitable_tables_list,bitable_records_search`):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "tools/call",
+  "params": {
+    "name": "bitable_records_search",
+    "arguments": {
+      "path": { "app_token": "bascnExample123", "table_id": "tblExample123" },
+      "query": { "page_size": 20 },
+      "body": {
+        "field_names": ["Task", "Status"],
+        "filter": {
+          "conjunction": "and",
+          "conditions": [
+            { "field_name": "Status", "operator": "is", "value": ["Ready"] }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
 ## Verification
 
 Run the offline build, unit/SDK/built-stdio test suite, and standalone tarball pack + smoke check without production credentials:
@@ -134,3 +221,5 @@ The built-process stdio suite (`test/push_stdio.test.ts`), unit suite (`test/ser
 - Subscription routing across A (`oc_X`), B (default bot mentions), and C (`["oc_X", "oc_Y"]`): 3 deliveries for a bot-mention message in `oc_X` (deduplicated once on duplicate `event_id`), 1 delivery (C only) for a plain message in `oc_Y`, 0 deliveries for `oc_Z`, idempotent cancellation, and last-stream WebSocket closure.
 - Multi-Bot isolation with 2 Bot processes and 5 streams (3 + 2) -> 2 upstream WebSockets (`1 + 1`), independent delivery of identical `event_id`s across Bots, and `INVALID_CURSOR` / `subscription` rejection on cross-Bot, cross-filter, and cross-event cursor swaps.
 - Recovery and gap observability: in-window catch-up without missing or duplicating events, out-of-window / TTL / restart / disconnect `CURSOR_EXPIRED` (`scope: "stream"`, `retryable: false`), single-stream OS-pipe overflow `CURSOR_EXPIRED` (`scope: "subscription"`, `retryable: false`) without impacting sibling streams or the shared epoch, zero residual notifications after terminal errors, and clean resource teardown on stdin EOF.
+- Optional OAPI office tools (`test/oapi.test.ts`, **offline simulated / fixed-fixture verification**): default-off behavior, SHA-256 pin matching and drift rejection, module/tool allowlist enforcement (no bypass of `tools/list`), path/query/body mapping and arbitrary-URL/traversal rejection, `tenant` vs `user` identity enforcement without silent fallback, `missing_permission` / `resource_not_shared` / `credential_invalid` error classification and secret redaction, live subscription + reply resilience under broken metadata or 403 office rejections, and end-to-end stdio execution of both read-only examples against a loopback mock server.
+- **Not yet verified in a live authorized Feishu tenant**: live API calls against a production/sandbox Feishu tenant with real `docx:document:readonly` and `bitable:app:readonly` grants require operator-supplied credentials and shared test documents/Bitables and are intentionally excluded from offline automated checks.

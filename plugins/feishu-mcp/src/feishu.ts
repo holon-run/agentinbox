@@ -2,13 +2,15 @@ import { createReadStream } from "node:fs";
 import { basename } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { Client, EventDispatcher, WSClient, withTenantToken, type Logger } from "@larksuiteoapi/node-sdk";
+import { Client, EventDispatcher, WSClient, withTenantToken, withUserAccessToken, type Logger } from "@larksuiteoapi/node-sdk";
 import { FeishuError, nonEmpty, record, type RecordValue } from "./common";
+import type { OapiCallFailure, OapiCallRequest, OapiCaller } from "./oapi";
 
 export const MESSAGE_EVENT = "im.message.receive_v1";
 const DEFAULT_BASE = "https://open.feishu.cn/open-apis";
 const MAX_RETRY_AFTER_MS = 600_000;
 const IDENTITY_REQUEST_TIMEOUT_MS = 10_000;
+const OAPI_REQUEST_TIMEOUT_MS = 15_000;
 const silentLogger: Logger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 
 const AUTH_API_CODES = new Set([10003, 10014, 99991661, 99991663, 99991664, 99991668, 99991671, 99991677]);
@@ -117,13 +119,14 @@ function classifyUpstreamFailure(error: unknown): never {
   throw new FeishuIdentityError("Could not verify Feishu app identity.");
 }
 
-export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, MessageApi {
+export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, MessageApi, OapiCaller {
   readonly env: NodeJS.ProcessEnv;
   readonly environment: string;
   private readonly domain: string;
   private readonly appId?: string;
   private readonly appSecret?: string;
   private readonly token?: string;
+  private readonly userToken?: string;
   private readonly api: Client;
   private botIdentity?: Promise<string>;
   private verifiedApp?: Promise<VerifiedAppIdentity>;
@@ -135,10 +138,14 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
     this.appId = nonEmpty(env.FEISHU_APP_ID);
     this.appSecret = nonEmpty(env.FEISHU_APP_SECRET);
     this.token = nonEmpty(env.FEISHU_TENANT_ACCESS_TOKEN);
+    this.userToken = nonEmpty(env.FEISHU_USER_ACCESS_TOKEN);
     if (this.token && (this.appId || this.appSecret)) {
       throw new FeishuAuthError("Configure either a Feishu app credential pair or a tenant token, not both.");
     }
-    if ((!this.appId || !this.appSecret) && !this.token) {
+    if ((this.appId && !this.appSecret) || (!this.appId && this.appSecret)) {
+      throw new FeishuAuthError("Configure both FEISHU_APP_ID and FEISHU_APP_SECRET.");
+    }
+    if (!this.appId && !this.token && !this.userToken) {
       throw new FeishuAuthError("Configure FEISHU_APP_ID and FEISHU_APP_SECRET, or FEISHU_TENANT_ACCESS_TOKEN for tools only.");
     }
     const parsed = parseDomain(env.FEISHU_API_BASE);
@@ -147,13 +154,70 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
     this.api = new Client({
       // SDK construction requires an app pair even with token exchange disabled.
       // These sentinels are never sent; options supplies the explicit bearer token.
-      appId: this.appId ?? "tenant-token-only", appSecret: this.appSecret ?? "unused",
-      domain: this.domain, logger: silentLogger, disableTokenCache: Boolean(this.token),
+      appId: this.appId ?? "token-only", appSecret: this.appSecret ?? "unused",
+      domain: this.domain, logger: silentLogger, disableTokenCache: !this.appId,
     });
   }
 
   private get options() {
+    if (!this.hasTenantAuth()) {
+      throw new FeishuAuthError("Feishu bot tools require FEISHU_APP_ID and FEISHU_APP_SECRET, or FEISHU_TENANT_ACCESS_TOKEN.");
+    }
     return this.token ? withTenantToken(this.token) : undefined;
+  }
+
+  hasTenantAuth(): boolean {
+    return Boolean((this.appId && this.appSecret) || this.token);
+  }
+
+  hasUserAuth(): boolean {
+    return Boolean(this.userToken);
+  }
+
+  async callOapi(request: OapiCallRequest): Promise<RecordValue> {
+    let requestOptions: ReturnType<typeof withTenantToken> | ReturnType<typeof withUserAccessToken> | undefined;
+    if (request.identity === "user") {
+      if (!this.userToken) {
+        const failure: OapiCallFailure = { httpStatus: 401, isAuthTokenError: true };
+        throw failure;
+      }
+      requestOptions = withUserAccessToken(this.userToken);
+    } else {
+      if (!this.hasTenantAuth()) {
+        const failure: OapiCallFailure = { httpStatus: 401, isAuthTokenError: true };
+        throw failure;
+      }
+      requestOptions = this.options;
+    }
+
+    let raw: unknown;
+    try {
+      raw = await this.api.request(
+        {
+          method: request.method,
+          url: request.path,
+          ...(request.query ? { params: request.query } : {}),
+          ...(request.body ? { data: request.body } : {}),
+          timeout: OAPI_REQUEST_TIMEOUT_MS,
+        },
+        requestOptions,
+      );
+    } catch (error) {
+      throw extractOapiFailure(error);
+    }
+
+    const response = record(raw);
+    const code = typeof response?.code === "number" ? response.code : undefined;
+    if (code !== undefined && code !== 0) {
+      const failure: OapiCallFailure = { httpStatus: 200, apiCode: code };
+      throw failure;
+    }
+    const data = record(response?.data);
+    if (code === 0 && data) {
+      return data;
+    }
+    const failure: OapiCallFailure = { isTransportError: true };
+    throw failure;
   }
 
   start(receive: (event: unknown) => void, transition: (status: ConnectionState) => void): void {
@@ -382,6 +446,34 @@ export class FeishuClient implements LiveFeed, AppIdentityApi, Outbound, Message
 export function isApiId(value: unknown): value is string {
   // The SDK interpolates path parameters without escaping them.
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(value);
+}
+
+function extractOapiFailure(error: unknown): OapiCallFailure {
+  const primary = Array.isArray(error) ? error[0] : error;
+  const secondary = Array.isArray(error) ? record(error[1]) : undefined;
+  const errObj = record(primary);
+  const response = record(errObj?.response);
+  const data = record(response?.data) ?? secondary;
+  const isAuthTokenError =
+    primary instanceof Error && (primary.name === "AccessTokenError" || primary.name === "ClientAssertionError");
+  const status =
+    typeof response?.status === "number"
+      ? response.status
+      : typeof errObj?.statusCode === "number"
+        ? errObj.statusCode
+        : undefined;
+  const apiCode =
+    typeof data?.code === "number"
+      ? data.code
+      : typeof errObj?.code === "number"
+        ? errObj.code
+        : undefined;
+  return {
+    httpStatus: status,
+    apiCode,
+    isAuthTokenError,
+    isTransportError: status === undefined && apiCode === undefined && !isAuthTokenError,
+  };
 }
 
 async function download(request: () => Promise<Download>): Promise<Readable> {
