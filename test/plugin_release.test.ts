@@ -35,7 +35,7 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       workspace: "plugins/email-mcp",
       name: "@holon-run/agentinbox-plugin-email",
       bin: "agentinbox-email-mcp",
-      version: "0.2.0",
+      version: "0.2.1",
     },
     {
       workspace: "plugins/feishu-mcp",
@@ -54,6 +54,12 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       name: "@holon-run/agentinbox-plugin-telegram",
       bin: "agentinbox-telegram-mcp",
       version: "0.2.0",
+    },
+    {
+      workspace: "plugins/wecom-mcp",
+      name: "@holon-run/agentinbox-plugin-wecom",
+      bin: "agentinbox-wecom-mcp",
+      version: "0.1.0",
     },
   ];
 
@@ -91,10 +97,14 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const emailPackOnly = validatePluginRelease({ plugin: "email", mode: "pack-only", githubSha: sha });
   assert.equal(emailPackOnly.package_name, "@holon-run/agentinbox-plugin-email");
   assert.equal(emailPackOnly.bin_name, "agentinbox-email-mcp");
-  assert.equal(emailPackOnly.version, "0.2.0");
-  assert.equal(emailPackOnly.tarball_name, "holon-run-agentinbox-plugin-email-0.2.0.tgz");
+  assert.equal(emailPackOnly.version, "0.2.1");
+  assert.equal(emailPackOnly.tarball_name, "holon-run-agentinbox-plugin-email-0.2.1.tgz");
   assert.equal(emailPackOnly.publish_npm, "false");
   assert.equal(emailPackOnly.npm_tag, "latest");
+
+  const wecomPackOnly = validatePluginRelease({ plugin: "wecom", mode: "pack-only", githubSha: sha });
+  assert.equal(wecomPackOnly.tarball_name, "holon-run-agentinbox-plugin-wecom-0.1.0.tgz");
+  assert.equal(wecomPackOnly.publish_npm, "false");
 
   const feishuPackOnly = validatePluginRelease({ plugin: "feishu", mode: "pack-only", githubSha: sha });
   assert.equal(feishuPackOnly.package_name, "@holon-run/agentinbox-plugin-feishu");
@@ -139,12 +149,12 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const emailNpm = validatePluginRelease({
     plugin: "email",
     mode: "npm",
-    tag: "email-mcp-v0.2.0",
+    tag: "email-mcp-v0.2.1",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(emailNpm.publish_npm, "true");
-  assert.equal(emailNpm.tag, "email-mcp-v0.2.0");
+  assert.equal(emailNpm.tag, "email-mcp-v0.2.1");
 
   const feishuNpm = validatePluginRelease({
     plugin: "feishu",

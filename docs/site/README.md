@@ -14,6 +14,7 @@ inbox delivery, acknowledgements and activation.
 - [Feishu / Lark plugin](../../plugins/feishu-mcp/README.md)
 - [Email plugin](../../plugins/email-mcp/README.md)
 - [Telegram plugin](../../plugins/telegram-mcp/README.md)
+- [WeCom AI bot plugin](../../plugins/wecom-mcp/README.md)
 - [ntfy plugin](../../plugins/ntfy-mcp/README.md)
 
 ## Development
