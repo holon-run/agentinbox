@@ -473,6 +473,21 @@ and any aggregation window.
 
 ## Tool plane
 
+`follow_list` and `follow_expand` are read-only, offline MCP tools.
+`follow_expand` takes `{"template":"pr","target":"owner/repo#42"}` and
+returns a v1 structured plan with `github.pr.activity` (60s quiet, 180s
+maximum hold) and `github.pr.checks_settled`. Both use coalesced polling and
+retire on terminal events. The host, not the plugin, manages subscriptions.
+
+```sh
+holon inbox follow github-work --list
+holon inbox follow github-work pr owner/repo#42 --dry-run
+holon inbox follow github-work pr owner/repo#42
+```
+
+Older hosts can keep using `holon inbox follow-pr owner/repo#42 --connector github-work`.
+No event names, cursor formats or existing subscriptions change.
+
 `tools/list` / `tools/call` expose the on-demand context queries and outbound
 reply actions ported from the daemon's delivery operations:
 
