@@ -107,6 +107,12 @@ export const GITHUB_TOOLS: ToolDescriptor[] = [
   },
 ];
 
+export const NATIVE_GITHUB_TOOL_NAMES: ReadonlySet<string> = new Set(GITHUB_TOOLS.map((tool) => tool.name));
+
+export function isNativeGithubTool(name: string): boolean {
+  return NATIVE_GITHUB_TOOL_NAMES.has(name);
+}
+
 export function listGithubTools(): ToolDescriptor[] {
   return GITHUB_TOOLS;
 }
