@@ -11,6 +11,13 @@ import { installSmokeTarball } from "./mcp_plugin_install.mjs";
 
 function fixture(plugin) {
   switch (plugin) {
+    case "gitea":
+      return {
+        baseKey: "GITEA_URL",
+        tool: { name: "get_pull_request", arguments: { repo: "demo/project", number: 7 } },
+        route: "GET /api/v1/repos/demo/project/pulls/7",
+        response: { number: 7, title: "Offline PR" }, expected: { title: "Offline PR" },
+      };
     case "github":
       return {
         baseKey: "GITHUB_API_URL",
@@ -62,6 +69,13 @@ function fixture(plugin) {
 
 function outboundFixture(plugin) {
   switch (plugin) {
+    case "gitea":
+      return {
+        env: { GITEA_ALLOW_COMMENTS: "true", GITEA_TOKEN: "fake" },
+        tool: { name: "add_comment", arguments: { repo: "demo/project", number: 7, body: "test" } },
+        route: "POST /api/v1/repos/demo/project/issues/7/comments",
+        response: { id: 8 }, expected: { status: "sent", commentId: 8 },
+      };
     case "github":
       return {
         tool: { name: "add_comment", arguments: { repo: "demo/project", number: 7, body: "test" } },
@@ -314,6 +328,19 @@ async function checkRecovery(plugin, rpc, serve) {
   let next;
   let expected;
   switch (plugin) {
+    case "gitea": {
+      const path = "GET /api/v1/repos/demo/project";
+      const pull = { number: 7, state: "open", merged: false, head: { sha: "abc" },
+        title: "Offline PR", updated_at: "2026-01-01T00:00:00Z" };
+      serve({
+        [`${path}/pulls/7`]: () => pull,
+        [`${path}/issues/7/comments`]: () => [],
+        [`${path}/pulls/7/reviews`]: () => [],
+      });
+      next = (cursor, count) => poll("gitea.pr.activity", { repo: "demo/project", number: 7 }, cursor, count);
+      expected = { name: "gitea.pr.activity" };
+      break;
+    }
     case "email": {
       const prefix = "GET /gmail/v1/users/me";
       serve({
@@ -360,8 +387,8 @@ async function checkRecovery(plugin, rpc, serve) {
 }
 
 const [plugin, archive, ...rest] = process.argv.slice(2);
-assert.ok(/^(email|feishu|github|ntfy|telegram|wecom)$/.test(plugin) && archive && !rest.length,
-  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|github|ntfy|telegram|wecom> <tarball>");
+assert.ok(/^(email|feishu|gitea|github|ntfy|telegram|wecom)$/.test(plugin) && archive && !rest.length,
+  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|gitea|github|ntfy|telegram|wecom> <tarball>");
 const tarball = resolve(archive);
 const name = `@holon-run/agentinbox-plugin-${plugin}`;
 const bin = `agentinbox-${plugin}-mcp`;

@@ -17,6 +17,7 @@ source tree or prerequisites for these plugins.
 | Setup and permissions | Events and tools | Workspace package |
 | --- | --- | --- |
 | [GitHub](./plugins/github-mcp/README.md) | Repository events, PR activity, CI outcomes and replies | `@holon-run/agentinbox-plugin-github` |
+| [Gitea](./plugins/gitea-mcp/README.md) | PR follow, activity, commit statuses and opt-in comments | `@holon-run/agentinbox-plugin-gitea` |
 | [Feishu / Lark](./plugins/feishu-mcp/README.md) | Mentions, chat messages, history and replies | `@holon-run/agentinbox-plugin-feishu` |
 | [Email](./plugins/email-mcp/README.md) | IMAP, JMAP, Gmail and Graph mail; controlled sends and replies | `@holon-run/agentinbox-plugin-email` |
 | [Telegram](./plugins/telegram-mcp/README.md) | Bot updates, messages and files | `@holon-run/agentinbox-plugin-telegram` |
