@@ -35,7 +35,7 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       workspace: "plugins/github-mcp",
       name: "@holon-run/agentinbox-plugin-github",
       bin: "agentinbox-github-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
     },
     {
       workspace: "plugins/email-mcp",
@@ -47,7 +47,7 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       workspace: "plugins/feishu-mcp",
       name: "@holon-run/agentinbox-plugin-feishu",
       bin: "agentinbox-feishu-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
     },
     {
       workspace: "plugins/ntfy-mcp",
@@ -59,7 +59,7 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       workspace: "plugins/telegram-mcp",
       name: "@holon-run/agentinbox-plugin-telegram",
       bin: "agentinbox-telegram-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
     },
     {
       workspace: "plugins/wecom-mcp",
@@ -92,8 +92,8 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const ghPackOnly = validatePluginRelease({ plugin: "github", mode: "pack-only", githubSha: sha });
   assert.equal(ghPackOnly.package_name, "@holon-run/agentinbox-plugin-github");
   assert.equal(ghPackOnly.bin_name, "agentinbox-github-mcp");
-  assert.equal(ghPackOnly.version, "0.2.0");
-  assert.equal(ghPackOnly.tarball_name, "holon-run-agentinbox-plugin-github-0.2.0.tgz");
+  assert.equal(ghPackOnly.version, "0.3.0");
+  assert.equal(ghPackOnly.tarball_name, "holon-run-agentinbox-plugin-github-0.3.0.tgz");
   assert.equal(ghPackOnly.publish_npm, "false");
   assert.equal(ghPackOnly.npm_tag, "latest");
   assert.equal("bundle_name" in ghPackOnly, false);
@@ -115,8 +115,8 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const feishuPackOnly = validatePluginRelease({ plugin: "feishu", mode: "pack-only", githubSha: sha });
   assert.equal(feishuPackOnly.package_name, "@holon-run/agentinbox-plugin-feishu");
   assert.equal(feishuPackOnly.bin_name, "agentinbox-feishu-mcp");
-  assert.equal(feishuPackOnly.version, "0.2.0");
-  assert.equal(feishuPackOnly.tarball_name, "holon-run-agentinbox-plugin-feishu-0.2.0.tgz");
+  assert.equal(feishuPackOnly.version, "0.3.0");
+  assert.equal(feishuPackOnly.tarball_name, "holon-run-agentinbox-plugin-feishu-0.3.0.tgz");
   assert.equal(feishuPackOnly.publish_npm, "false");
   assert.equal(feishuPackOnly.npm_tag, "latest");
   assert.equal("bundle_name" in feishuPackOnly, false);
@@ -136,8 +136,8 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   });
   assert.equal(telegramPackOnly.package_name, "@holon-run/agentinbox-plugin-telegram");
   assert.equal(telegramPackOnly.bin_name, "agentinbox-telegram-mcp");
-  assert.equal(telegramPackOnly.version, "0.2.0");
-  assert.equal(telegramPackOnly.tarball_name, "holon-run-agentinbox-plugin-telegram-0.2.0.tgz");
+  assert.equal(telegramPackOnly.version, "0.3.0");
+  assert.equal(telegramPackOnly.tarball_name, "holon-run-agentinbox-plugin-telegram-0.3.0.tgz");
   assert.equal(telegramPackOnly.publish_npm, "false");
   assert.equal(telegramPackOnly.npm_tag, "latest");
 
@@ -145,12 +145,12 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const ghNpm = validatePluginRelease({
     plugin: "github",
     mode: "npm",
-    tag: "github-mcp-v0.2.0",
+    tag: "github-mcp-v0.3.0",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(ghNpm.publish_npm, "true");
-  assert.equal(ghNpm.tag, "github-mcp-v0.2.0");
+  assert.equal(ghNpm.tag, "github-mcp-v0.3.0");
 
   const emailNpm = validatePluginRelease({
     plugin: "email",
@@ -165,13 +165,13 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const feishuNpm = validatePluginRelease({
     plugin: "feishu",
     mode: "npm",
-    tag: "feishu-mcp-v0.2.0",
+    tag: "feishu-mcp-v0.3.0",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(feishuNpm.publish_npm, "true");
-  assert.equal(feishuNpm.tag, "feishu-mcp-v0.2.0");
-  assert.equal(feishuNpm.tarball_name, "holon-run-agentinbox-plugin-feishu-0.2.0.tgz");
+  assert.equal(feishuNpm.tag, "feishu-mcp-v0.3.0");
+  assert.equal(feishuNpm.tarball_name, "holon-run-agentinbox-plugin-feishu-0.3.0.tgz");
 
   const ntfyNpm = validatePluginRelease({
     plugin: "ntfy",
@@ -186,17 +186,17 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const telegramNpm = validatePluginRelease({
     plugin: "telegram",
     mode: "npm",
-    tag: "telegram-mcp-v0.2.0",
+    tag: "telegram-mcp-v0.3.0",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(telegramNpm.publish_npm, "true");
-  assert.equal(telegramNpm.tag, "telegram-mcp-v0.2.0");
+  assert.equal(telegramNpm.tag, "telegram-mcp-v0.3.0");
 
   // Missing tag is rejected in npm publish mode.
   assert.throws(
     () => validatePluginRelease({ plugin: "github", mode: "npm", tag: "", githubSha: sha }),
-    /requires an existing github-mcp-v0\.2\.0 tag/,
+    /requires an existing github-mcp-v0\.3\.0 tag/,
   );
 
   // Retired single-file / GitHub Release modes are rejected.
@@ -213,7 +213,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
       validatePluginRelease({
         plugin: "email",
         mode: "npm",
-        tag: "github-mcp-v0.2.0",
+        tag: "github-mcp-v0.3.0",
         githubSha: sha,
         tagSha: sha,
       }),
@@ -250,7 +250,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
       validatePluginRelease({
         plugin: "github",
         mode: "npm",
-        tag: "github-mcp-v0.2.0",
+        tag: "github-mcp-v0.3.0",
         githubSha: sha,
         tagSha: "",
       }),
@@ -261,7 +261,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
       validatePluginRelease({
         plugin: "github",
         mode: "npm",
-        tag: "github-mcp-v0.2.0",
+        tag: "github-mcp-v0.3.0",
         githubSha: sha,
         tagSha: otherSha,
       }),
@@ -365,7 +365,7 @@ test("validate_plugin_release CLI writes GitHub outputs and rejects removed mode
     const lines = readFileSync(outputPath, "utf8").trim().split("\n");
     assert.ok(lines.includes("package_name=@holon-run/agentinbox-plugin-github"));
     assert.ok(lines.includes("bin_name=agentinbox-github-mcp"));
-    assert.ok(lines.includes("tarball_name=holon-run-agentinbox-plugin-github-0.2.0.tgz"));
+    assert.ok(lines.includes("tarball_name=holon-run-agentinbox-plugin-github-0.3.0.tgz"));
     assert.ok(lines.includes("publish_npm=false"));
     assert.equal(lines.some((line) => line.startsWith("bundle_name=") || line.startsWith("checksum_name=")), false);
 
