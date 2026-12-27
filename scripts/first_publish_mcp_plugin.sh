@@ -6,6 +6,10 @@
 # configured, so a brand-new package is reserved with a 0.0.0-stage placeholder
 # and its first real version is published manually from the packed tarball.
 #
+# This script only covers a package's first real version. A package that
+# already has any other published version must go through the protected
+# `release-plugin.yml` workflow instead.
+#
 # Usage: scripts/first_publish_mcp_plugin.sh <plugin> [--dry-run]
 set -euo pipefail
 
@@ -34,7 +38,14 @@ REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 
-if [[ -n "$(git status --porcelain)" ]]; then
+# Test hooks: the release tests stub `curl` and `npm` and stop after the
+# registry decision, so no branch can reach a real publish.
+CURL_CMD="${FIRST_PUBLISH_CURL:-curl}"
+NPM_CMD="${FIRST_PUBLISH_NPM:-npm}"
+GIT_CMD="${FIRST_PUBLISH_GIT:-git}"
+REGISTRY_ONLY="${FIRST_PUBLISH_REGISTRY_ONLY:-0}"
+
+if [[ "$REGISTRY_ONLY" != "1" && -n "$("$GIT_CMD" status --porcelain)" ]]; then
   echo "working tree is dirty; commit or stash changes before publishing" >&2
   exit 1
 fi
@@ -58,10 +69,10 @@ meta="$(node -e '
 ' "$ROOT/$workspace/package.json" "$plugin")"
 IFS=$'\t' read -r package version package_bin <<<"$meta"
 
-echo "==> First publish: $package@$version ($workspace @ $(git rev-parse --short HEAD))"
+echo "==> First publish: $package@$version ($workspace @ $("$GIT_CMD" rev-parse --short HEAD))"
 
 if [[ "$dry_run" == false ]]; then
-  if ! npm whoami --registry="$REGISTRY" >/dev/null 2>&1; then
+  if ! "$NPM_CMD" whoami --registry="$REGISTRY" >/dev/null 2>&1; then
     echo "npm login required: npm login --registry=$REGISTRY" >&2
     exit 1
   fi
@@ -72,10 +83,13 @@ trap 'rm -rf "$work"' EXIT
 
 encoded_package="$(node -p 'encodeURIComponent(process.argv[1])' "$package")"
 registry_response="$work/registry.json"
-registry_status="$(curl --silent --show-error --retry 2 --max-time 30 \
+registry_status="$("$CURL_CMD" --silent --show-error --retry 2 --max-time 30 \
   --header 'Accept: application/vnd.npm.install-v1+json' \
   --output "$registry_response" --write-out '%{http_code}' \
-  "$REGISTRY/$encoded_package")"
+  "$REGISTRY/$encoded_package")" || {
+  echo "npm registry query failed for $package: $REGISTRY/$encoded_package" >&2
+  exit 1
+}
 case "$registry_status" in
   200)
     state="$(node -e '
@@ -85,7 +99,14 @@ case "$registry_status" in
       if (pkg.name !== packageName || !pkg.versions || typeof pkg.versions !== "object") {
         throw new Error("unexpected npm registry response");
       }
-      console.log(Object.hasOwn(pkg.versions, targetVersion) ? "published" : "new-version");
+      if (Object.hasOwn(pkg.versions, targetVersion)) {
+        console.log("published");
+        process.exit(0);
+      }
+      const otherVersions = Object.keys(pkg.versions).filter(
+        (version) => version !== "0.0.0-stage" && version !== targetVersion,
+      );
+      console.log(otherVersions.length === 0 ? "new-version" : "existing-versions");
     ' "$registry_response" "$package" "$version")"
     ;;
   404)
@@ -97,6 +118,17 @@ case "$registry_status" in
     ;;
 esac
 echo "==> Registry state: $state"
+
+if [[ "$REGISTRY_ONLY" == "1" ]]; then
+  echo "==> Registry-only check finished: $state"
+  exit 0
+fi
+
+if [[ "$state" == "existing-versions" ]]; then
+  echo "$package already has published versions on $REGISTRY; this script only publishes a package's first version." >&2
+  echo "Use the protected release-plugin.yml workflow for later versions of $package." >&2
+  exit 1
+fi
 
 if [[ "$state" == "new-package" ]]; then
   if [[ "$dry_run" == true ]]; then
@@ -118,12 +150,12 @@ EOF
 Temporary package placeholder for staged publishing.
 EOF
     echo "==> Reserving $package with placeholder 0.0.0-stage"
-    npm publish "$placeholder" --registry="$REGISTRY" --ignore-scripts --access public --tag latest
+    "$NPM_CMD" publish "$placeholder" --registry="$REGISTRY" --ignore-scripts --access public --tag latest
   fi
 fi
 
 echo "==> Installing plugin workspace dependencies"
-npm ci --workspace "$workspace" --include-workspace-root=false --ignore-scripts
+"$NPM_CMD" ci --workspace "$workspace" --include-workspace-root=false --ignore-scripts
 
 echo "==> Running plugin tests"
 node scripts/run_plugin_tests.mjs "$plugin"
@@ -144,7 +176,7 @@ elif [[ "$dry_run" == true ]]; then
   echo "  npm publish $tarball --registry=$REGISTRY --ignore-scripts --access public --tag latest"
 else
   echo "==> Publishing $package@$version"
-  npm publish "$tarball" --registry="$REGISTRY" --ignore-scripts --access public --tag latest
+  "$NPM_CMD" publish "$tarball" --registry="$REGISTRY" --ignore-scripts --access public --tag latest
 fi
 
 if [[ "$dry_run" == true ]]; then
@@ -154,7 +186,7 @@ fi
 
 echo "==> Waiting for $package@$version to appear on $REGISTRY"
 deadline=$((SECONDS + 120))
-until [[ "$(npm view "$package@$version" version --registry="$REGISTRY" 2>/dev/null || true)" == "$version" ]]; do
+until [[ "$("$NPM_CMD" view "$package@$version" version --registry="$REGISTRY" 2>/dev/null || true)" == "$version" ]]; do
   if (( SECONDS >= deadline )); then
     echo "timed out waiting for $package@$version on $REGISTRY" >&2
     exit 1
@@ -165,7 +197,7 @@ done
 echo "==> Verifying the published artifact"
 verify_dir="$work/verify"
 mkdir -p "$verify_dir"
-npm pack "$package@$version" --registry="$REGISTRY" --pack-destination "$verify_dir" >/dev/null
+"$NPM_CMD" pack "$package@$version" --registry="$REGISTRY" --pack-destination "$verify_dir" >/dev/null
 node scripts/mcp_plugin_smoke.mjs "$plugin" "$verify_dir/holon-run-agentinbox-plugin-$plugin-$version.tgz"
 (
   cd "$verify_dir"

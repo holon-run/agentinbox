@@ -105,6 +105,14 @@ the first publish, configure npm trusted publishing for the package
 `plugin-release`, direct `npm publish` allowed) and use the tag and workflow
 flow below for later versions.
 
+The script only serves a package's first real version. Before publishing it
+queries the npm registry: a missing package (404) or one that only has the
+`0.0.0-stage` placeholder may proceed; a package with any other published
+version is rejected with a non-zero exit and a pointer to the protected
+`release-plugin.yml` workflow, and a registry query failure also exits non-zero
+without publishing. When the target version already exists, the script keeps
+its verify-only path and does not call `npm publish`.
+
 ## Maintainer release checklist (all MCP plugins)
 
 1. Get explicit operator approval before creating a release tag, configuring
