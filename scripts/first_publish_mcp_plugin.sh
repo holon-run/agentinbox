@@ -10,15 +10,15 @@
 # already has any other published version must go through the protected
 # `release-plugin.yml` workflow instead.
 #
-# Usage: scripts/first_publish_mcp_plugin.sh <plugin> [--dry-run]
+# Usage: scripts/first_publish_mcp_plugin.sh <plugin> [--dry-run] [--configure-trust-only]
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <email|feishu|gitea|github|ntfy|telegram|wecom> [--dry-run]" >&2
+  echo "usage: $0 <email|feishu|gitea|github|ntfy|telegram|wecom> [--dry-run] [--configure-trust-only]" >&2
   exit 2
 }
 
-if [[ $# -lt 1 || $# -gt 2 ]]; then
+if [[ $# -lt 1 ]]; then
   usage
 fi
 plugin="$1"
@@ -26,13 +26,22 @@ if [[ ! "$plugin" =~ ^(email|feishu|gitea|github|ntfy|telegram|wecom)$ ]]; then
   usage
 fi
 dry_run=false
-if [[ $# -eq 2 ]]; then
-  if [[ "$2" != "--dry-run" ]]; then
-    echo "unknown option: $2" >&2
-    usage
-  fi
-  dry_run=true
-fi
+configure_trust_only=false
+shift
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)
+      dry_run=true
+      ;;
+    --configure-trust-only)
+      configure_trust_only=true
+      ;;
+    *)
+      echo "unknown option: $arg" >&2
+      usage
+      ;;
+  esac
+done
 
 REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -44,6 +53,20 @@ CURL_CMD="${FIRST_PUBLISH_CURL:-curl}"
 NPM_CMD="${FIRST_PUBLISH_NPM:-npm}"
 GIT_CMD="${FIRST_PUBLISH_GIT:-git}"
 REGISTRY_ONLY="${FIRST_PUBLISH_REGISTRY_ONLY:-0}"
+
+configure_trusted_publisher() {
+  local package="$1"
+  echo "==> Configuring npm Trusted Publisher for $package"
+  echo "    repository holon-run/agentinbox, workflow release-plugin.yml, environment plugin-release, direct npm publish allowed"
+  "$NPM_CMD" trust github "$package" \
+    --repo holon-run/agentinbox \
+    --file release-plugin.yml \
+    --env plugin-release \
+    --allow-publish \
+    --registry="$REGISTRY" \
+    --yes
+  echo "==> Trusted Publisher configured for $package"
+}
 
 if [[ "$REGISTRY_ONLY" != "1" && -n "$("$GIT_CMD" status --porcelain)" ]]; then
   echo "working tree is dirty; commit or stash changes before publishing" >&2
@@ -124,6 +147,20 @@ if [[ "$REGISTRY_ONLY" == "1" ]]; then
   exit 0
 fi
 
+if [[ "$configure_trust_only" == true ]]; then
+  if [[ "$state" == "new-package" ]]; then
+    echo "$package is not published on $REGISTRY yet; publish its first version before configuring a Trusted Publisher." >&2
+    exit 1
+  fi
+  if [[ "$dry_run" == true ]]; then
+    echo "[dry-run] would configure npm Trusted Publisher for $package with:"
+    echo "  npm trust github $package --repo holon-run/agentinbox --file release-plugin.yml --env plugin-release --allow-publish --registry=$REGISTRY --yes"
+    exit 0
+  fi
+  configure_trusted_publisher "$package"
+  exit 0
+fi
+
 if [[ "$state" == "existing-versions" ]]; then
   echo "$package already has published versions on $REGISTRY; this script only publishes a package's first version." >&2
   echo "Use the protected release-plugin.yml workflow for later versions of $package." >&2
@@ -180,6 +217,8 @@ else
 fi
 
 if [[ "$dry_run" == true ]]; then
+  echo "[dry-run] would configure npm Trusted Publisher for $package with:"
+  echo "  npm trust github $package --repo holon-run/agentinbox --file release-plugin.yml --env plugin-release --allow-publish --registry=$REGISTRY --yes"
   echo "==> Dry run finished without publishing or verifying the registry artifact"
   exit 0
 fi
@@ -204,5 +243,14 @@ node scripts/mcp_plugin_smoke.mjs "$plugin" "$verify_dir/holon-run-agentinbox-pl
   npx --yes --registry="$REGISTRY" --package="$package@$version" -- "$package_bin" < /dev/null
 )
 
-echo "==> $package@$version is published and verified"
-echo "Next: configure npm Trusted Publisher for $package (repository holon-run/agentinbox, workflow release-plugin.yml, environment plugin-release, allowed action npm publish). Later versions ship through release-plugin.yml, not this script."
+if [[ "$state" == "published" ]]; then
+  echo "==> $package@$version is already published and verified"
+  echo "Skipped npm Trusted Publisher setup because $package already existed on npm; run with --configure-trust-only if the entry still needs to be configured."
+  echo "Later versions ship through release-plugin.yml, not this script."
+  exit 0
+fi
+
+configure_trusted_publisher "$package"
+
+echo "==> $package@$version is published, verified, and configured for trusted publishing"
+echo "Later versions ship through release-plugin.yml, not this script."

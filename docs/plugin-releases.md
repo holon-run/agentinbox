@@ -13,6 +13,7 @@ AgentInbox Runtime. The plugin's release version comes from its own workspace
 | `plugins/feishu-mcp` | `@holon-run/agentinbox-plugin-feishu` | `agentinbox-feishu-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=feishu`, existing `feishu-mcp-v<version>` tag for publish) |
 | `plugins/telegram-mcp` | `@holon-run/agentinbox-plugin-telegram` | `agentinbox-telegram-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=telegram`, existing `telegram-mcp-v<version>` tag for publish) |
 | `plugins/ntfy-mcp` | `@holon-run/agentinbox-plugin-ntfy` | `agentinbox-ntfy-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=ntfy`, existing `ntfy-mcp-v<version>` tag for publish) |
+| `plugins/wecom-mcp` | `@holon-run/agentinbox-plugin-wecom` | `agentinbox-wecom-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=wecom`, existing `wecom-mcp-v<version>` tag for publish) |
 
 CI checks out one plugin at a time with the shared lockfile and scripts.
 It installs only that workspace's dependencies, runs its tests, then
@@ -47,7 +48,7 @@ bash scripts/pack_mcp_plugin.sh github "$(mktemp -d)"
 ```
 
 Replace `github` / `plugins/github-mcp` with another plugin pair (`email`,
-`feishu`, `ntfy`, or `telegram`) to reproduce that plugin's checks.
+`feishu`, `gitea`, `ntfy`, `telegram`, or `wecom`) to reproduce that plugin's checks.
 
 `v1.15.0` was the final standalone Runtime release. Do not push another
 root `v*` tag: the legacy workflow can still publish the root package
@@ -62,8 +63,8 @@ An exact version returning `E404` on the public registry is not an install
 path. A source build or manifest version is not proof of publication.
 
 For a published stable npm version, set `PLUGIN_VERSION` to the exact approved
-version and run (example for GitHub; substitute `email`, `feishu`, `ntfy`, or
-`telegram` for that plugin):
+version and run (example for GitHub; substitute `email`, `feishu`, `gitea`,
+`ntfy`, `telegram`, or `wecom` for that plugin):
 
 ```sh
 package=@holon-run/agentinbox-plugin-github
@@ -89,8 +90,8 @@ registry dist-tags.
 ## First publish of a new npm package
 
 A brand-new plugin package has no npm Trusted Publisher entry yet. From a clean
-`main` checkout, reserve the package name and manually publish its first
-version:
+`main` checkout, reserve the package name, publish its first version, and
+configure its npm Trusted Publisher in the same run:
 
 ```sh
 scripts/first_publish_mcp_plugin.sh <plugin>   # add --dry-run to stop before publishing
@@ -99,11 +100,13 @@ scripts/first_publish_mcp_plugin.sh <plugin>   # add --dry-run to stop before pu
 The script publishes a `0.0.0-stage` placeholder when the package does not
 exist yet, installs only that plugin workspace, runs its tests, builds, packs,
 and smoke-tests the tarball, publishes the workspace version with a manual
-`npm publish` (no provenance), and verifies the exact registry artifact. After
-the first publish, configure npm trusted publishing for the package
+`npm publish` (no provenance), verifies the exact registry artifact, and then
+configures npm Trusted Publisher for the package via `npm trust github`
 (`holon-run/agentinbox`, workflow `release-plugin.yml`, environment
-`plugin-release`, direct `npm publish` allowed) and use the tag and workflow
-flow below for later versions.
+`plugin-release`, direct `npm publish` allowed). The trust step needs a recent
+npm CLI with `npm trust` support and a logged-in maintainer account with 2FA;
+expect the two-factor challenge during the run. Use the tag and workflow flow
+below for later versions.
 
 The script only serves a package's first real version. Before publishing it
 queries the npm registry: a missing package (404) or one that only has the
@@ -111,7 +114,22 @@ queries the npm registry: a missing package (404) or one that only has the
 version is rejected with a non-zero exit and a pointer to the protected
 `release-plugin.yml` workflow, and a registry query failure also exits non-zero
 without publishing. When the target version already exists, the script keeps
-its verify-only path and does not call `npm publish`.
+its verify-only path and does not call `npm publish`; it also skips Trusted
+Publisher setup because the entry should already exist.
+
+If the first publish succeeded but the Trusted Publisher step failed or was
+skipped, rerun only the trust step (it accepts any plugin package that already
+exists on npm):
+
+```sh
+scripts/first_publish_mcp_plugin.sh <plugin> --configure-trust-only
+npm trust list "@holon-run/agentinbox-plugin-<plugin>"
+```
+
+When a newly published plugin should also appear in Holon's official connector
+catalog, open a follow-up issue in `holon-run/holon` to add
+`connectors/agentinbox-<plugin>-mcp/<version>/` alongside the existing
+`agentinbox-*-mcp` definitions.
 
 ## Maintainer release checklist (all MCP plugins)
 
@@ -126,13 +144,17 @@ its verify-only path and does not call `npm publish`.
    `main`, require a reviewer, and prevent self-review.
    - To allow publishing npm packages, set `NPM_PLUGIN_RELEASE_ENABLED` to
      `true` in `plugin-release` (not at repository scope).
-   - For the first npm publish of a package only, store
-     `NPM_PLUGIN_BOOTSTRAP_TOKEN` in `plugin-release` as a short-lived npm
-     granular token with package write access to `@holon-run` and npm's
-     “Bypass 2FA” enabled. Do not put it in repo-wide secrets. After the first
-     publish, revoke and remove the token and configure npm trusted publishing
-     for `holon-run/agentinbox`, `release-plugin.yml`, environment
-     `plugin-release`, with direct `npm publish` allowed.
+   - For the first npm publish of a package only, either use the manual
+     `scripts/first_publish_mcp_plugin.sh <plugin>` flow above (which also
+     configures npm Trusted Publisher) or store `NPM_PLUGIN_BOOTSTRAP_TOKEN` in
+     `plugin-release` as a short-lived npm granular token with package write
+     access to `@holon-run` and npm's “Bypass 2FA” enabled. Do not put it in
+     repo-wide secrets. After a bootstrap publish, revoke and remove the token
+     and configure npm trusted publishing for `holon-run/agentinbox`,
+     `release-plugin.yml`, environment `plugin-release`, with direct
+     `npm publish` allowed. The manual first-publish script does this with
+     `--configure-trust-only`; otherwise configure it in the npmjs.com package
+     settings.
    - The trusted-publishing step publishes with an empty npm user config and a
      blank `NODE_AUTH_TOKEN` so the npm CLI performs the OIDC exchange. A
      placeholder token in `.npmrc` makes npm publish anonymously and the
@@ -142,18 +164,21 @@ its verify-only path and does not call `npm publish`.
      exchange fails with the registry response so the trusted-publisher
      configuration can be corrected before any publish attempt.
 3. Optional dry run before tagging: manually dispatch `release-plugin.yml` on
-   `main` with `plugin` set to one of `github`, `email`, `feishu`, `ntfy`, or
-   `telegram` and `mode` left at the default `pack-only` (leaving `tag` empty).
+   `main` with `plugin` set to one of `github`, `email`, `feishu`, `gitea`,
+   `ntfy`, `telegram`, or `wecom` and `mode` left at the default `pack-only`
+   (leaving `tag` empty).
    The workflow runs isolated workspace tests, builds, packs, and smoke-tests
    the npm tarball, and uploads the tarball artifact without creating tags or
    publishing anything.
 4. When authorized to publish, tag the green `main` commit with the exact
    `<plugin>-mcp-v<version>` tag (`github-mcp-v<version>`,
-   `email-mcp-v<version>`, `feishu-mcp-v<version>`, `ntfy-mcp-v<version>`, or
-   `telegram-mcp-v<version>`) matching `plugins/<plugin>-mcp/package.json`,
+   `gitea-mcp-v<version>`, `email-mcp-v<version>`, `feishu-mcp-v<version>`,
+   `ntfy-mcp-v<version>`, `telegram-mcp-v<version>`, or
+   `wecom-mcp-v<version>`) matching `plugins/<plugin>-mcp/package.json`,
    and push the tag. On the same `main` commit, manually dispatch
-   `release-plugin.yml` with `plugin` (`github`, `email`, `feishu`, `ntfy`, or
-   `telegram`), `tag` set to that exact tag, and `mode` set to `npm`.
+   `release-plugin.yml` with `plugin` (`github`, `gitea`, `email`, `feishu`,
+   `ntfy`, `telegram`, or `wecom`), `tag` set to that exact tag, and `mode` set
+   to `npm`.
    - The workflow never creates or moves tags. It rejects missing tags when
      `mode=npm`, mismatched plugin/tag prefixes, version mismatches against
      `plugins/<plugin>-mcp/package.json`, or tags pointing to a different
@@ -171,7 +196,7 @@ its verify-only path and does not call `npm publish`.
 ```sh
 (
   set -eu
-  plugin=github # or email, feishu, ntfy, or telegram
+  plugin=github # or email, feishu, gitea, ntfy, telegram, or wecom
   package="@holon-run/agentinbox-plugin-$plugin"
   bin="agentinbox-$plugin-mcp"
   version="${PLUGIN_VERSION:?Set PLUGIN_VERSION to the version just published}"

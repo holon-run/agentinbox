@@ -182,3 +182,56 @@ test("registry query failures exit non-zero without invoking npm publish", () =>
     );
   }
 });
+
+test("configure-trust-only configures npm Trusted Publisher for an existing package", () => {
+  const result = runScript(
+    { status: "200", body: registryBody(["0.0.0-stage", TARGET_VERSION]) },
+    { registryOnly: false, extraArgs: ["--configure-trust-only"] },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Registry state: published/);
+  assert.deepEqual(
+    result.npmCalls.filter((call) => call.startsWith("trust ")),
+    [
+      `trust github ${PACKAGE_NAME} --repo holon-run/agentinbox --file release-plugin.yml ` +
+        "--env plugin-release --allow-publish --registry=https://registry.example.test --yes",
+    ],
+  );
+  assert.deepEqual(npmPublishCalls(result), [], "trust-only mode must not publish");
+  assert.match(result.stdout, /Trusted Publisher configured for @holon-run\/agentinbox-plugin-github/);
+});
+
+test("configure-trust-only dry run prints the trust command without invoking npm trust", () => {
+  const result = runScript(
+    { status: "200", body: registryBody(["0.0.0-stage", TARGET_VERSION]) },
+    { registryOnly: false, extraArgs: ["--dry-run", "--configure-trust-only"] },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    new RegExp(
+      `\\[dry-run\\] would configure npm Trusted Publisher[\\s\\S]*npm trust github ${PACKAGE_NAME} ` +
+        "--repo holon-run/agentinbox --file release-plugin.yml --env plugin-release " +
+        "--allow-publish --registry=https://registry.example.test --yes",
+    ),
+  );
+  assert.equal(
+    result.npmCalls.some((call) => call.startsWith("trust ")),
+    false,
+    "dry-run must not invoke npm trust",
+  );
+});
+
+test("configure-trust-only rejects a package that is not published on the registry yet", () => {
+  const result = runScript(
+    { status: "404" },
+    { registryOnly: false, extraArgs: ["--configure-trust-only"] },
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /not published .* before configuring a Trusted Publisher/);
+  assert.equal(
+    result.npmCalls.some((call) => call.startsWith("trust ")),
+    false,
+    "trust setup must not run for a missing package",
+  );
+});
