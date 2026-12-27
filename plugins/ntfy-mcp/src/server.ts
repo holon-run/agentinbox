@@ -51,6 +51,11 @@ export interface ServerOptions {
   config?: Config;
   api?: NtfyApi;
   env?: NodeJS.ProcessEnv;
+  log?: (message: string) => void;
+}
+
+function defaultLog(message: string): void {
+  process.stderr.write(`agentinbox-ntfy-mcp: ${message}\n`);
 }
 
 export function listEventDescriptors(): { resultType: "complete"; events: typeof descriptor[] } {
@@ -69,7 +74,14 @@ export async function handleRpcMessage(value: unknown, options: ServerOptions = 
   const request = value as JsonRpcRequest;
   if (request.id === undefined) return null;
   const env = options.env ?? process.env;
-  const config = (): Config => options.config ?? loadConfig(env);
+  const log = options.log ?? defaultLog;
+  const config = (): Config => {
+    const loaded = options.config ?? loadConfig(env);
+    for (const warning of loaded.warnings ?? []) {
+      log(redact(warning, env));
+    }
+    return loaded;
+  };
   const api = (loaded: Config): NtfyApi => options.api ?? clientFor(loaded);
   try {
     const result = await dispatchMethod(request, config, api);
@@ -216,6 +228,16 @@ export async function runStdio(
   output: NodeJS.WritableStream,
   options: ServerOptions = {},
 ): Promise<void> {
+  const logged = new Set<string>();
+  const baseLog = options.log ?? defaultLog;
+  const sharedOptions: ServerOptions = {
+    ...options,
+    log: (message: string) => {
+      if (logged.has(message)) return;
+      logged.add(message);
+      baseLog(message);
+    },
+  };
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
   const write = (response: JsonRpcResponse | null): void => {
@@ -231,7 +253,7 @@ export async function runStdio(
       write({ jsonrpc: "2.0", id: null, error: { code: JsonRpcError.ParseError, message: "invalid JSON" } });
       return;
     }
-    const task = handleRpcMessage(value, options)
+    const task = handleRpcMessage(value, sharedOptions)
       .then(write)
       .finally(() => pending.delete(task));
     pending.add(task);
@@ -254,11 +276,10 @@ function main(): void {
         "Runs a stdio MCP server (protocol 2026-07-28 + io.modelcontextprotocol/events).",
         "",
         "Environment:",
-        "  NTFY_BASE_URL              ntfy server base URL (https; path prefixes supported).",
+        "  NTFY_BASE_URL              ntfy server base URL (http or https; path prefixes supported; https recommended).",
         "  NTFY_TOPICS                Comma-separated topic allowlist.",
         "  NTFY_ACCESS_TOKEN          Optional bearer access token injected by the host.",
         "  NTFY_INSTANCE_ID           Optional stable instance identifier for cursor scoping.",
-        "  NTFY_ALLOW_INSECURE_HTTP   Set to true only for a trusted local http instance.",
         "  NTFY_PUBLISH_POLICY        Optional JSON publish policy; publishing is disabled without it.",
         "",
       ].join("\n"),

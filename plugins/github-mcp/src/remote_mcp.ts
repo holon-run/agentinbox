@@ -1,14 +1,14 @@
 /**
  * GitHub-specific configuration, trust boundary, and credential resolution
- * for the opt-in official Remote GitHub MCP Server proxy.
+ * for the built-in official Remote GitHub MCP Server proxy.
  *
  * Generic Streamable HTTP MCP discovery, pagination, policy filtering,
  * timeouts, and non-replay call forwarding live in `./remote_mcp_proxy`.
  *
  * Security & trust boundaries:
- * - Disabled by default (`GITHUB_REMOTE_MCP_ENABLED` must be explicitly truthy).
- * - Credentials are ONLY sent to the trusted official endpoint
- *   (`https://api.githubcopilot.com/mcp` or `/mcp/...` subpaths, HTTPS only, no redirects).
+ * - Built-in official endpoint only (`https://api.githubcopilot.com/mcp/`, HTTPS, no redirects).
+ * - On-demand discovery/call only: starting the server, polling events, or calling native
+ *   tools never sends tokens to `api.githubcopilot.com`.
  * - Never sends a custom `GITHUB_API_URL` (GHES) token to `api.githubcopilot.com`.
  * - Never implicitly sends incompatible GitHub App installation / Actions tokens (`ghs_*`)
  *   inherited from `GITHUB_TOKEN`/`GH_TOKEN`; instructs the operator to configure
@@ -16,6 +16,9 @@
  * - `GITHUB_REMOTE_MCP_READONLY` defaults to `true` and applies ONLY to proxied remote
  *   MCP tools; native `plugins/github-mcp` tools are unaffected and remain controlled by
  *   host-level tool grants.
+ * - Legacy restricting env vars (`GITHUB_REMOTE_MCP_ENABLED` set to a non-truthy value, or
+ *   `GITHUB_REMOTE_MCP_URL` set to a subpath or untrusted URL) fail closed with actionable
+ *   migration diagnostics instead of silently widening access.
  */
 
 import { SERVER_NAME, SERVER_VERSION } from "./contract";
@@ -52,7 +55,6 @@ export interface ResolvedGithubRemoteCredential {
 }
 
 export interface GithubRemoteMcpConfig {
-  enabled: boolean;
   endpointUrl: string;
   headers: Record<string, string>;
   policy: RemoteMcpPolicy;
@@ -60,6 +62,7 @@ export interface GithubRemoteMcpConfig {
   discoveryTimeoutMs: number;
   callTimeoutMs: number;
   configError: string | null;
+  warnings: string[];
   authHint: string;
 }
 
@@ -82,71 +85,70 @@ export function classifyGithubToken(token: string): GithubTokenKind {
   return "unknown";
 }
 
-export function isGithubRemoteMcpEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return parseTruthyFlag(env.GITHUB_REMOTE_MCP_ENABLED);
+function checkLegacyEnabled(raw: string | undefined): { error: string | null; warning: string | null } {
+  if (raw === undefined) {
+    return { error: null, warning: null };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+    return {
+      error: null,
+      warning:
+        "GITHUB_REMOTE_MCP_ENABLED has been removed and is no longer required; remove it from the connector environment.",
+    };
+  }
+  return {
+    error:
+      "GITHUB_REMOTE_MCP_ENABLED has been removed and is no longer a permission control; tighten host tool grants or credentials before removing GITHUB_REMOTE_MCP_ENABLED.",
+    warning: null,
+  };
 }
 
-/**
- * Validate that the configured remote MCP endpoint is the trusted official
- * GitHub remote MCP endpoint (`https://api.githubcopilot.com/mcp` or `/mcp/...`).
- */
-export function validateTrustedGithubRemoteMcpUrl(rawUrl: string | undefined): {
-  url: string;
-  forcesReadOnly: boolean;
-  error: string | null;
-} {
-  const candidate = (rawUrl ?? "").trim();
-  if (!candidate) {
-    return { url: OFFICIAL_GITHUB_REMOTE_MCP_URL, forcesReadOnly: false, error: null };
+function checkLegacyUrl(raw: string | undefined): { error: string | null; warning: string | null } {
+  if (raw === undefined) {
+    return { error: null, warning: null };
   }
-  let parsed: URL;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      error: null,
+      warning: `GITHUB_REMOTE_MCP_URL has been removed because ${OFFICIAL_GITHUB_REMOTE_MCP_URL} is now built in; remove GITHUB_REMOTE_MCP_URL.`,
+    };
+  }
   try {
-    parsed = new URL(candidate);
+    const parsed = new URL(trimmed);
+    const isOfficialHost =
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password &&
+      parsed.hostname.toLowerCase() === TRUSTED_REMOTE_MCP_HOST &&
+      (parsed.port === "" || parsed.port === "443") &&
+      parsed.search === "" &&
+      parsed.hash === "";
+    if (isOfficialHost && (parsed.pathname === "/mcp" || parsed.pathname === "/mcp/")) {
+      return {
+        error: null,
+        warning: `GITHUB_REMOTE_MCP_URL has been removed because ${OFFICIAL_GITHUB_REMOTE_MCP_URL} is now built in; remove GITHUB_REMOTE_MCP_URL.`,
+      };
+    }
+    if (isOfficialHost && /^\/mcp\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/?$/.test(parsed.pathname)) {
+      return {
+        error:
+          `GITHUB_REMOTE_MCP_URL has been removed and ${OFFICIAL_GITHUB_REMOTE_MCP_URL} is now built in. ` +
+          "Migrate URL subpath restrictions to GITHUB_REMOTE_MCP_TOOLSETS, GITHUB_REMOTE_MCP_TOOLS, " +
+          "GITHUB_REMOTE_MCP_EXCLUDE_TOOLS, or GITHUB_REMOTE_MCP_READONLY, then remove GITHUB_REMOTE_MCP_URL.",
+        warning: null,
+      };
+    }
   } catch {
-    return {
-      url: OFFICIAL_GITHUB_REMOTE_MCP_URL,
-      forcesReadOnly: true,
-      error: `GITHUB_REMOTE_MCP_URL is not a valid URL; only the trusted official endpoint ${OFFICIAL_GITHUB_REMOTE_MCP_URL} is permitted`,
-    };
+    // Fall through to sanitized invalid-URL migration error without echoing raw value.
   }
-  if (parsed.protocol !== "https:") {
-    return {
-      url: OFFICIAL_GITHUB_REMOTE_MCP_URL,
-      forcesReadOnly: true,
-      error: `GITHUB_REMOTE_MCP_URL must use https:// and point to the trusted official endpoint ${OFFICIAL_GITHUB_REMOTE_MCP_URL}`,
-    };
-  }
-  if (parsed.username || parsed.password) {
-    return {
-      url: OFFICIAL_GITHUB_REMOTE_MCP_URL,
-      forcesReadOnly: true,
-      error: "GITHUB_REMOTE_MCP_URL must not embed credentials in the URL",
-    };
-  }
-  if (parsed.hostname.toLowerCase() !== TRUSTED_REMOTE_MCP_HOST || (parsed.port !== "" && parsed.port !== "443")) {
-    return {
-      url: OFFICIAL_GITHUB_REMOTE_MCP_URL,
-      forcesReadOnly: true,
-      error: `GITHUB_REMOTE_MCP_URL host is not trusted; credentials are only sent to https://${TRUSTED_REMOTE_MCP_HOST}/mcp/`,
-    };
-  }
-  if (parsed.search !== "" || parsed.hash !== "") {
-    return {
-      url: OFFICIAL_GITHUB_REMOTE_MCP_URL,
-      forcesReadOnly: true,
-      error: "GITHUB_REMOTE_MCP_URL must not include query parameters or fragments",
-    };
-  }
-  if (!/^\/mcp(?:\/[A-Za-z0-9_-]+)*\/?$/.test(parsed.pathname)) {
-    return {
-      url: OFFICIAL_GITHUB_REMOTE_MCP_URL,
-      forcesReadOnly: true,
-      error: `GITHUB_REMOTE_MCP_URL path must be /mcp or a clean subpath under /mcp/ on ${TRUSTED_REMOTE_MCP_HOST}`,
-    };
-  }
-  const segments = parsed.pathname.split("/").filter(Boolean);
-  const forcesReadOnly = segments.includes("readonly");
-  return { url: parsed.toString(), forcesReadOnly, error: null };
+  return {
+    error:
+      `GITHUB_REMOTE_MCP_URL has been removed; only the built-in official endpoint ${OFFICIAL_GITHUB_REMOTE_MCP_URL} is supported. ` +
+      "Remove GITHUB_REMOTE_MCP_URL after verifying your connector configuration.",
+    warning: null,
+  };
 }
 
 export function isDefaultGithubComApiUrl(rawApiUrl: string | undefined): boolean {
@@ -245,9 +247,9 @@ export function resolveGithubRemoteCredential(env: NodeJS.ProcessEnv = process.e
 }
 
 export function parseGithubRemoteMcpConfig(env: NodeJS.ProcessEnv = process.env): GithubRemoteMcpConfig {
-  const enabled = isGithubRemoteMcpEnabled(env);
-  const urlCheck = validateTrustedGithubRemoteMcpUrl(env.GITHUB_REMOTE_MCP_URL);
-  const readOnly = parseReadOnlyFlag(env.GITHUB_REMOTE_MCP_READONLY) || urlCheck.forcesReadOnly;
+  const legacyEnabled = checkLegacyEnabled(env.GITHUB_REMOTE_MCP_ENABLED);
+  const legacyUrl = checkLegacyUrl(env.GITHUB_REMOTE_MCP_URL);
+  const readOnly = parseReadOnlyFlag(env.GITHUB_REMOTE_MCP_READONLY);
 
   const toolsetsResult = parseIdentifierList("GITHUB_REMOTE_MCP_TOOLSETS", env.GITHUB_REMOTE_MCP_TOOLSETS);
   const toolsResult = parseIdentifierList("GITHUB_REMOTE_MCP_TOOLS", env.GITHUB_REMOTE_MCP_TOOLS);
@@ -302,12 +304,15 @@ export function parseGithubRemoteMcpConfig(env: NodeJS.ProcessEnv = process.env)
     ...(allowToolPredicate ? { allowToolPredicate } : {}),
   };
 
-  const credential = enabled
-    ? resolveGithubRemoteCredential(env)
-    : { token: null, source: "none" as const, kind: "none" as const, error: null };
+  const credential = resolveGithubRemoteCredential(env);
+
+  const warnings: string[] = [];
+  if (legacyEnabled.warning) warnings.push(legacyEnabled.warning);
+  if (legacyUrl.warning) warnings.push(legacyUrl.warning);
 
   const configError =
-    urlCheck.error ??
+    legacyEnabled.error ??
+    legacyUrl.error ??
     toolsetsResult.error ??
     toolsResult.error ??
     excludeToolsResult.error ??
@@ -320,14 +325,14 @@ export function parseGithubRemoteMcpConfig(env: NodeJS.ProcessEnv = process.env)
       : "The reused GITHUB_TOKEN/GH_TOKEN may not be accepted by GitHub's official remote MCP endpoint or may lack required scopes/policies. Configure a dedicated fine-grained PAT via GITHUB_REMOTE_MCP_TOKEN.";
 
   return {
-    enabled,
-    endpointUrl: urlCheck.url,
+    endpointUrl: OFFICIAL_GITHUB_REMOTE_MCP_URL,
     headers,
     policy,
     credential,
     discoveryTimeoutMs,
     callTimeoutMs,
     configError,
+    warnings,
     authHint,
   };
 }
@@ -335,12 +340,9 @@ export function parseGithubRemoteMcpConfig(env: NodeJS.ProcessEnv = process.env)
 export function createGithubRemoteMcpProxy(
   env: NodeJS.ProcessEnv = process.env,
   options: CreateGithubRemoteMcpProxyOptions,
-): RemoteMcpProxy | null {
+): RemoteMcpProxy {
   const config = parseGithubRemoteMcpConfig(env);
-  if (!config.enabled) {
-    return null;
-  }
-  return createRemoteMcpProxy({
+  const proxy = createRemoteMcpProxy({
     providerName: "GitHub remote MCP",
     endpointUrl: config.endpointUrl,
     headers: config.headers,
@@ -359,14 +361,28 @@ export function createGithubRemoteMcpProxy(
     now: options.now,
     log: options.log,
   });
-}
-
-function parseTruthyFlag(raw: string | undefined): boolean {
-  if (!raw) {
-    return false;
+  if (config.warnings.length === 0) {
+    return proxy;
   }
-  const normalized = raw.trim().toLowerCase();
-  return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
+  let loggedWarnings = false;
+  const emitWarningsOnce = (): void => {
+    if (loggedWarnings) return;
+    loggedWarnings = true;
+    for (const warning of config.warnings) {
+      options.log?.(warning);
+    }
+  };
+  return {
+    listTools: () => {
+      emitWarningsOnce();
+      return proxy.listTools();
+    },
+    callTool: (name, args) => {
+      emitWarningsOnce();
+      return proxy.callTool(name, args);
+    },
+    resetCache: () => proxy.resetCache(),
+  };
 }
 
 /** Fail-closed read-only flag: defaults to `true` unless explicitly disabled. */

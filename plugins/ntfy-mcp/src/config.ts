@@ -20,6 +20,8 @@ export interface Config {
   topics: string[];
   token?: string;
   publish?: PublishPolicy;
+  /** Non-blocking sanitized diagnostics (e.g. plaintext HTTP risk notice or retired switch reminder). */
+  warnings?: string[];
 }
 
 /** Cursor scope: one instance and one topic, independent of filters. */
@@ -73,7 +75,25 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   if (!rawBase) {
     throw new PluginRpcError(JsonRpcError.InvalidParams, "Configure NTFY_BASE_URL and NTFY_TOPICS on the host.");
   }
-  const base = secureBaseUrl(rawBase, env.NTFY_ALLOW_INSECURE_HTTP === "true");
+  const base = secureBaseUrl(rawBase);
+  const warnings: string[] = [];
+  if (env.NTFY_ALLOW_INSECURE_HTTP !== undefined) {
+    if (env.NTFY_ALLOW_INSECURE_HTTP !== "true" && base.protocol === "http:") {
+      throw new PluginRpcError(
+        JsonRpcError.InvalidParams,
+        "NTFY_ALLOW_INSECURE_HTTP has been removed and no longer blocks plain HTTP URLs; " +
+          "switch NTFY_BASE_URL to https:// or remove NTFY_ALLOW_INSECURE_HTTP to accept plaintext HTTP.",
+      );
+    }
+    warnings.push(
+      "NTFY_ALLOW_INSECURE_HTTP has been removed and is no longer required; remove it from the connector environment.",
+    );
+  }
+  if (base.protocol === "http:") {
+    warnings.push(
+      "warning: NTFY_BASE_URL uses plaintext http://; notifications and bearer tokens (if configured) are sent unencrypted over the network. Prefer https:// when available.",
+    );
+  }
   const topics = topicList(env.NTFY_TOPICS);
   const token = env.NTFY_ACCESS_TOKEN;
   if (token !== undefined && (!token || token.length > 4096 || /[\s\p{Cc}]/u.test(token))) {
@@ -90,5 +110,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     topics,
     ...(token ? { token } : {}),
     ...(publish === undefined ? {} : { publish }),
+    ...(warnings.length ? { warnings } : {}),
   };
 }

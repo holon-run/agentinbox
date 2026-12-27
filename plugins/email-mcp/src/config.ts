@@ -45,11 +45,8 @@ export function configuredMailbox(env: NodeJS.ProcessEnv): Mailbox {
       throw new PluginError("Remove EMAIL_JMAP_ACCOUNT_ID before using EMAIL_JMAP_OUTBOUND_ENDPOINT.");
     }
     const downloadUrl = env.EMAIL_JMAP_DOWNLOAD_URL;
-    // A mailbox that can submit may create drafts and submit them; otherwise keep the
-    // narrow mail-only request so an unsupported capability cannot break reads.
-    const submit = env.EMAIL_JMAP_SUBMIT === "true";
     return { kind, mailbox, endpoint, scope: scope(JSON.stringify([url.href, accountId])),
-      provider: new Jmap(token, mailbox, { endpoint, accountId, downloadUrl, submit,
+      provider: new Jmap(token, mailbox, { endpoint, accountId, downloadUrl,
         outboundEndpoint: outboundUrl?.href, outboundMailbox }) };
   }
   return { kind, mailbox, scope: scope("me"), provider: kind === "gmail" ? new Gmail(token, mailbox) : new Graph(token, mailbox) };

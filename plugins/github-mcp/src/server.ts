@@ -255,7 +255,8 @@ export interface ServerOptions {
   api?: GithubApi;
   /**
    * Optional remote MCP proxy override for tests or custom wiring.
-   * When omitted, derived from `env` (or `process.env`) and disabled by default.
+   * When omitted, derived from `env` (or `process.env`) and lazily connects on demand
+   * to the built-in official endpoint `https://api.githubcopilot.com/mcp/`.
    */
   remoteProxy?: RemoteMcpProxy | null;
   env?: NodeJS.ProcessEnv;
@@ -508,9 +509,7 @@ function main(): void {
         "Environment:",
         "  GITHUB_TOKEN / GH_TOKEN             GitHub token injected by the host (optional for public data).",
         "  GITHUB_API_URL                      Base URL override for GitHub Enterprise (default https://api.github.com).",
-        "  GITHUB_REMOTE_MCP_ENABLED           Opt-in official remote MCP proxy (default false).",
-        "  GITHUB_REMOTE_MCP_TOKEN             Dedicated PAT for official remote MCP (falls back to GITHUB_TOKEN on github.com).",
-        "  GITHUB_REMOTE_MCP_URL               Trusted official endpoint override (https://api.githubcopilot.com/mcp/... only).",
+        "  GITHUB_REMOTE_MCP_TOKEN             Dedicated PAT for built-in https://api.githubcopilot.com/mcp/ (falls back to GITHUB_TOKEN on github.com).",
         "  GITHUB_REMOTE_MCP_TOOLSETS          Comma-separated remote MCP toolsets (forwarded via X-MCP-Toolsets).",
         "  GITHUB_REMOTE_MCP_TOOLS             Comma-separated remote MCP tool names (forwarded + locally enforced).",
         "  GITHUB_REMOTE_MCP_EXCLUDE_TOOLS     Comma-separated remote MCP tool names to exclude.",

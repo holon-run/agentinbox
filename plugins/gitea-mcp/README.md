@@ -7,11 +7,22 @@ account. Grant the connector only to agents allowed to access its repositories.
 
 - Set `GITEA_URL` to the instance root, e.g. `https://forge.example.org/git`,
   without `/api/v1`. HTTP is limited to loopback tests. Redirects are rejected.
-- Supply `GITEA_TOKEN` via host credentials for private reads. Scope it to the
-  necessary repositories and issue read access. `get_pull_request` accepts
-  `{repo,number}`. `add_comment` also requires a nonempty `body`, a token with
-  issue write access and `GITEA_ALLOW_COMMENTS=true`. Check the thread before
-  retrying an unknown write outcome; this plugin never retries writes.
+- Supply `GITEA_TOKEN` via host credentials for private reads and comments.
+  Scope the token to the necessary repositories and permissions.
+  `get_pull_request` accepts `{repo,number}`. `add_comment` requires a nonempty
+  `body`, host tool authorization, and a `GITEA_TOKEN` with server-side issue
+  write permission; missing credentials or server rejections fail explicitly.
+  Check the thread before retrying an unknown write outcome; this plugin never
+  retries writes and never posts unsolicited comments.
+
+**Migration:** `GITEA_ALLOW_COMMENTS` has been removed and is no longer a
+permission control. Before upgrading a connector that relied on
+`GITEA_ALLOW_COMMENTS=false` (or omitted it) to block writes, remove
+`add_comment` from host tool grants (`granted_tools`) or scope `GITEA_TOKEN` to
+read-only permissions. Legacy `GITEA_ALLOW_COMMENTS=true` logs a deprecation
+reminder and can be deleted; legacy non-`true` values (such as `false`) fail
+closed on `add_comment` with a migration diagnostic instead of silently
+widening write access.
 
 On a host supporting connector follow templates:
 

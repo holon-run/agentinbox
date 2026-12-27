@@ -11,7 +11,6 @@ import {
   OFFICIAL_GITHUB_REMOTE_MCP_URL,
   parseGithubRemoteMcpConfig,
   resolveGithubRemoteCredential,
-  validateTrustedGithubRemoteMcpUrl,
 } from "../src/remote_mcp";
 import { createRemoteMcpProxy } from "../src/remote_mcp_proxy";
 import { handleRpcMessage, runStdio } from "../src/server";
@@ -137,60 +136,119 @@ function mcpSseResponse(frames: Array<Record<string, unknown>>, headers: Record<
   });
 }
 
-test("proxy is disabled by default and initiates zero upstream connections", async () => {
+test("remote MCP is on-demand without switches: native operations make zero remote calls and missing creds fail cleanly", async () => {
   const recorded: RecordedRpcCall[] = [];
   const { fetchImpl } = makeMockRemoteFetch(() => {
-    throw new Error("upstream must not be contacted when disabled");
+    throw new Error("remote MCP must not be contacted during native operations");
   }, recorded);
 
   const proxy = createGithubRemoteMcpProxy(
     { GITHUB_TOKEN: SECRET_PAT },
     { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl },
   );
-  assert.equal(proxy, null);
+  const api = createFakeApi([
+    { match: (url) => url.endsWith("/pulls/55"), respond: () => jsonResponse(pullRequest()) },
+    { match: (url) => url.includes(`/repos/${REPO}/events`), respond: () => jsonResponse([]) },
+    { match: (url) => url.includes(`/repos/${REPO}/pulls?`), respond: () => jsonResponse([]) },
+  ]);
 
-  const listRes = await handleRpcMessage(
-    { jsonrpc: "2.0", id: 1, method: "tools/list" },
-    { env: { GITHUB_TOKEN: SECRET_PAT } },
+  // Startup, discovery, initialize, events/list, events/poll, and native tools/call never contact api.githubcopilot.com.
+  await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "server/discover" }, { api, remoteProxy: proxy });
+  await handleRpcMessage({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-11-25" } }, { api, remoteProxy: proxy });
+  await handleRpcMessage({ jsonrpc: "2.0", id: 3, method: "events/list" }, { api, remoteProxy: proxy });
+  await handleRpcMessage(
+    { jsonrpc: "2.0", id: 4, method: "events/poll", params: { name: "github.repo.events", arguments: { repo: REPO }, cursor: null } },
+    { api, remoteProxy: proxy },
   );
+  const nativeCall = await handleRpcMessage(
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "get_pull_request", arguments: { repo: REPO, number: 55 } } },
+    { api, remoteProxy: proxy },
+  );
+  assert.ok(nativeCall && !nativeCall.error);
+  assert.equal((nativeCall.result as CallToolResult).structuredContent?.number, 55);
+  assert.equal(recorded.length, 0);
+
+  // Without credentials, tools/list returns native tools with zero upstream calls and tools/call explains why.
+  const logs: string[] = [];
+  const noCredProxy = createGithubRemoteMcpProxy({}, { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl, log: (m) => logs.push(m) });
+  const listRes = await handleRpcMessage({ jsonrpc: "2.0", id: 6, method: "tools/list" }, { remoteProxy: noCredProxy });
   assert.ok(listRes && !listRes.error);
-  const tools = (listRes.result as { tools: ToolDescriptor[] }).tools;
   assert.deepEqual(
-    tools.map((t) => t.name),
+    (listRes.result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
     listGithubTools().map((t) => t.name),
   );
+  assert.ok(logs.some((line) => line.includes("GITHUB_REMOTE_MCP_TOKEN")));
 
   const callRes = await handleRpcMessage(
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pull_request_read", arguments: {} } },
-    { env: { GITHUB_TOKEN: SECRET_PAT } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "pull_request_read", arguments: {} } },
+    { remoteProxy: noCredProxy },
   );
-  assert.equal(callRes?.error?.code, -32602);
+  assert.ok(callRes && !callRes.error);
+  const callResult = callRes.result as CallToolResult;
+  assert.equal(callResult.isError, true);
+  assert.equal(callResult.structuredContent?.kind, "config_error");
+  assert.match(callResult.content[0].text, /GITHUB_REMOTE_MCP_TOKEN/);
   assert.equal(recorded.length, 0);
 });
 
-test("endpoint trust validation accepts only official https://api.githubcopilot.com/mcp paths", () => {
-  assert.equal(validateTrustedGithubRemoteMcpUrl(undefined).error, null);
-  assert.equal(validateTrustedGithubRemoteMcpUrl(OFFICIAL_GITHUB_REMOTE_MCP_URL).error, null);
-  assert.equal(validateTrustedGithubRemoteMcpUrl("https://api.githubcopilot.com/mcp").error, null);
+test("legacy GITHUB_REMOTE_MCP_ENABLED and GITHUB_REMOTE_MCP_URL produce actionable sanitized migration diagnostics", () => {
+  // Always uses the built-in official endpoint.
+  const clean = parseGithubRemoteMcpConfig({ GITHUB_TOKEN: SECRET_PAT });
+  assert.equal(clean.endpointUrl, OFFICIAL_GITHUB_REMOTE_MCP_URL);
+  assert.equal(clean.configError, null);
+  assert.deepEqual(clean.warnings, []);
+  assert.equal(clean.policy.readOnly, true);
 
-  const readonlyUrl = validateTrustedGithubRemoteMcpUrl("https://api.githubcopilot.com/mcp/x/pull_requests/readonly");
-  assert.equal(readonlyUrl.error, null);
-  assert.equal(readonlyUrl.forcesReadOnly, true);
+  // Legacy explicit-off / non-truthy GITHUB_REMOTE_MCP_ENABLED fails closed without silently widening access.
+  for (const legacyValue of ["false", "0", "no", "off", ""]) {
+    const cfg = parseGithubRemoteMcpConfig({ GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_ENABLED: legacyValue });
+    assert.ok(cfg.configError, `expected legacy GITHUB_REMOTE_MCP_ENABLED=${legacyValue} to fail closed`);
+    assert.match(cfg.configError, /GITHUB_REMOTE_MCP_ENABLED has been removed/);
+    assert.ok(!cfg.configError.includes(SECRET_PAT));
+  }
 
+  // Legacy truthy GITHUB_REMOTE_MCP_ENABLED works with a non-blocking deprecation warning.
+  const legacyEnabledTrue = parseGithubRemoteMcpConfig({ GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_ENABLED: "true" });
+  assert.equal(legacyEnabledTrue.configError, null);
+  assert.ok(legacyEnabledTrue.warnings.some((w) => w.includes("GITHUB_REMOTE_MCP_ENABLED")));
+
+  // Legacy subpath GITHUB_REMOTE_MCP_URL fails closed and guides migration to filter env vars.
+  for (const subpath of [
+    "https://api.githubcopilot.com/mcp/x/pull_requests/readonly",
+    "https://api.githubcopilot.com/mcp/readonly",
+  ]) {
+    const cfg = parseGithubRemoteMcpConfig({ GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_URL: subpath });
+    assert.ok(cfg.configError);
+    assert.match(cfg.configError, /GITHUB_REMOTE_MCP_URL has been removed/);
+    assert.match(cfg.configError, /GITHUB_REMOTE_MCP_TOOLSETS/);
+    assert.match(cfg.configError, /GITHUB_REMOTE_MCP_READONLY/);
+  }
+
+  // Legacy untrusted or credential-bearing GITHUB_REMOTE_MCP_URL fails closed without echoing raw URL/secrets.
   for (const untrusted of [
     "http://api.githubcopilot.com/mcp/",
     "https://evil.example/mcp/",
     "https://api.githubcopilot.com.evil.example/mcp/",
     "https://api.githubcopilot.com:8443/mcp/",
     "https://api.githubcopilot.com/other",
-    "https://api.githubcopilot.com/mcp/%2e%2e/secret",
-    "https://user:pass@api.githubcopilot.com/mcp/",
-    "https://api.githubcopilot.com/mcp/?token=leak",
+    "https://user:supersecret@api.githubcopilot.com/mcp/",
+    "https://api.githubcopilot.com/mcp/?token=supersecret",
     "not-a-url",
   ]) {
-    const check = validateTrustedGithubRemoteMcpUrl(untrusted);
-    assert.ok(check.error, `expected untrusted URL to be rejected: ${untrusted}`);
+    const cfg = parseGithubRemoteMcpConfig({ GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_URL: untrusted });
+    assert.ok(cfg.configError, `expected legacy URL to fail closed: ${untrusted}`);
+    assert.match(cfg.configError, /GITHUB_REMOTE_MCP_URL has been removed/);
+    assert.ok(!cfg.configError.includes("supersecret"));
+    assert.ok(!cfg.configError.includes("evil.example"));
   }
+
+  // Exact built-in official URL logs a non-blocking deprecation notice.
+  const exactUrl = parseGithubRemoteMcpConfig({
+    GITHUB_TOKEN: SECRET_PAT,
+    GITHUB_REMOTE_MCP_URL: OFFICIAL_GITHUB_REMOTE_MCP_URL,
+  });
+  assert.equal(exactUrl.configError, null);
+  assert.ok(exactUrl.warnings.some((w) => w.includes("GITHUB_REMOTE_MCP_URL")));
 });
 
 test("credential resolution enforces GHES trust boundary, rejects implicit ghs_ reuse, and allows dedicated PAT", () => {
@@ -297,7 +355,6 @@ test("mock upstream pagination, session reuse, SSE responses, and duplicate/nati
   const proxy = createGithubRemoteMcpProxy(
     {
       GITHUB_TOKEN: SECRET_PAT,
-      GITHUB_REMOTE_MCP_ENABLED: "true",
       GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests",
       GITHUB_REMOTE_MCP_READONLY: "false",
     },
@@ -359,7 +416,7 @@ test("cursor cycle in upstream tools/list aborts cleanly without blocking native
   });
 
   const proxy = createGithubRemoteMcpProxy(
-    { GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_ENABLED: "true", GITHUB_REMOTE_MCP_TOOLS: "pull_request_read" },
+    { GITHUB_TOKEN: SECRET_PAT, GITHUB_REMOTE_MCP_TOOLS: "pull_request_read" },
     { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl, log: (m) => logs.push(m) },
   );
   assert.ok(proxy);
@@ -417,11 +474,10 @@ test("minimal pull_request_read config reads PR diff, blocks unauthorized writes
     throw new Error(`unexpected method: ${String(call.body.method)}`);
   });
 
-  // Minimal configuration: only GITHUB_REMOTE_MCP_ENABLED + GITHUB_REMOTE_MCP_TOOLS=pull_request_read.
+  // Minimal switchless configuration: only GITHUB_TOKEN + GITHUB_REMOTE_MCP_TOOLS=pull_request_read.
   const proxy = createGithubRemoteMcpProxy(
     {
       GITHUB_TOKEN: SECRET_PAT,
-      GITHUB_REMOTE_MCP_ENABLED: "true",
       GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
     },
     { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl },
@@ -551,7 +607,6 @@ test("local read-only policy fails closed when upstream ignores X-MCP-Readonly o
   const proxy = createGithubRemoteMcpProxy(
     {
       GITHUB_TOKEN: SECRET_PAT,
-      GITHUB_REMOTE_MCP_ENABLED: "true",
       GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests",
       GITHUB_REMOTE_MCP_EXCLUDE_TOOLS: "excluded_read_tool",
       // GITHUB_REMOTE_MCP_READONLY omitted -> defaults to true.
@@ -593,7 +648,6 @@ test("upstream auth failure (401/403) redacts tokens in logs and tool errors and
   const proxy = createGithubRemoteMcpProxy(
     {
       GITHUB_TOKEN: SECRET_PAT,
-      GITHUB_REMOTE_MCP_ENABLED: "true",
       GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
     },
     { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl, log: (m) => logs.push(m) },
@@ -733,7 +787,6 @@ test("upstream outage does not block local events/poll or native tools over stdi
   const remoteProxy = createGithubRemoteMcpProxy(
     {
       GITHUB_TOKEN: SECRET_PAT,
-      GITHUB_REMOTE_MCP_ENABLED: "true",
       GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
     },
     { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl: failingRemoteFetch },
@@ -862,7 +915,7 @@ test("reusable generic proxy supports stable custom name mapping and drops ambig
   assert.ok(!res.content[0].text.includes(SECRET_PAT));
 });
 
-test("built stdio server refuses untrusted GITHUB_REMOTE_MCP_URL with zero hits and preserves native behavior", async () => {
+test("built stdio server refuses legacy GITHUB_REMOTE_MCP_URL and GITHUB_REMOTE_MCP_ENABLED=false with zero hits", async () => {
   let untrustedHits = 0;
   const untrustedServer: Server = createServer((_req: IncomingMessage, res: ServerResponse) => {
     untrustedHits += 1;
@@ -875,51 +928,55 @@ test("built stdio server refuses untrusted GITHUB_REMOTE_MCP_URL with zero hits 
   assert.ok(addr && typeof addr !== "string");
 
   try {
-    const child = spawn(process.execPath, [SERVER_BIN], {
-      env: {
-        PATH: process.env.PATH,
-        GITHUB_TOKEN: SECRET_PAT,
-        GITHUB_REMOTE_MCP_ENABLED: "true",
-        GITHUB_REMOTE_MCP_URL: `http://127.0.0.1:${addr.port}/mcp`,
-        GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    for (const extraEnv of [
+      { GITHUB_REMOTE_MCP_URL: `http://127.0.0.1:${addr.port}/mcp`, GITHUB_REMOTE_MCP_TOOLS: "pull_request_read" },
+      { GITHUB_REMOTE_MCP_ENABLED: "false", GITHUB_REMOTE_MCP_TOOLS: "pull_request_read" },
+    ]) {
+      const child = spawn(process.execPath, [SERVER_BIN], {
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_TOKEN: SECRET_PAT,
+          ...extraEnv,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
 
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
 
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
-    child.stdin.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pull_request_read", arguments: {} } })}\n`,
-    );
-    child.stdin.end();
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pull_request_read", arguments: {} } })}\n`,
+      );
+      child.stdin.end();
 
-    const [code] = await once(child, "exit");
-    assert.equal(code, 0);
-    assert.equal(untrustedHits, 0);
-    assert.ok(!stderr.includes(SECRET_PAT));
-    assert.match(stderr, /trusted official endpoint|https:\/\//i);
+      const [code] = await once(child, "exit");
+      assert.equal(code, 0);
+      assert.equal(untrustedHits, 0);
+      assert.ok(!stderr.includes(SECRET_PAT));
+      assert.match(stderr, /has been removed/i);
 
-    const responses = stdout
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as JsonRpcResponse);
-    assert.equal(responses.length, 2);
-    assert.deepEqual(
-      (responses[0].result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
-      listGithubTools().map((t) => t.name),
-    );
-    const callResult = responses[1].result as CallToolResult;
-    assert.equal(callResult.isError, true);
-    assert.equal(callResult.structuredContent?.kind, "config_error");
-    assert.ok(!JSON.stringify(callResult).includes(SECRET_PAT));
+      const responses = stdout
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as JsonRpcResponse);
+      assert.equal(responses.length, 2);
+      assert.deepEqual(
+        (responses[0].result as { tools: ToolDescriptor[] }).tools.map((t) => t.name),
+        listGithubTools().map((t) => t.name),
+      );
+      const callResult = responses[1].result as CallToolResult;
+      assert.equal(callResult.isError, true);
+      assert.equal(callResult.structuredContent?.kind, "config_error");
+      assert.match(callResult.content[0].text, /has been removed/i);
+      assert.ok(!JSON.stringify(callResult).includes(SECRET_PAT));
+    }
   } finally {
     untrustedServer.closeAllConnections();
     await new Promise<void>((resolve) => untrustedServer.close(() => resolve()));
@@ -929,7 +986,6 @@ test("built stdio server refuses untrusted GITHUB_REMOTE_MCP_URL with zero hits 
 test("parseGithubRemoteMcpConfig validates headers and rejects invalid tool identifiers fail-closed", () => {
   const valid = parseGithubRemoteMcpConfig({
     GITHUB_TOKEN: SECRET_PAT,
-    GITHUB_REMOTE_MCP_ENABLED: "true",
     GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests, repos",
     GITHUB_REMOTE_MCP_TOOLS: "pull_request_read, get_file_contents",
     GITHUB_REMOTE_MCP_EXCLUDE_TOOLS: "create_pull_request",
@@ -942,22 +998,10 @@ test("parseGithubRemoteMcpConfig validates headers and rejects invalid tool iden
 
   const injected = parseGithubRemoteMcpConfig({
     GITHUB_TOKEN: SECRET_PAT,
-    GITHUB_REMOTE_MCP_ENABLED: "true",
     GITHUB_REMOTE_MCP_TOOLS: "pull_request_read\r\nX-Injected: true",
   });
   assert.ok(injected.configError);
   assert.match(injected.configError, /invalid identifier/);
-
-  // Official /readonly URL forces local readOnly=true even when GITHUB_REMOTE_MCP_READONLY=false.
-  const urlReadonly = parseGithubRemoteMcpConfig({
-    GITHUB_TOKEN: SECRET_PAT,
-    GITHUB_REMOTE_MCP_ENABLED: "true",
-    GITHUB_REMOTE_MCP_URL: "https://api.githubcopilot.com/mcp/x/pull_requests/readonly",
-    GITHUB_REMOTE_MCP_READONLY: "false",
-  });
-  assert.equal(urlReadonly.configError, null);
-  assert.equal(urlReadonly.policy.readOnly, true);
-  assert.equal(urlReadonly.headers["x-mcp-readonly"], "true");
 });
 
 test("read-only tool recovers once from expired 404 session over real HTTP Streamable MCP mock", async () => {
@@ -1037,7 +1081,6 @@ test("read-only tool recovers once from expired 404 session over real HTTP Strea
     const proxy = createGithubRemoteMcpProxy(
       {
         GITHUB_TOKEN: SECRET_PAT,
-        GITHUB_REMOTE_MCP_ENABLED: "true",
         GITHUB_REMOTE_MCP_TOOLS: "pull_request_read",
       },
       { reservedNames: NATIVE_GITHUB_TOOL_NAMES, fetchImpl: routedFetch },
@@ -1105,7 +1148,6 @@ test("toolset local predicate filters _meta.toolset while honoring explicit GITH
   const proxy = createGithubRemoteMcpProxy(
     {
       GITHUB_TOKEN: SECRET_PAT,
-      GITHUB_REMOTE_MCP_ENABLED: "true",
       GITHUB_REMOTE_MCP_TOOLSETS: "pull_requests",
       GITHUB_REMOTE_MCP_TOOLS: "get_file_contents",
     },

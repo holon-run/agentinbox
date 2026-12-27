@@ -1,10 +1,35 @@
 export class RequestFailure extends Error {
-  constructor(readonly outcome: "rejected" | "unknown") {
-    super(`Gitea request: ${outcome}`);
+  constructor(readonly outcome: "rejected" | "unknown", message = `Gitea request: ${outcome}`) {
+    super(message);
   }
 }
 
-export function gitea(env: NodeJS.ProcessEnv, request = fetch) {
+export function legacyCommentSwitch(env: NodeJS.ProcessEnv): {
+  blocked: boolean;
+  error: string | null;
+  warning: string | null;
+} {
+  const raw = env.GITEA_ALLOW_COMMENTS;
+  if (raw === undefined) {
+    return { blocked: false, error: null, warning: null };
+  }
+  if (raw === "true") {
+    return {
+      blocked: false,
+      error: null,
+      warning: "GITEA_ALLOW_COMMENTS has been removed and is no longer required; remove it from the connector environment.",
+    };
+  }
+  return {
+    blocked: true,
+    error:
+      "Gitea comment rejected: GITEA_ALLOW_COMMENTS has been removed and is no longer a permission control; " +
+      "tighten host tool grants or GITEA_TOKEN scopes, then remove GITEA_ALLOW_COMMENTS.",
+    warning: null,
+  };
+}
+
+export function gitea(env: NodeJS.ProcessEnv, request = fetch, log?: (message: string) => void) {
   const url = new URL(env.GITEA_URL ?? "");
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (url.username || url.password || url.search || url.hash ||
@@ -12,11 +37,23 @@ export function gitea(env: NodeJS.ProcessEnv, request = fetch) {
     throw new Error("Expected HTTPS GITEA_URL");
   }
   const instance = url.href.replace(/\/+$/, "");
+  const legacy = legacyCommentSwitch(env);
+  let loggedWarning = false;
   async function send(path: string, body?: string, onHeaders?: (headers: Headers) => void): Promise<unknown> {
+    const token = env.GITEA_TOKEN?.trim();
     const headers: Record<string, string> = { Accept: "application/json" };
-    if (env.GITEA_TOKEN) headers.Authorization = `token ${env.GITEA_TOKEN}`;
+    if (token) headers.Authorization = `token ${token}`;
     if (body !== undefined) {
-      if (!env.GITEA_TOKEN || env.GITEA_ALLOW_COMMENTS !== "true") throw new RequestFailure("rejected");
+      if (legacy.blocked && legacy.error) {
+        throw new RequestFailure("rejected", legacy.error);
+      }
+      if (legacy.warning && !loggedWarning) {
+        loggedWarning = true;
+        log?.(legacy.warning);
+      }
+      if (!token) {
+        throw new RequestFailure("rejected", "Gitea comment rejected: GITEA_TOKEN is required.");
+      }
       headers["Content-Type"] = "application/json";
     }
     try {

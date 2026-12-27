@@ -59,21 +59,20 @@ export function oneLine(value: string, max: number): string {
 }
 
 /**
- * Accept an https base URL, plus http only when the host explicitly allows a
- * trusted local instance. Credentials, query strings, fragments, and dot
- * segments are rejected so the request URL cannot be repurposed.
+ * Accept an http or https base URL. Credentials, query strings, fragments, and
+ * dot segments are rejected so the request URL cannot be repurposed.
  */
-export function secureBaseUrl(input: string, allowHttp: boolean): URL {
+export function secureBaseUrl(input: string): URL {
   let url: URL;
   try {
     url = new URL(input);
   } catch {
     throw new PluginRpcError(JsonRpcError.InvalidParams, "NTFY_BASE_URL is not a valid URL.");
   }
-  if (url.protocol !== "https:" && !(allowHttp && url.protocol === "http:")) {
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new PluginRpcError(
       JsonRpcError.InvalidParams,
-      "NTFY_BASE_URL must use HTTPS; set NTFY_ALLOW_INSECURE_HTTP=true only for a trusted local instance.",
+      "NTFY_BASE_URL must use HTTP or HTTPS.",
     );
   }
   if (url.username || url.password || url.search || url.hash) {
