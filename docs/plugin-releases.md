@@ -86,6 +86,25 @@ the same host configuration and credentials; verify discovery before resuming
 event polling. This rolls back the plugin process, not host-side state or
 registry dist-tags.
 
+## First publish of a new npm package
+
+A brand-new plugin package has no npm Trusted Publisher entry yet. From a clean
+`main` checkout, reserve the package name and manually publish its first
+version:
+
+```sh
+scripts/first_publish_mcp_plugin.sh <plugin>   # add --dry-run to stop before publishing
+```
+
+The script publishes a `0.0.0-stage` placeholder when the package does not
+exist yet, installs only that plugin workspace, runs its tests, builds, packs,
+and smoke-tests the tarball, publishes the workspace version with a manual
+`npm publish` (no provenance), and verifies the exact registry artifact. After
+the first publish, configure npm trusted publishing for the package
+(`holon-run/agentinbox`, workflow `release-plugin.yml`, environment
+`plugin-release`, direct `npm publish` allowed) and use the tag and workflow
+flow below for later versions.
+
 ## Maintainer release checklist (all MCP plugins)
 
 1. Get explicit operator approval before creating a release tag, configuring
