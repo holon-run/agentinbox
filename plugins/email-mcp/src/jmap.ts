@@ -610,8 +610,10 @@ export class Jmap implements Provider {
       keywords: { $seen: true },
     };
     if (letter.cc?.length) compose.cc = letter.cc.map(email => ({ email }));
-    if (letter.inReplyTo) compose.inReplyTo = [letter.inReplyTo];
-    if (letter.references?.length) compose.references = letter.references;
+    // RFC 8621 `asMessageIds` expects bare msg-id values without outer angle brackets.
+    const bareMessageId = (value: string) => value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value;
+    if (letter.inReplyTo) compose.inReplyTo = [bareMessageId(letter.inReplyTo)];
+    if (letter.references?.length) compose.references = letter.references.map(bareMessageId);
     if (letter.attachments?.length) compose.attachments = await this.uploadAttachments(account, letter.attachments);
     const draft = await this.call(account, "Email/set", { create: { d: compose } });
     const created = record(record(draft.created).d);

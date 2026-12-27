@@ -671,8 +671,8 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
     mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
       assert.deepEqual(args.create, { d: {
         from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], subject: "Re: Topic",
-        inReplyTo: ["<parent@example.test>"],
-        references: ["<root@example.test>", "<parent@example.test>"],
+        inReplyTo: ["parent@example.test"],
+        references: ["root@example.test", "parent@example.test"],
         bodyValues: { b1: { value: "Thanks" } },
         textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
         mailboxIds: { drafts1: true }, keywords: { $seen: true },
@@ -950,7 +950,11 @@ test("JMAP replies send caller text when original has no copyable plain text and
     id: "msg~1", subject: "Topic", mailboxIds: { inbox1: true },
     cc: [{ email: "leak-cc@example.test" }],
     bcc: [{ email: "leak-bcc@example.test" }],
-    headers: [{ name: "Message-ID", value: "<parent@example.test>" }, { name: "From", value: "peer@example.test" }],
+    headers: [
+      { name: "Message-ID", value: "<parent@example.test>" },
+      { name: "References", value: "<root@example.test>" },
+      { name: "From", value: "peer@example.test" },
+    ],
   };
   const cases: Array<{ extra: Json; cc?: string[] }> = [
     { extra: { bodyStructure: { partId: "p1", type: "text/html", size: 20 }, bodyValues: { p1: { value: "<p>secret html</p>" } } } },
@@ -972,8 +976,8 @@ test("JMAP replies send caller text when original has no copyable plain text and
         from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }],
         ...(scenario.cc ? { cc: scenario.cc.map(email => ({ email })) } : {}),
         subject: "Re: Topic",
-        inReplyTo: ["<parent@example.test>"],
-        references: ["<parent@example.test>"],
+        inReplyTo: ["parent@example.test"],
+        references: ["root@example.test", "parent@example.test"],
         bodyValues: { b1: { value: "Thanks" } },
         textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
         mailboxIds: { drafts1: true }, keywords: { $seen: true },
