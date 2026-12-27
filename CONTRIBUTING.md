@@ -38,6 +38,27 @@ npm run docs:build
 - use deterministic fixtures; distinguish offline checks from authorized live acceptance
 - follow the [plugin boundary](./docs/plugin-boundary.md); do not add a second inbox
 
+## Plugin Configuration Design
+
+- **Default to no feature switches.** Do not add environment-variable boolean
+  toggles (or equivalent `enabled` fields) to activate a capability that can
+  already be inferred from service configuration, upstream protocol
+  capabilities, or host-level tool grants.
+- **Credential injection is not a feature switch.** Supplying a token or
+  complete transport configuration must not cause a plugin to send credentials
+  to unrelated endpoints during startup or native operations, nor to perform
+  unsolicited writes (such as commenting or sending mail).
+- **Use explicit, validated instance policy only when needed.** When a plugin
+  truly needs a local safety boundary (such as recipient allowlists, topic
+  scopes, or remote tool filtering/read-only mode), express it as an explicit,
+  validated setting that fails closed on invalid input—never silently widen
+  access.
+- **Keep migrations safe.** When retiring a switch whose legacy values could
+  restrict behavior, document that old off-values are no longer permission
+  controls, guide operators to tighten credentials or host tool grants before
+  upgrading, and emit actionable, secret-free migration diagnostics rather than
+  silently widening existing restrictions.
+
 ## Review Workflow
 
 Review the diff, track follow-up comments and CI through Holon Inbox, and

@@ -33,8 +33,10 @@ Credentials come only from the environment the host injected:
 
 - `GITHUB_TOKEN` / `GH_TOKEN` — GitHub token (optional for public data)
 - `GITHUB_API_URL` — base URL override for GitHub Enterprise
-- `GITHUB_REMOTE_MCP_*` — optional, default-off proxy settings for GitHub's
-  official remote MCP server (see [Optional remote MCP proxy](#optional-remote-mcp-proxy))
+- `GITHUB_REMOTE_MCP_*` — optional policy, timeout, and dedicated-token
+  settings for the built-in official GitHub remote MCP proxy
+  (`https://api.githubcopilot.com/mcp/`, see
+  [Remote MCP proxy](#remote-mcp-proxy))
 
 The plugin never reads `~/.uxc/`, Holon stores, or agent state.
 
@@ -499,17 +501,22 @@ reply actions ported from the daemon's delivery operations:
 - `update_issue_state` — close or reopen an issue or PR
 - `merge_pull_request` — merge a PR
 
-### Optional remote MCP proxy
+### Remote MCP proxy
 
-The plugin includes a **default-off** Streamable HTTP proxy for GitHub's
+The plugin includes a built-in, on-demand Streamable HTTP proxy for GitHub's
 official remote MCP server (`https://api.githubcopilot.com/mcp/`), so an agent
 that receives PR events can inspect diffs, changed files, or review threads
-through the same connector without binding a second MCP server. The generic
-proxy transport/policy layer (`src/remote_mcp_proxy.ts`) is separated from
-GitHub-specific endpoint, header, and credential rules (`src/remote_mcp.ts`).
+through the same connector without binding a second MCP server or setting an
+extra enable switch. The generic proxy transport/policy layer
+(`src/remote_mcp_proxy.ts`) is separated from GitHub-specific endpoint, header,
+and credential rules (`src/remote_mcp.ts`).
 
-When disabled (default), the plugin makes **zero** connections to any remote
-MCP endpoint and exposes only the native tools above.
+Remote discovery and forwarding happen **only on demand** (`tools/list` and
+non-native `tools/call`). Starting the server, answering `server/discover`,
+`initialize`, `events/list`, `events/poll`, or calling native tools makes
+**zero** connections to `api.githubcopilot.com` and never sends tokens there.
+When credentials are missing or inapplicable, or when the remote endpoint fails,
+the plugin explains why while keeping all native tools and events available.
 
 #### Minimal configuration (`pull_request_read` only)
 
@@ -518,7 +525,6 @@ inspection) alongside native events and tools:
 
 ```sh
 GITHUB_TOKEN=<github-fine-grained-pat>
-GITHUB_REMOTE_MCP_ENABLED=true
 GITHUB_REMOTE_MCP_TOOLS=pull_request_read
 ```
 
@@ -543,17 +549,41 @@ Example `tools/call` after receiving a PR event:
 
 #### Configuration reference
 
+The official endpoint `https://api.githubcopilot.com/mcp/` is built in and
+cannot be overridden.
+
 | Environment variable | Default | Description |
 | --- | --- | --- |
-| `GITHUB_REMOTE_MCP_ENABLED` | `false` | Opt-in switch (`true`, `1`, `yes`, `on` to enable). Default off makes zero upstream calls. |
 | `GITHUB_REMOTE_MCP_TOKEN` | *(unset)* | Dedicated bearer token for `api.githubcopilot.com/mcp/` (recommended: fine-grained PAT `github_pat_*`). Overrides `GITHUB_TOKEN`/`GH_TOKEN` for remote MCP calls only. |
-| `GITHUB_REMOTE_MCP_URL` | `https://api.githubcopilot.com/mcp/` | Optional official endpoint override. Only `https://api.githubcopilot.com/mcp` and clean `/mcp/...` subpaths are trusted; any other URL fails closed with zero requests. |
 | `GITHUB_REMOTE_MCP_TOOLSETS` | *(unset)* | Comma-separated remote toolsets (e.g. `pull_requests,repos`), forwarded via `X-MCP-Toolsets`. |
 | `GITHUB_REMOTE_MCP_TOOLS` | *(unset)* | Comma-separated remote tool names (e.g. `pull_request_read`), forwarded via `X-MCP-Tools` and enforced as a strict local allowlist when `GITHUB_REMOTE_MCP_TOOLSETS` is unset. |
 | `GITHUB_REMOTE_MCP_EXCLUDE_TOOLS` | *(unset)* | Comma-separated remote tool names excluded both upstream (`X-MCP-Exclude-Tools`) and locally (always takes precedence). |
 | `GITHUB_REMOTE_MCP_READONLY` | `true` | Restricts proxied remote tools to read-only (`X-MCP-Readonly: true` upstream + fail-closed local check). Set to `false` explicitly to permit remote write tools. |
 | `GITHUB_REMOTE_MCP_DISCOVERY_TIMEOUT_MS` | `5000` | Timeout in ms for remote `initialize` and paginated `tools/list` discovery (clamped to `500`–`60000`). |
 | `GITHUB_REMOTE_MCP_CALL_TIMEOUT_MS` | `15000` | Timeout in ms for remote `tools/call` forwarding (clamped to `500`–`120000`). |
+
+#### Migration from `GITHUB_REMOTE_MCP_ENABLED` and `GITHUB_REMOTE_MCP_URL`
+
+- **`GITHUB_REMOTE_MCP_ENABLED` removed:** it is no longer a feature switch or
+  permission control. Before upgrading a connector that relied on
+  `GITHUB_REMOTE_MCP_ENABLED=false` (or omitting it) to block remote tools,
+  restrict host tool grants (`granted_tools`) or scope credentials. Legacy
+  `GITHUB_REMOTE_MCP_ENABLED=true` logs a deprecation reminder and can be
+  deleted; legacy non-truthy values (such as `false`, `0`, `no`, `off`) fail
+  closed on remote MCP with an actionable migration diagnostic and zero
+  upstream requests instead of silently widening access.
+- **`GITHUB_REMOTE_MCP_URL` removed:** `https://api.githubcopilot.com/mcp/` is
+  built in. If an older configuration used URL subpaths to limit scope—for
+  example `https://api.githubcopilot.com/mcp/x/pull_requests/readonly` or
+  `https://api.githubcopilot.com/mcp/readonly`—translate those limits into
+  explicit filter variables before removing `GITHUB_REMOTE_MCP_URL`:
+  - `/x/<toolset>` -> `GITHUB_REMOTE_MCP_TOOLSETS=<toolset>` (or exact tool
+    names via `GITHUB_REMOTE_MCP_TOOLS`)
+  - `/readonly` -> `GITHUB_REMOTE_MCP_READONLY=true` (already the default)
+  Legacy `GITHUB_REMOTE_MCP_URL` set to a subpath or any non-default URL fails
+  closed with zero upstream requests and an actionable migration diagnostic.
+  Exact `https://api.githubcopilot.com/mcp/` logs a deprecation reminder and
+  can be deleted.
 
 #### Credential compatibility and sending boundary
 
@@ -573,9 +603,8 @@ The plugin enforces these credential boundaries:
 
 Additional credential safeguards:
 
-- **Trusted endpoint only**: credentials are only sent to
-  `https://api.githubcopilot.com/mcp` (or clean `/mcp/...` subpaths, HTTPS
-  only, no embedded credentials, no query/fragment, `redirect: "error"`).
+- **Built-in official endpoint only**: credentials are only sent to
+  `https://api.githubcopilot.com/mcp/` (HTTPS only, `redirect: "error"`).
 - **No token leakage**: bearer tokens are redacted from stderr diagnostics,
   error responses, and upstream tool payloads, and are never written to
   `AGENTINBOX_MCP_TRACE`.
@@ -596,11 +625,10 @@ Additional credential safeguards:
   - When `GITHUB_REMOTE_MCP_TOOLS` is set without `GITHUB_REMOTE_MCP_TOOLSETS`,
     only those exact tool names are admitted; unauthorized direct calls fail
     with JSON-RPC `-32602` (`policy_denied`) and **zero** upstream requests.
-  - When `GITHUB_REMOTE_MCP_READONLY` is `true` (default, or enforced by a
-    `/readonly` URL path), local policy fails closed: only remote tools
-    explicitly annotated with `annotations.readOnlyHint === true` and
-    `annotations.destructiveHint !== true` are listed or callable, even if an
-    upstream server ignores `X-MCP-Readonly`.
+  - When `GITHUB_REMOTE_MCP_READONLY` is `true` (default), local policy fails
+    closed: only remote tools explicitly annotated with
+    `annotations.readOnlyHint === true` and `annotations.destructiveHint !== true`
+    are listed or callable, even if an upstream server ignores `X-MCP-Readonly`.
   - `GITHUB_REMOTE_MCP_EXCLUDE_TOOLS` always blocks listed remote tools locally
     and upstream.
   - When `GITHUB_REMOTE_MCP_TOOLSETS` is configured, upstream filters by
@@ -634,9 +662,10 @@ cd plugins/github-mcp && node --require ts-node/register --test --test-force-exi
 
 Offline mock tests cover:
 
-- default-off behavior (zero upstream HTTP requests)
-- trusted official URL validation and built-binary stdio refusal of untrusted
-  `GITHUB_REMOTE_MCP_URL` (zero hits)
+- on-demand behavior (startup, `events/poll`, and native `tools/call` make zero
+  remote MCP requests and never send tokens to `api.githubcopilot.com`)
+- legacy `GITHUB_REMOTE_MCP_ENABLED=false` and `GITHUB_REMOTE_MCP_URL`
+  subpath/untrusted refusal with actionable migration diagnostics and zero hits
 - credential resolution boundaries (PAT reuse, GHES isolation, implicit `ghs_*`
   blocking, dedicated `GITHUB_REMOTE_MCP_TOKEN`, secret redaction on 401/403
   and tool output)
@@ -658,7 +687,6 @@ authorized manual read-only check with your own least-privilege fine-grained
 PAT (read-only Pull Requests permission on one test repository):
 
 ```sh
-GITHUB_REMOTE_MCP_ENABLED=true \
 GITHUB_REMOTE_MCP_TOOLS=pull_request_read \
 GITHUB_REMOTE_MCP_READONLY=true \
 GITHUB_REMOTE_MCP_TOKEN=<fine-grained-pat> \

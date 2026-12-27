@@ -4,7 +4,7 @@ import { configuredMailbox } from "./config";
 import { descriptor, NAME, pollEvents, type Mailbox } from "./events";
 import { PageStore } from "./poll_share";
 import { InvalidParams, PluginError, record } from "./provider";
-import { outboundPolicy, outboundTools, send, submit } from "./outbound";
+import { outboundMigrationWarnings, outboundPolicy, outboundTools, send, submit } from "./outbound";
 import { attachmentPolicy, callTool, toolList } from "./tools";
 
 const VERSION = "2026-07-28";
@@ -20,15 +20,25 @@ type Response = {
 };
 const rawError = (error: unknown) => error instanceof PluginError ? error.message : "Internal email plugin error.";
 
+const defaultLog = (message: string) => { process.stderr.write(`agentinbox-email-mcp: ${message}\n`); };
+
 export function createServer(
   env = process.env,
   mailboxFactory: () => Mailbox = () => configuredMailbox(env),
   now = Date.now,
   deliver = submit,
+  log: (message: string) => void = defaultLog,
 ) {
   let busy = false;
   let reading = 0;
   let mailbox: Mailbox | undefined;
+  const logged = new Set<string>();
+  const logOnce = (message: string) => {
+    const safe = clean(message);
+    if (logged.has(safe)) return;
+    logged.add(safe);
+    log(safe);
+  };
   // One account has one provider instance and one page store; a failed
   // configuration is retried on the next request.
   function account(): Mailbox {
@@ -93,10 +103,12 @@ export function createServer(
           return ok({ ...result, events });
         }
         case "tools/list": {
+          for (const warning of outboundMigrationWarnings(env)) logOnce(warning);
           // Invalid outbound settings hide writes only. Direct calls report the bad field.
           let policy;
           try { policy = outboundPolicy(env); } catch (error) {
             if (!(error instanceof PluginError)) throw error;
+            if (/EMAIL_OUTBOUND_ENABLED|EMAIL_JMAP_SUBMIT/.test(error.message)) logOnce(error.message);
           }
           // Explicit attachment settings fail closed here as well as on tool calls.
           attachmentPolicy(env);
@@ -105,6 +117,9 @@ export function createServer(
         case "tools/call":
           try {
             const name = params.name;
+            if (name === "send_text" || name === "reply_text") {
+              for (const warning of outboundMigrationWarnings(env)) logOnce(warning);
+            }
             const result = await exclusive(async () => name === "send_text" || name === "reply_text"
               ? send(outboundPolicy(env), name, params.arguments, account, deliver)
               : callTool(account(), name, params.arguments, attachmentPolicy(env), clean));

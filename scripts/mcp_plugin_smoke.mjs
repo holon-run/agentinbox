@@ -48,7 +48,6 @@ function fixture(plugin) {
     case "ntfy":
       return {
         baseKey: "NTFY_BASE_URL",
-        env: { NTFY_ALLOW_INSECURE_HTTP: "true" },
         tool: { name: "publish_message", arguments: { topic: "smoke", message: "test" } },
         route: "POST /",
         response: { id: "demo-id", time: 1700000000 },
@@ -71,7 +70,7 @@ function outboundFixture(plugin) {
   switch (plugin) {
     case "gitea":
       return {
-        env: { GITEA_ALLOW_COMMENTS: "true", GITEA_TOKEN: "fake" },
+        env: { GITEA_TOKEN: "fake" },
         tool: { name: "add_comment", arguments: { repo: "demo/project", number: 7, body: "test" } },
         route: "POST /api/v1/repos/demo/project/issues/7/comments",
         response: { id: 8 }, expected: { status: "sent", commentId: 8 },
@@ -86,7 +85,7 @@ function outboundFixture(plugin) {
       return {
         env: {
           EMAIL_SMTP_HOST: "smtp.invalid", EMAIL_SMTP_USERNAME: "demo", EMAIL_SMTP_PASSWORD: "fake",
-          EMAIL_SMTP_FROM: "sender@example.test", EMAIL_OUTBOUND_ENABLED: "true",
+          EMAIL_SMTP_FROM: "sender@example.test",
           EMAIL_OUTBOUND_RECIPIENTS: '["peer@example.test"]',
         },
         tool: { name: "send_text", arguments: { to: "peer@example.test", subject: "Demo", text: "test" } },

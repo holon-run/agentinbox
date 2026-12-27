@@ -11,19 +11,58 @@ test("an https base URL and topic allowlist are normalized", () => {
   assert.equal(loaded.instanceId, "https://ntfy.example.com/ntfy");
 });
 
-test("http is rejected unless the host explicitly allows a trusted local instance", () => {
-  assert.throws(() => loadConfig({ NTFY_BASE_URL: "http://127.0.0.1:2586", NTFY_TOPICS: "alerts" }), /must use HTTPS/);
-  const loaded = loadConfig({
+test("http and https URLs work without a switch regardless of network range, with plaintext risk warning on http", () => {
+  for (const url of ["http://127.0.0.1:2586", "http://192.168.1.20:8080/ntfy", "http://ntfy.example.com/prefix/"]) {
+    const loaded = loadConfig({
+      NTFY_BASE_URL: url,
+      NTFY_TOPICS: "alerts",
+      NTFY_ACCESS_TOKEN: "tk_secret_do_not_leak",
+    });
+    assert.equal(loaded.base.protocol, "http:");
+    assert.ok(loaded.warnings?.some((w) => /plaintext http/i.test(w)));
+    assert.ok(!JSON.stringify(loaded.warnings).includes("tk_secret_do_not_leak"));
+  }
+
+  const httpsLoaded = loadConfig({ NTFY_BASE_URL: "https://ntfy.example.com", NTFY_TOPICS: "alerts" });
+  assert.equal(httpsLoaded.warnings, undefined);
+});
+
+test("legacy NTFY_ALLOW_INSECURE_HTTP=false fails closed on http and warns when redundant", () => {
+  // Legacy explicit-off on http must not silently widen an HTTPS-only configuration.
+  for (const legacy of ["false", "0", ""]) {
+    assert.throws(
+      () => loadConfig({ NTFY_BASE_URL: "http://127.0.0.1:2586", NTFY_TOPICS: "alerts", NTFY_ALLOW_INSECURE_HTTP: legacy }),
+      /NTFY_ALLOW_INSECURE_HTTP has been removed/,
+    );
+  }
+  // Legacy true on http still works with deprecation reminder + plaintext risk warning.
+  const legacyTrue = loadConfig({
     NTFY_BASE_URL: "http://127.0.0.1:2586",
     NTFY_TOPICS: "alerts",
     NTFY_ALLOW_INSECURE_HTTP: "true",
   });
-  assert.equal(loaded.base.href, "http://127.0.0.1:2586/");
+  assert.equal(legacyTrue.base.href, "http://127.0.0.1:2586/");
+  assert.ok(legacyTrue.warnings?.some((w) => w.includes("NTFY_ALLOW_INSECURE_HTTP")));
+  assert.ok(legacyTrue.warnings?.some((w) => /plaintext http/i.test(w)));
+
+  // Legacy false on https stays encrypted and emits a non-blocking deprecation reminder.
+  const legacyFalseHttps = loadConfig({
+    NTFY_BASE_URL: "https://ntfy.example.com",
+    NTFY_TOPICS: "alerts",
+    NTFY_ALLOW_INSECURE_HTTP: "false",
+  });
+  assert.equal(legacyFalseHttps.base.href, "https://ntfy.example.com/");
+  assert.ok(legacyFalseHttps.warnings?.some((w) => w.includes("NTFY_ALLOW_INSECURE_HTTP")));
 });
 
-test("credential-bearing, query, fragment, and traversal URLs are rejected", () => {
+test("non-http/https schemes, invalid URLs, credential-bearing, query, fragment, and traversal URLs are rejected", () => {
   for (const url of [
+    "ftp://ntfy.example.com",
+    "file:///etc/passwd",
+    "ws://ntfy.example.com",
+    "not-a-url",
     "https://user:pass@ntfy.example.com",
+    "http://user:pass@ntfy.example.com",
     "https://ntfy.example.com/?x=1",
     "https://ntfy.example.com/#x",
   ]) {

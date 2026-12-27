@@ -119,3 +119,32 @@ test("rate limits and HTTP failures keep their typed error data", async () => {
   assert.equal((failed?.error?.data as Record<string, unknown>).kind, "ntfy_http_error");
   assert.equal((failed?.error?.data as Record<string, unknown>).status, 500);
 });
+
+test("http base URL emits non-blocking plaintext warning without leaking credentials or messages, and rejects redirects", async () => {
+  const token = "tk_ntfy_secret_token_value";
+  const secretBody = "private-alert-body-do-not-log";
+  const logs: string[] = [];
+  const fake = transport(
+    [{ match: () => true, respond: () => replay([message("aa", 100, { message: secretBody })]) }],
+    { base: new URL("http://ntfy.example.com"), token },
+  );
+  const env = {
+    NTFY_BASE_URL: "http://ntfy.example.com",
+    NTFY_TOPICS: "alerts",
+    NTFY_ACCESS_TOKEN: token,
+  };
+  const response = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "events/poll",
+      params: { name: "ntfy.message.received", arguments: { topic: "alerts", initialFetchLimit: 5 } },
+    },
+    { env, api: fake.api, log: (m) => logs.push(m) },
+  );
+  assert.ok(response && !response.error);
+  assert.equal(fake.requests[0].init.redirect, "error");
+  assert.ok(logs.some((line) => /plaintext http/i.test(line)));
+  assert.ok(!logs.join("\n").includes(token));
+  assert.ok(!logs.join("\n").includes(secretBody));
+});

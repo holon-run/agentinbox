@@ -18,7 +18,6 @@ const smtp = {
   EMAIL_SMTP_HOST: "smtp.example.test", EMAIL_SMTP_USERNAME: "test", EMAIL_SMTP_PASSWORD: "synthetic-password",
   EMAIL_SMTP_FROM: "sender@example.test",
 };
-const enabled = { ...smtp, EMAIL_OUTBOUND_ENABLED: "true" };
 const env = {
   ...smtp,
   EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text", "reply_text"], recipients: [to] }),
@@ -29,7 +28,7 @@ const headers = [
   { name: "References", value: "<root@example.test>\r\n <mid@example.test>" },
 ];
 
-function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = false) {
+function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = false, logs?: string[]) {
   const sent: Parameters<typeof submit>[1][] = [];
   let lookups = 0;
   const provider = new Gmail("token", "INBOX", async url => {
@@ -42,7 +41,7 @@ function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = fal
     Date.now, async (_, letter) => {
       sent.push(letter);
       if (fail) throw new Error(`SMTP ${env.EMAIL_SMTP_PASSWORD} ${letter.text} ${letter.to}`);
-    });
+    }, logs ? (m) => logs.push(m) : () => {});
   const call = async (name: string, args: unknown) => (await handle({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
   }))?.result as any;
@@ -53,19 +52,38 @@ function harness(config: NodeJS.ProcessEnv = env, original = headers, fail = fal
   return { sent, call, list, lookups: () => lookups };
 }
 
-test("outbound needs explicit enablement, and false overrides legacy policy", async () => {
-  for (const config of [smtp, { ...smtp, EMAIL_OUTBOUND_RECIPIENTS: "*" }, { ...env, EMAIL_OUTBOUND_ENABLED: "false" }]) {
+test("receive-only configs keep outbound hidden, and legacy off switches fail closed with migration diagnostics", async () => {
+  // Receive-only configs (no SMTP / JMAP outbound vars) keep write tools hidden.
+  for (const config of [{}, { EMAIL_PROVIDER: "gmail", EMAIL_ACCOUNT_ID: "demo", EMAIL_ACCESS_TOKEN: "tok" },
+    { EMAIL_PROVIDER: "jmap", EMAIL_ACCOUNT_ID: "demo", EMAIL_ACCESS_TOKEN: "tok", EMAIL_JMAP_ENDPOINT: "https://mail.example.test/.well-known/jmap" }]) {
     const h = harness(config);
     assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
     assert.equal((await h.call("send_text", fresh)).isError, true);
     assert.equal((await h.call("reply_text", reply)).isError, true);
     assert.equal(h.sent.length + h.lookups(), 0);
   }
+  // Legacy explicit-off switches must not silently widen outbound access and must emit actionable migration diagnostics.
+  for (const [legacyEnv, expected] of [
+    [{ ...smtp, EMAIL_OUTBOUND_ENABLED: "false" }, /EMAIL_OUTBOUND_ENABLED has been removed/],
+    [{ ...env, EMAIL_OUTBOUND_ENABLED: "false" }, /EMAIL_OUTBOUND_ENABLED has been removed/],
+    [{ EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "sender@example.test", EMAIL_JMAP_SUBMIT: "false" }, /EMAIL_JMAP_SUBMIT has been removed/],
+  ] as const) {
+    const logs: string[] = [];
+    const h = harness(legacyEnv, headers, false, logs);
+    assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
+    assert.ok(logs.some(line => expected.test(line)));
+    const blocked = await h.call("send_text", fresh);
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.content[0].text, expected);
+    assert.doesNotMatch(JSON.stringify(blocked), /synthetic-password|example\.test/);
+    assert.equal(h.sent.length + h.lookups(), 0);
+  }
 });
 
-test("unrestricted recipients still require a single valid destination and readable attachments", async () => {
-  for (const config of [enabled, { ...enabled, EMAIL_OUTBOUND_RECIPIENTS: "*" }]) {
-    const h = harness(config);
+test("complete SMTP enables outbound without EMAIL_OUTBOUND_ENABLED, and unrestricted recipients still validate inputs", async () => {
+  for (const config of [smtp, { ...smtp, EMAIL_OUTBOUND_RECIPIENTS: "*" }, { ...smtp, EMAIL_OUTBOUND_ENABLED: "true" }] as NodeJS.ProcessEnv[]) {
+    const logs: string[] = [];
+    const h = harness(config, headers, false, logs);
     assert.deepEqual((await h.list()).slice(-2), ["send_text", "reply_text"]);
     const other = "new@example.test";
     await h.call("send_text", { ...fresh, to: other });
@@ -73,11 +91,14 @@ test("unrestricted recipients still require a single valid destination and reada
     assert.equal((await h.call("send_text", { ...fresh, to: `${to},${other}` })).isError, true);
     assert.equal((await h.call("send_text", { ...fresh, attachments: ["/does/not/exist.txt"] })).isError, true);
     assert.deepEqual(h.sent.map(letter => letter.to), [other, to]);
+    if (config.EMAIL_OUTBOUND_ENABLED === "true") {
+      assert.ok(logs.some(line => /EMAIL_OUTBOUND_ENABLED has been removed/.test(line)));
+    }
   }
 });
 
 test("exact recipients apply to both new mail and the resolved reply address", async () => {
-  const h = harness({ ...enabled, EMAIL_OUTBOUND_RECIPIENTS: '["a@b.c"]' });
+  const h = harness({ ...smtp, EMAIL_OUTBOUND_RECIPIENTS: '["a@b.c"]' });
   await h.call("send_text", { ...fresh, to: "a@B.C" });
   for (const result of [await h.call("send_text", { ...fresh, to: "A@b.c" }), await h.call("reply_text", reply)]) {
     assert.equal(result.isError, true);
@@ -90,11 +111,12 @@ test("invalid outbound settings preserve read discovery and execution, and repor
   const invalid: [string, string | undefined][] = [
     ["EMAIL_SMTP_HOST", undefined], ["EMAIL_SMTP_PORT", "65536"], ["EMAIL_SMTP_USERNAME", ""],
     ["EMAIL_SMTP_PASSWORD", undefined], ["EMAIL_SMTP_FROM", "private"], ["EMAIL_OUTBOUND_ENABLED", "yes"],
-    ["EMAIL_OUTBOUND_RECIPIENTS", ""], ["EMAIL_OUTBOUND_RECIPIENTS", "[]"], ["EMAIL_OUTBOUND_RECIPIENTS", '["*"]'],
-    ["EMAIL_OUTBOUND_RECIPIENTS", '["private"]'], ["EMAIL_OUTBOUND_POLICY", env.EMAIL_OUTBOUND_POLICY],
+    ["EMAIL_JMAP_SUBMIT", "yes"], ["EMAIL_OUTBOUND_RECIPIENTS", ""], ["EMAIL_OUTBOUND_RECIPIENTS", "[]"],
+    ["EMAIL_OUTBOUND_RECIPIENTS", '["*"]'], ["EMAIL_OUTBOUND_RECIPIENTS", '["private"]'],
+    ["EMAIL_OUTBOUND_POLICY", ""],
   ];
   for (const [field, value] of invalid) {
-    const h = harness({ ...enabled, [field]: value });
+    const h = harness({ ...smtp, [field]: value });
     assert.deepEqual(await h.list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
     const result = await h.call("reply_text", reply);
     assert.equal(result.isError, true);
@@ -104,6 +126,10 @@ test("invalid outbound settings preserve read discovery and execution, and repor
     assert.equal((await h.call("read_message_body", { messageId: reply.messageId })).structuredContent.text, "Hi");
   }
   assert.deepEqual(await harness({ ...smtp, EMAIL_OUTBOUND_POLICY: "{" }).list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
+  // Mixing EMAIL_OUTBOUND_POLICY with EMAIL_OUTBOUND_RECIPIENTS fails closed.
+  const mixed = harness({ ...env, EMAIL_OUTBOUND_RECIPIENTS: '["other@example.test"]' });
+  assert.deepEqual(await mixed.list(), ["read_message_body", "inspect_attachment", "download_attachment"]);
+  assert.match((await mixed.call("reply_text", reply)).content[0].text, /EMAIL_OUTBOUND_POLICY/);
 });
 
 test("stdio lists only granted writes and rejects unlisted calls without leaking host details", () => {
@@ -207,7 +233,7 @@ test("send and reply preserve the exact file bytes through MIME serialization", 
     hashes[name] = digest(data);
     writeFileSync(join(dir, name), data);
   }
-  const h = harness(enabled);
+  const h = harness(smtp);
   const paths = Object.keys(files).map(name => join(dir, name));
   const mime = createTransport({ streamTransport: true, buffer: true, disableFileAccess: true, disableUrlAccess: true });
   for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
@@ -230,11 +256,10 @@ test("send and reply preserve the exact file bytes through MIME serialization", 
 });
 
 test("both outbound tools advertise attachments without any host grant on both transports", () => {
-  const tools = outboundTools(outboundPolicy(enabled));
+  const tools = outboundTools(outboundPolicy(smtp));
   assert.deepEqual(tools.map(tool => "attachments" in tool.inputSchema.properties), [true, true]);
   const jmap = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "sender@example.test",
-    EMAIL_OUTBOUND_ENABLED: "true",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "sender@example.test",
   });
   assert.equal(jmap?.kind, "jmap");
   assert.deepEqual(outboundTools(jmap).map(tool => "attachments" in tool.inputSchema.properties), [true, true]);
@@ -243,7 +268,7 @@ test("both outbound tools advertise attachments without any host grant on both t
     tools: ["send_text"], recipients: [to], attachments: { directories: ["/private"], tools: ["send_text"] },
   }) }), /Invalid host/);
   // A retired EMAIL_OUTBOUND_ATTACHMENTS value no longer changes anything.
-  assert.deepEqual(outboundTools(outboundPolicy({ ...enabled, EMAIL_OUTBOUND_ATTACHMENTS: "{private" })), tools);
+  assert.deepEqual(outboundTools(outboundPolicy({ ...smtp, EMAIL_OUTBOUND_ATTACHMENTS: "{private" })), tools);
 });
 
 test("attachments read any absolute regular file and reject malformed, missing or non-file paths", async t => {
@@ -263,7 +288,7 @@ test("attachments read any absolute regular file and reject malformed, missing o
   linkSync(join(dir, "hard.txt"), join(dir, "alias.txt"));
   mkdirSync(join(dir, "sub"));
   const p = (name: string) => join(dir, name);
-  const h = harness(enabled);
+  const h = harness(smtp);
   for (const attachments of [[], null, "good.txt", [{ path: p("good.txt") }], ["good.txt"], ["../good.txt"],
     ["https://example.test"], [p("good.txt"), p("good.txt")], [p("missing.txt")], [p("binary.txt")],
     [p("nul.txt")], [p("bad.json")], [p("sub")]]) {
@@ -292,14 +317,14 @@ test("attachments read any absolute regular file and reject malformed, missing o
 
 test("optional cc recipients are authorized like the destination and never bypass policy", async () => {
   const copy = "copy@example.test";
-  const h = harness({ ...enabled, EMAIL_OUTBOUND_RECIPIENTS: JSON.stringify([to, copy]) });
+  const h = harness({ ...smtp, EMAIL_OUTBOUND_RECIPIENTS: JSON.stringify([to, copy]) });
   for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
     const result = await h.call(name, { ...args, cc: [copy] });
     assert.equal(result.structuredContent.status, "accepted");
   }
   assert.deepEqual(h.sent.map(letter => letter.cc), [[copy], [copy]]);
   // An unlisted Cc address is refused exactly like an unlisted destination.
-  const restricted = harness({ ...enabled, EMAIL_OUTBOUND_RECIPIENTS: JSON.stringify([to]) });
+  const restricted = harness({ ...smtp, EMAIL_OUTBOUND_RECIPIENTS: JSON.stringify([to]) });
   for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
     const result = await restricted.call(name, { ...args, cc: [copy] });
     assert.equal(result.isError, true);
@@ -313,7 +338,7 @@ test("optional cc recipients are authorized like the destination and never bypas
   }
   assert.equal(h.sent.length, 2);
   // An unrestricted recipient policy still validates the Cc list shape.
-  const open = harness(enabled);
+  const open = harness(smtp);
   const accepted = await open.call("send_text", { ...fresh, cc: [copy] });
   assert.equal(accepted.structuredContent.status, "accepted");
   assert.deepEqual(open.sent[0].cc, [copy]);
@@ -333,7 +358,7 @@ test("pdf and png attachments keep their declared type and file signature", asyn
     hashes[name] = digest(data);
     writeFileSync(join(dir, name), data);
   }
-  const h = harness(enabled);
+  const h = harness(smtp);
   for (const [name, args] of [["send_text", fresh], ["reply_text", reply]] as const) {
     const result = await h.call(name, { ...args, attachments: [join(dir, "doc.pdf"), join(dir, "logo.png")] });
     assert.equal(result.structuredContent.status, "accepted");

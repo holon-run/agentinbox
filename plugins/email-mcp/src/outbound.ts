@@ -77,16 +77,45 @@ function allowlist(value: unknown): string[] {
   return value.map(address);
 }
 
+export function outboundMigrationWarnings(env: NodeJS.ProcessEnv): string[] {
+  const warnings: string[] = [];
+  if (env.EMAIL_OUTBOUND_ENABLED === "true") {
+    warnings.push(
+      "EMAIL_OUTBOUND_ENABLED has been removed and is no longer required; remove it from the connector environment.",
+    );
+  }
+  if (env.EMAIL_JMAP_SUBMIT === "true") {
+    warnings.push(
+      "EMAIL_JMAP_SUBMIT has been removed and is no longer required; remove it from the connector environment.",
+    );
+  }
+  return warnings;
+}
+
+function hasAnySetting(env: NodeJS.ProcessEnv, names: readonly string[]): boolean {
+  return names.some(name => env[name] !== undefined);
+}
+
 function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipients"> | undefined {
-  const { EMAIL_OUTBOUND_ENABLED: enabled, EMAIL_OUTBOUND_POLICY: legacy,
-    EMAIL_OUTBOUND_RECIPIENTS: recipients } = env;
-  if (enabled === "false") return;
+  const { EMAIL_OUTBOUND_ENABLED: enabled, EMAIL_JMAP_SUBMIT: jmapSubmit,
+    EMAIL_OUTBOUND_POLICY: legacy, EMAIL_OUTBOUND_RECIPIENTS: recipients } = env;
+  if (enabled !== undefined && enabled !== "true") {
+    throw new PluginError(
+      "EMAIL_OUTBOUND_ENABLED has been removed and is no longer a permission control; " +
+        "tighten host tool grants or remove outbound credentials, then remove EMAIL_OUTBOUND_ENABLED.",
+    );
+  }
+  if (jmapSubmit !== undefined && jmapSubmit !== "true") {
+    throw new PluginError(
+      "EMAIL_JMAP_SUBMIT has been removed and is no longer a permission control; " +
+        "tighten host tool grants or remove EMAIL_SMTP_FROM, then remove EMAIL_JMAP_SUBMIT.",
+    );
+  }
   if (legacy !== undefined) {
     // Never silently replace a legacy tool subset or allowlist with broader defaults.
     if (enabled !== undefined || recipients !== undefined) {
       throw new PluginError("Remove EMAIL_OUTBOUND_POLICY before using new outbound settings.");
     }
-    if (!legacy) return;
     return setting("EMAIL_OUTBOUND_POLICY", () => {
       const policy = fields(JSON.parse(legacy), ["tools", "recipients"]);
       const grants = policy.tools;
@@ -94,25 +123,28 @@ function authorization(env: NodeJS.ProcessEnv): Pick<Policy, "grants" | "recipie
       return { grants, recipients: allowlist(policy.recipients) };
     });
   }
-  if (enabled === undefined) return;
-  if (enabled !== "true") throw new PluginError("EMAIL_OUTBOUND_ENABLED must be true or false.");
-  const grants = tools.map(tool => tool.name);
-  return {
-    grants,
-    recipients: recipients === undefined || recipients === "*" ? "*"
-      : setting("EMAIL_OUTBOUND_RECIPIENTS", () => allowlist(JSON.parse(recipients))),
-  };
+  const parsedRecipients: string[] | "*" = recipients === undefined || recipients === "*"
+    ? "*"
+    : setting("EMAIL_OUTBOUND_RECIPIENTS", () => allowlist(JSON.parse(recipients)));
+
+  const outboundAttempted = transport(env) === "jmap"
+    ? hasAnySetting(env, [
+        "EMAIL_SMTP_FROM", "EMAIL_SMTP_PORT", "EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD",
+        "EMAIL_JMAP_OUTBOUND_ENDPOINT", "EMAIL_JMAP_OUTBOUND_MAILBOX",
+        "EMAIL_OUTBOUND_RECIPIENTS", "EMAIL_OUTBOUND_ENABLED", "EMAIL_JMAP_SUBMIT",
+      ])
+    : hasAnySetting(env, [
+        "EMAIL_SMTP_HOST", "EMAIL_SMTP_PORT", "EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD",
+        "EMAIL_SMTP_FROM", "EMAIL_OUTBOUND_RECIPIENTS", "EMAIL_OUTBOUND_ENABLED",
+      ]);
+  if (!outboundAttempted) return;
+  return { grants: tools.map(tool => tool.name), recipients: parsedRecipients };
 }
 
 export function outboundPolicy(env: NodeJS.ProcessEnv): Policy | undefined {
   const auth = authorization(env);
   if (!auth) return;
   if (transport(env) !== "smtp") {
-    // Submission is opt-in because every request must declare the capability;
-    // without it the tools would only fail after their draft is already stored.
-    if (env.EMAIL_JMAP_SUBMIT !== "true") {
-      throw new PluginError("EMAIL_JMAP_SUBMIT=true is required for outbound on a JMAP mailbox.");
-    }
     const from = setting("EMAIL_SMTP_FROM", () => address(env.EMAIL_SMTP_FROM));
     return { ...auth, kind: "jmap", from };
   }
@@ -209,13 +241,9 @@ export async function send(
     provider = mailbox().provider;
     if (policy.kind === "jmap") {
       if (!provider.submissionSource || !provider.submit) throw new PluginError("Email replies unavailable.");
-      // The reply target comes from the original, but the draft must already carry
-      // it: a server may submit the stored draft and refuse one without a recipient.
       const original = await provider.replySource?.(args.messageId);
       if (!original) throw new PluginError("Email replies unavailable.");
       destination = replyHeaders(original.headers, original.subject);
-      const source = await provider.submissionSource(args.messageId, policy.from, destination.to, ccRecipients, attachments);
-      draftId = source.draftId;
     } else {
       if (!provider.replySource) throw new PluginError("Email replies unavailable.");
       const source = await provider.replySource(args.messageId);
@@ -233,6 +261,11 @@ export async function send(
     }
     const allowed = policy.recipients;
     if (allowed !== "*" && ccRecipients.some(item => !allowed.includes(item))) throw new PluginError("Email recipient is not authorized.");
+  }
+  if (name === "reply_text" && policy.kind === "jmap") {
+    // Check recipients before storing a draft so an unauthorized reply target never writes to the mailbox.
+    const source = await provider!.submissionSource!(args.messageId as string, policy.from, destination.to, ccRecipients, attachments);
+    draftId = source.draftId;
   }
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
   if (ccRecipients) letter.cc = ccRecipients;

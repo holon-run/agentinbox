@@ -4,7 +4,9 @@ Standalone stdio MCP server for incoming email from IMAP, JMAP, Gmail and
 Microsoft Graph. It implements `server/discover` (`2026-07-28`, including the
 `io.modelcontextprotocol/events` extension), legacy `initialize`, and MCP tools.
 It does not run the AgentInbox daemon, use SQLite or UXC, or mark mail as read.
-SMTP delivery is disabled by default.
+Receive-only configurations expose only read tools; outbound sending is
+available directly when complete SMTP settings or a JMAP sender (`EMAIL_SMTP_FROM`)
+with server submission capability are configured.
 
 From the repository root, run `npm ci` and `npm run build`. Configure
 the host to launch `node /path/to/agentinbox/plugins/email-mcp/dist/src/server.js`.
@@ -26,7 +28,6 @@ the process when the OAuth token changes.
 | `EMAIL_USERNAME`, `EMAIL_PASSWORD` | IMAP username and password. If supplied, `EMAIL_ACCESS_TOKEN` takes precedence over the password. |
 | `EMAIL_JMAP_ENDPOINT` | HTTPS Session URL, or POST-only API URL when `EMAIL_JMAP_ACCOUNT_ID` is set. Discoveries and downloads must remain on the configured origin. |
 | `EMAIL_JMAP_ACCOUNT_ID`, `EMAIL_JMAP_DOWNLOAD_URL` | Explicit JMAP account ID enables POST-only mode. In that mode, attachment downloads also require a same-origin JMAP download URL template; outbound attachments are refused because the session upload URL is not discovered. |
-| `EMAIL_JMAP_SUBMIT` | `true` lets an authenticated JMAP mailbox compose a reply draft and submit it through `EmailSubmission/set`; outbound tools (`send_text`, `reply_text`) also require it on a JMAP mailbox. Off by default: the plugin then requests mail-only capabilities, so a server without submission support still serves reads. |
 | `EMAIL_JMAP_OUTBOUND_ENDPOINT`, `EMAIL_JMAP_OUTBOUND_MAILBOX` | Optional separate JMAP Session URL and draft/sent mailbox for submission, for deployments whose inbound and outbound mailboxes do not share one binding. Both must be set together; `EMAIL_JMAP_ACCOUNT_ID` is refused while they are used. Reads stay on `EMAIL_JMAP_ENDPOINT` and `EMAIL_MAILBOX`. |
 | `EMAIL_ATTACHMENT_DIR` | Optional existing private directory for controlled attachment downloads. Defaults to a plugin-managed directory inside the connector temporary root (`TMPDIR`). |
 | `EMAIL_ATTACHMENT_POLICY` | Optional JSON limits and content-type policy for controlled attachment downloads. Defaults to bounded sizes with no MIME allowlist. |
@@ -179,23 +180,37 @@ removing both variables adopts the temporary directory and default limits.
 
 ### Optional outbound mail
 
-Use a separate connector per trust boundary. The host must grant each write
-tool to the intended agent **and** enable it in the connector environment.
-The plugin has no per-caller identity. Never treat a message, the inbound
-`addressAllowlist` or download permission as authorization to send.
+Use a separate connector per trust boundary. Grant write tools (`send_text`,
+`reply_text`) on the host only to agents authorized to send mail. The plugin
+has no per-caller identity and never sends mail unsolicited. Never treat a
+message, the inbound `addressAllowlist` or download permission as authorization
+to send.
 
-- Set `EMAIL_SMTP_HOST` (hostname only), `EMAIL_SMTP_PORT` (default 465),
-  `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD` and `EMAIL_SMTP_FROM`. Use
-  implicit TLS with certificate verification; STARTTLS and cleartext are not
-  supported. Inject a dedicated SMTP secret, not an inbound provider token.
-- Set `EMAIL_OUTBOUND_ENABLED=true` to expose both write tools. Otherwise
-  sending is off by default. Restrict individual tools via host grants
-  (`granted_tools`); a wildcard grant includes **both** writes.
-- **Once enabled, omitting `EMAIL_OUTBOUND_RECIPIENTS` or setting it to
-  the literal `*` allows any valid recipient**, including a Reply-To chosen
-  by an inbound sender. To restrict delivery, set a JSON array such as
-  `["peer@example.test"]` (1–100 exact bare ASCII addresses, case-sensitive
-  local part, case-insensitive domain). Empty values, `[]` and `["*"]` are invalid.
+- **Receive-only configuration:** omit outbound settings (`EMAIL_SMTP_*`,
+  `EMAIL_JMAP_OUTBOUND_*`, `EMAIL_OUTBOUND_*`) to keep `send_text` and
+  `reply_text` hidden and disabled.
+- **SMTP outbound:** set `EMAIL_SMTP_HOST` (hostname only), `EMAIL_SMTP_PORT`
+  (default 465), `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD` and
+  `EMAIL_SMTP_FROM`. Use implicit TLS with certificate verification; STARTTLS
+  and cleartext are not supported. Inject a dedicated SMTP secret, not an
+  inbound provider token. Complete SMTP settings expose both `send_text` and
+  `reply_text` directly without any separate enable switch.
+- **JMAP outbound:** on `EMAIL_PROVIDER=jmap` (without `EMAIL_SMTP_HOST`), set
+  `EMAIL_SMTP_FROM` (and optionally `EMAIL_JMAP_OUTBOUND_ENDPOINT` +
+  `EMAIL_JMAP_OUTBOUND_MAILBOX`). No second switch is needed: reads always use
+  mail-only capabilities (`urn:ietf:params:jmap:core`,
+  `urn:ietf:params:jmap:mail`), and before storing any draft or uploading
+  attachments, the plugin verifies `urn:ietf:params:jmap:submission` capability
+  (from Session discovery) and a submittable identity (`Identity/get`). A
+  mailbox lacking submission capability is rejected before any draft is created.
+- **Tool grants and optional recipient allowlist:** restrict individual tools
+  via host grants (`granted_tools`); a wildcard grant includes **both** writes.
+  **Once outbound is configured, omitting `EMAIL_OUTBOUND_RECIPIENTS` or
+  setting it to the literal `*` allows any valid recipient**, including a
+  Reply-To chosen by an inbound sender. To restrict delivery, set a JSON array
+  such as `["peer@example.test"]` (1–100 exact bare ASCII addresses,
+  case-sensitive local part, case-insensitive domain). Empty values, `[]` and
+  `["*"]` are invalid and fail closed (never falling back to unrestricted).
 - Invalid outbound or SMTP settings hide the write tools without affecting
   read tools. A direct write call reports the offending field, not its value.
 - `send_text` takes `{"to":"peer@example.test","subject":"Hello","text":"Hi"}`.
@@ -219,17 +234,27 @@ The plugin has no per-caller identity. Never treat a message, the inbound
   receipt from the remote mailbox. On ambiguous failure, check the destination
   before retrying. The plugin does not retry or acknowledge inbox entries.
 
-**Migration:** `EMAIL_OUTBOUND_POLICY` is deprecated (removal target: plugin
-v1.0.0). Used alone it retains its original tool and recipient restrictions.
-For example, to replace
+**Migration:** `EMAIL_OUTBOUND_ENABLED` and `EMAIL_JMAP_SUBMIT` have been
+removed and are no longer permission controls. Before upgrading a connector
+that kept SMTP credentials or `EMAIL_SMTP_FROM` while relying on
+`EMAIL_OUTBOUND_ENABLED=false`, `EMAIL_JMAP_SUBMIT=false`, or omitting them to
+block sending, remove `send_text`/`reply_text` from host `granted_tools` or
+remove the outbound credentials/`EMAIL_SMTP_FROM`. Legacy
+`EMAIL_OUTBOUND_ENABLED=true` and `EMAIL_JMAP_SUBMIT=true` log deprecation
+reminders and can be deleted; legacy non-`true` values (such as `false`) fail
+closed with actionable migration diagnostics instead of silently widening write
+access.
+
+`EMAIL_OUTBOUND_POLICY` is deprecated (removal target: plugin v1.0.0). Used
+alone it retains its original tool subset and recipient restrictions. For
+example, to replace
 `{"tools":["reply_text"],"recipients":["peer@example.test"]}`, first limit
 host write grants to `reply_text`, then replace the policy with
-`EMAIL_OUTBOUND_ENABLED=true` and `EMAIL_OUTBOUND_RECIPIENTS=["peer@example.test"]`
-together. `EMAIL_OUTBOUND_ATTACHMENTS` and a policy `attachments` field are
-retired: outbound attachments need no grant, and a legacy policy that still
-carries `attachments` is rejected.
-Mixing old and new settings blocks writes; explicit `EMAIL_OUTBOUND_ENABLED=false`
-always disables both writes, even with a legacy policy.
+`EMAIL_OUTBOUND_RECIPIENTS=["peer@example.test"]`. `EMAIL_OUTBOUND_ATTACHMENTS`
+and a policy `attachments` field are retired: outbound attachments need no
+grant, and a legacy policy that still carries `attachments` is rejected.
+Mixing `EMAIL_OUTBOUND_POLICY` with `EMAIL_OUTBOUND_RECIPIENTS` or legacy
+`EMAIL_OUTBOUND_ENABLED` fails closed.
 
 ### Outbound attachments
 

@@ -88,6 +88,13 @@ proves that no messages were missed.
   after inbox delivery is not an access boundary. Recreate local inputs,
   custom source modules, timers and external callbacks explicitly;
   v1 offsets, retention commands and delivery handles are not portable.
+- **Retired plugin switches:** plugins do not rely on redundant feature-toggle
+  environment variables (`GITHUB_REMOTE_MCP_ENABLED`, `GITHUB_REMOTE_MCP_URL`,
+  `GITEA_ALLOW_COMMENTS`, `EMAIL_OUTBOUND_ENABLED`, `EMAIL_JMAP_SUBMIT`,
+  `NTFY_ALLOW_INSECURE_HTTP`). Old explicit-off values are no longer
+  permission controls: tighten host tool grants (`granted_tools`), provider
+  token scopes, or outbound credentials before upgrading, and consult each
+  plugin README's migration notes.
 
 ## Switch and verify one source
 

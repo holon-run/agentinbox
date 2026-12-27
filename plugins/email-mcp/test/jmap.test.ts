@@ -95,12 +95,12 @@ function harness() {
       });
     },
     // Script a JMAP method call to an API URL other than the default inbound one.
-    callAt(api: string, method: string, result: Json, argsCheck?: (args: Json) => void) {
+    callAt(api: string, method: string, result: Json, argsCheck?: (args: Json) => void, submit = false) {
       steps.push((url, init) => {
         assert.equal(init.method, "POST");
         assert.equal(url.href, api);
         const { using, methodCalls } = JSON.parse(String(init.body));
-        assert.deepEqual(using, [CORE, MAIL, SUBMISSION]);
+        assert.deepEqual(using, submit ? [CORE, MAIL, SUBMISSION] : [CORE, MAIL]);
         const [[actualMethod, args, callId]] = methodCalls;
         assert.equal(actualMethod, method);
         assert.equal(args.accountId, ACCOUNT);
@@ -195,17 +195,21 @@ test("JMAP submission uploads attachment blobs and references them from the draf
   writeFileSync(path, "attachment body");
 
   const mock = harness();
-  const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher, submit: true });
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
-  mock.session();
-  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  mock.session({
+    capabilities: { [CORE]: { maxObjectsInGet: 1 }, [MAIL]: {}, [SUBMISSION]: {} },
+    accounts: { [ACCOUNT]: { accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} } } },
+  });
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
   mock.call("Mailbox/get", { list: [
     { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
-  ] }, undefined, "Mailbox/get", true);
+  ] });
   mock.upload("upl1", "text/plain", "attachment body");
   mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
     assert.deepEqual(args.create, { d: {
@@ -215,8 +219,7 @@ test("JMAP submission uploads attachment blobs and references them from the draf
       attachments: [{ blobId: "upl1", type: "text/plain", name: "notes.txt", disposition: "attachment" }],
       mailboxIds: { drafts1: true }, keywords: { $seen: true },
     } });
-  }, "Email/set", true);
-  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  });
   mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
   mock.call("EmailSubmission/get", { list: [{ id: "sub1", emailId: "draft1", undoStatus: "final" }] },
     undefined, "EmailSubmission/get", true);
@@ -231,14 +234,15 @@ test("JMAP submission uploads attachment blobs and references them from the draf
 test("JMAP attachment uploads require a same-origin upload URL template", async () => {
   const attachment = { filename: "notes.txt", contentType: "text/plain", content: Buffer.from("notes") };
   const boxes = (mock: ReturnType<typeof harness>) => {
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
+    mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
     mock.call("Mailbox/get", { list: [
       { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
-    ] }, undefined, "Mailbox/get", true);
+    ] });
   };
   // Explicit account mode never fetches the session, so uploads fail clearly.
   const explicit = harness();
-  const direct = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: explicit.fetcher, submit: true });
+  const direct = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: explicit.fetcher });
   boxes(explicit);
   await assert.rejects(direct.submissionDraft({
     from: "me@example.test", to: "peer@example.test", subject: "Hello", text: "Hi", attachments: [attachment],
@@ -251,9 +255,13 @@ test("JMAP attachment uploads require a same-origin upload URL template", async 
     ["https://{accountId}.example.test/upload", /upload URL template/],
   ] as const) {
     const mock = harness();
-    mock.session({ uploadUrl });
+    mock.session({
+      uploadUrl,
+      capabilities: { [CORE]: { maxObjectsInGet: 1 }, [MAIL]: {}, [SUBMISSION]: {} },
+      accounts: { [ACCOUNT]: { accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} } } },
+    });
     boxes(mock);
-    const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher, submit: true });
+    const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher });
     await assert.rejects(provider.submissionDraft({
       from: "me@example.test", to: "peer@example.test", subject: "Hello", text: "Hi", attachments: [attachment],
     }), error);
@@ -261,16 +269,16 @@ test("JMAP attachment uploads require a same-origin upload URL template", async 
   }
 });
 
-test("JMAP declares submission only when the mailbox is configured to submit", async () => {
-  // A read-only mailbox must not advertise a capability its server may reject
-  // outright; the same provider with submit support declares it on every call.
-  for (const submit of [false, true]) {
-    const mock = harness();
-    const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit });
-    mock.call("Email/get", { list: [message("m")], notFound: [] }, undefined, "Email/get", submit);
-    assert.equal((await provider.inspect("m")).messageId, "m");
-    mock.done();
-  }
+test("JMAP keeps read calls on mail-only capabilities even when submission is supported", async () => {
+  const mock = harness();
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: mock.fetcher });
+  mock.session({
+    capabilities: { [CORE]: { maxObjectsInGet: 1 }, [MAIL]: {}, [SUBMISSION]: {} },
+    accounts: { [ACCOUNT]: { accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} } } },
+  });
+  mock.call("Email/get", { list: [message("m")], notFound: [] });
+  assert.equal((await provider.inspect("m")).messageId, "m");
+  mock.done();
 });
 
 test("JMAP mail-only requests omit submission unless the mailbox supports it", async () => {
@@ -633,7 +641,7 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
     ],
   };
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
@@ -641,19 +649,20 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
   // Each scenario gets a fresh harness so no case can borrow another's responses.
   const reply = async (lookup: Json) => {
     const mock = harness();
-    const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
-    mock.call("Email/get", { list: [original], notFound: [] }, undefined, "Email/get", true);
+    const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+    mock.call("Email/get", { list: [original], notFound: [] });
     // The reply target comes from a header-only read, which also proves the
     // original belongs to the configured mailbox or a folder nested inside it.
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] }, undefined, "Mailbox/get", true);
-    // Copying the body re-reads the original and re-checks its mailbox membership
-    // before the draft resolves the configured INBOX's drafts folder.
-    mock.call("Email/get", { list: [original], notFound: [] }, undefined, "Email/get", true);
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] }, undefined, "Mailbox/get", true);
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] }, undefined, "Mailbox/get", true);
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
+    // Copying the body re-reads the original and re-checks its mailbox membership,
+    // then verifies submission capability/identity before storing any draft.
+    mock.call("Email/get", { list: [original], notFound: [] });
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
+    mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
     // The mailbox composes the MIME message, so only the resolved target, the host
     // sender, one plain text part and a drafts mailbox may be sent.
     // The drafts role already marks the message; a server that re-evaluates an
@@ -669,8 +678,7 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
         textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
         mailboxIds: { drafts1: true }, keywords: { $seen: true },
       } });
-    }, "Email/set", true);
-    mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+    });
     mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, (args) => {
       assert.deepEqual(args.create, { s: { emailId: "draft1", identityId: "identity1" } });
     }, "EmailSubmission/set", true);
@@ -705,18 +713,19 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
 
 test("JMAP new mail creates one plain text draft and submits it once", async () => {
   const mock = harness();
-  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
   // Sending from the configured mailbox must not pick another mailbox's drafts folder.
-  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
   mock.call("Mailbox/get", { list: [
     { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
     { id: "shared-drafts", role: "drafts", parentId: "other" },
-  ] }, undefined, "Mailbox/get", true);
+  ] });
   // A new message has no original to copy, so only the host sender, the approved
   // recipient, the subject and one plain text part may reach the server.
   // An explicit `$draft` keyword is omitted: the drafts role already marks the
@@ -728,8 +737,7 @@ test("JMAP new mail creates one plain text draft and submits it once", async () 
       textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
       mailboxIds: { drafts1: true }, keywords: { $seen: true },
     } });
-  }, "Email/set", true);
-  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  });
   mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, (args) => {
     assert.deepEqual(args.create, { s: { emailId: "draft1", identityId: "identity1" } });
   }, "EmailSubmission/set", true);
@@ -744,17 +752,17 @@ test("JMAP new mail creates one plain text draft and submits it once", async () 
 
 test("JMAP drafts carry authorized Cc recipients and refuse unlisted ones", async () => {
   const mock = harness();
-  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({
       tools: ["send_text"], recipients: ["peer@example.test", "copy@example.test"],
     }),
   });
   assert.equal(policy?.kind, "jmap");
-  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] }, undefined, "Mailbox/get", true);
-  mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] },
-    undefined, "Mailbox/get", true);
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
   mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
     assert.deepEqual(args.create, { d: {
       from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], cc: [{ email: "copy@example.test" }],
@@ -762,8 +770,7 @@ test("JMAP drafts carry authorized Cc recipients and refuse unlisted ones", asyn
       textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
       mailboxIds: { drafts1: true }, keywords: { $seen: true },
     } });
-  }, "Email/set", true);
-  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  });
   mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
   mock.call("EmailSubmission/get", { list: [{ id: "sub1", emailId: "draft1", undoStatus: "final" }] },
     undefined, "EmailSubmission/get", true);
@@ -779,21 +786,22 @@ test("JMAP drafts carry authorized Cc recipients and refuse unlisted ones", asyn
   mock.done();
 });
 
-// A `send_text` run resolves the drafts mailbox, stores the draft and resolves
-// the identity before submitting; only the submission exchange varies per case.
+// A `send_text` run verifies submission capability/identity first, then resolves
+// the drafts mailbox and stores the draft before submitting; only the submission
+// exchange varies per case.
 function newMailExchange(mock: ReturnType<typeof harness>) {
-  mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
   mock.call("Mailbox/get", { list: [
     { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
-  ] }, undefined, "Mailbox/get", true);
-  mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, undefined, "Email/set", true);
-  mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  ] });
+  mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} });
 }
 
 function sendNewMail(mock: ReturnType<typeof harness>) {
-  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher, submit: true });
+  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
   });
   assert.equal(policy?.kind, "jmap");
@@ -827,10 +835,11 @@ test("JMAP submission keeps method errors and draft failures definite", async ()
   // Draft creation happens before submission, so a transport failure there is a
   // definite failure that may be retried (at most a stray draft remains).
   const draft = harness();
-  draft.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] }, undefined, "Mailbox/get", true);
+  draft.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
+  draft.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
   draft.call("Mailbox/get", { list: [
     { id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" },
-  ] }, undefined, "Mailbox/get", true);
+  ] });
   draft.httpError("Email/set", 502);
   await assert.rejects(sendNewMail(draft), /HTTP 502/);
   draft.done();
@@ -875,22 +884,73 @@ test("JMAP submission lookup keeps a lost response unproven", async () => {
   }
 });
 
-test("JMAP outbound requires EMAIL_JMAP_SUBMIT", () => {
-  const base = {
-    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
-    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["send_text"], recipients: ["peer@example.test"] }),
+test("JMAP outbound works without EMAIL_JMAP_SUBMIT and rejects missing submission capability before creating a draft", async () => {
+  // Without EMAIL_OUTBOUND_ENABLED or EMAIL_JMAP_SUBMIT, EMAIL_SMTP_FROM configures JMAP outbound directly.
+  const policy = outboundPolicy({ EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test" });
+  assert.equal(policy?.kind, "jmap");
+  assert.deepEqual(policy?.grants, ["send_text", "reply_text"]);
+
+  // Receive-only JMAP (no EMAIL_SMTP_FROM) keeps outbound off.
+  assert.equal(outboundPolicy({ EMAIL_PROVIDER: "jmap" }), undefined);
+
+  // Legacy EMAIL_JMAP_SUBMIT=false fails closed with an actionable migration diagnostic.
+  assert.throws(
+    () => outboundPolicy({ EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test", EMAIL_JMAP_SUBMIT: "false" }),
+    /EMAIL_JMAP_SUBMIT has been removed/,
+  );
+
+  // Session lacking urn:ietf:params:jmap:submission still serves reads but rejects send_text BEFORE any upload or draft.
+  const noSubmitSession = harness();
+  const sessionProvider = new Jmap(TOKEN, "INBOX", { endpoint: SESSION, fetcher: noSubmitSession.fetcher });
+  noSubmitSession.session(); // mail-only capabilities (no SUBMISSION)
+  await assert.rejects(
+    send(policy, "send_text", { to: "peer@example.test", subject: "Hello", text: "Hi" },
+      () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider: sessionProvider }),
+      async () => { throw new Error("SMTP must not run"); }),
+    /does not support email submission/,
+  );
+  // Zero Identity/get, zero Mailbox/get, zero Email/set, zero EmailSubmission/set calls were made.
+  noSubmitSession.done();
+
+  // Session lacking urn:ietf:params:jmap:submission also rejects reply_text BEFORE creating a draft.
+  const replyOriginal = {
+    id: "msg~1", subject: "Topic", mailboxIds: { inbox1: true },
+    bodyStructure: { partId: "p1", type: "text/plain", size: 4 },
+    bodyValues: { p1: { value: "Body" } },
+    headers: [{ name: "Message-ID", value: "<parent@example.test>" }, { name: "From", value: "peer@example.test" }],
   };
-  // Without the opt-in every submission request would omit the capability and
-  // fail only after the draft was already stored.
-  assert.throws(() => outboundPolicy(base), /EMAIL_JMAP_SUBMIT/);
-  assert.equal(outboundPolicy({ ...base, EMAIL_JMAP_SUBMIT: "true" })?.kind, "jmap");
+  noSubmitSession.call("Email/get", { list: [replyOriginal], notFound: [] });
+  noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
+  noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
+  noSubmitSession.call("Email/get", { list: [replyOriginal], notFound: [] });
+  noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
+  noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
+  await assert.rejects(
+    send(policy, "reply_text", { messageId: "msg~1", text: "Thanks" },
+      () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider: sessionProvider }),
+      async () => { throw new Error("SMTP must not run"); }),
+    /does not support email submission/,
+  );
+  noSubmitSession.done();
+
+  // POST-only mode (explicit accountId, no Session GET) rejects via Identity/get BEFORE any draft is created.
+  const postOnly = harness();
+  const postOnlyProvider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: postOnly.fetcher });
+  postOnly.call("Identity/get", { type: "unknownCapability" }, undefined, "error", true);
+  await assert.rejects(
+    send(policy, "send_text", { to: "peer@example.test", subject: "Hello", text: "Hi" },
+      () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider: postOnlyProvider }),
+      async () => { throw new Error("SMTP must not run"); }),
+    /JMAP method failed/,
+  );
+  postOnly.done();
 });
 
 test("JMAP submission refuses non plain text originals", async () => {
   const mock = harness();
   const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
   const policy = outboundPolicy({
-    EMAIL_PROVIDER: "jmap", EMAIL_JMAP_SUBMIT: "true", EMAIL_SMTP_FROM: "me@example.test",
+    EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
     EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
   });
   const base = {
@@ -928,12 +988,16 @@ test("JMAP submission refuses non plain text originals", async () => {
 test("JMAP outbound session and mailbox are independent of inbound reads", async () => {
   const mock = harness();
   const provider = new Jmap(TOKEN, "inbox~mbx", {
-    endpoint: SESSION, fetcher: mock.fetcher, submit: true,
+    endpoint: SESSION, fetcher: mock.fetcher,
     outboundEndpoint: OUTBOUND_SESSION, outboundMailbox: "outbox~mbx",
   });
   // Only the outbound session is discovered for a send: reads stay on the
   // configured inbound endpoint and never touch the outbound session.
-  mock.sessionAt(OUTBOUND_SESSION);
+  mock.sessionAt(OUTBOUND_SESSION, {
+    capabilities: { [CORE]: { maxObjectsInGet: 1 }, [MAIL]: {}, [SUBMISSION]: {} },
+    accounts: { [ACCOUNT]: { accountCapabilities: { [MAIL]: {}, [SUBMISSION]: {} } } },
+  });
+  mock.callAt(OUTBOUND_API, "Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, true);
   // Drafts/sent roles are resolved inside the configured outbound mailbox.
   mock.callAt(OUTBOUND_API, "Mailbox/get", { list: [
     { id: "outbox~mbx", name: "Outbox", role: "inbox" },
@@ -951,9 +1015,8 @@ test("JMAP outbound session and mailbox are independent of inbound reads", async
       mailboxIds: { "outbound~drafts": true }, keywords: { $seen: true },
     } });
   });
-  mock.callAt(OUTBOUND_API, "Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" });
-  mock.callAt(OUTBOUND_API, "EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} });
-  mock.callAt(OUTBOUND_API, "EmailSubmission/get", { list: [{ id: "sub1", undoStatus: "final" }] });
+  mock.callAt(OUTBOUND_API, "EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, true);
+  mock.callAt(OUTBOUND_API, "EmailSubmission/get", { list: [{ id: "sub1", undoStatus: "final" }] }, undefined, true);
   assert.equal(await provider.submissionDraft({ from: "me@example.test", to: "peer@example.test", subject: "Hello", text: "Hi" }), "draft1");
   assert.equal(await provider.submit("draft1", "me@example.test"), "sub1");
   mock.done();

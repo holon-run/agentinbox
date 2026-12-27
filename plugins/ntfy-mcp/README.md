@@ -33,12 +33,20 @@ arguments can only choose a topic from that allowlist.
 
 | Environment variable | Purpose |
 | --- | --- |
-| `NTFY_BASE_URL` | Required. Server base URL, e.g. `https://ntfy.example.com` or `https://example.com/ntfy` for a path prefix. HTTPS is required; plain `http` is rejected unless `NTFY_ALLOW_INSECURE_HTTP=true`. |
+| `NTFY_BASE_URL` | Required. Server base URL, e.g. `https://ntfy.example.com`, `https://example.com/ntfy` for a path prefix, or `http://...`. Both `http` and `https` are accepted without network-range checks; `http` logs a non-blocking plaintext risk warning (without secrets or message content). Other schemes, embedded credentials, queries, fragments, and redirects are rejected. |
 | `NTFY_TOPICS` | Required. Comma-separated allowlist, 1-10 names matching ntfy's `[-_A-Za-z0-9]{1,64}` grammar. |
 | `NTFY_ACCESS_TOKEN` | Optional bearer access token. The host must inject it from its secret store and restart the process when it rotates. |
 | `NTFY_INSTANCE_ID` | Optional stable identifier for this server/account binding. Defaults to the normalized base URL. Changing it invalidates stored cursors. |
-| `NTFY_ALLOW_INSECURE_HTTP` | Set to `true` only for a trusted local instance, e.g. `http://127.0.0.1:2586`. |
 | `NTFY_PUBLISH_POLICY` | Optional JSON policy that enables the publish tool. Publishing is disabled when this is unset. |
+
+**Migration:** `NTFY_ALLOW_INSECURE_HTTP` has been removed and is no longer a
+transport gate. User-specified `http://` and `https://` URLs both work directly;
+`http://` emits a non-blocking plaintext risk warning to stderr. Legacy
+`NTFY_ALLOW_INSECURE_HTTP=true` logs a deprecation reminder and can be deleted.
+A legacy non-`true` value (such as `false`) paired with an `http://` URL fails
+closed with a migration diagnostic so existing HTTPS-only configurations are not
+silently widened—switch `NTFY_BASE_URL` to `https://` or remove
+`NTFY_ALLOW_INSECURE_HTTP`.
 
 The plugin never reads `~/.uxc/`, Holon stores, or agent state. Credentials,
 error bodies from ntfy, and attachment URLs are never echoed into events.

@@ -143,15 +143,33 @@ test("events/poll with a cursor from another event kind fails closed", async () 
   assert.deepEqual(response.error?.data, { field: "cursor", reason: "wrong_kind" });
 });
 
-test("tools/call with an unknown tool fails with -32602", async () => {
-  const response = await handleRpcMessage({
-    jsonrpc: "2.0",
-    id: 9,
-    method: "tools/call",
-    params: { name: "nope", arguments: {} },
-  });
-  assert.ok(response);
-  assert.equal(response.error?.code, -32602);
+test("tools/call with an unknown tool fails with -32602 when remote proxy is disabled and explains missing credentials by default", async () => {
+  const nativeOnly = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "nope", arguments: {} },
+    },
+    { env: {}, remoteProxy: null },
+  );
+  assert.ok(nativeOnly);
+  assert.equal(nativeOnly.error?.code, -32602);
+
+  const missingCreds = await handleRpcMessage(
+    {
+      jsonrpc: "2.0",
+      id: 19,
+      method: "tools/call",
+      params: { name: "pull_request_read", arguments: {} },
+    },
+    { env: {} },
+  );
+  assert.ok(missingCreds && !missingCreds.error);
+  const result = missingCreds.result as { isError?: boolean; structuredContent?: Record<string, unknown>; content: Array<{ text: string }> };
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent?.kind, "config_error");
+  assert.match(result.content[0].text, /GITHUB_REMOTE_MCP_TOKEN/);
 });
 
 test("upstream GitHub failures surface as sanitized -32000 errors", async () => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
-import { gitea, RequestFailure } from "./api";
+import { gitea, legacyCommentSwitch, RequestFailure } from "./api";
 import { follow, followTools, validRepo } from "./follow";
 import { InvalidCursorError, poll } from "./events";
 
@@ -12,9 +12,10 @@ const inputSchema = { type: "object", properties, additionalProperties: false, r
 const tools = [
   ...followTools,
   { name: "get_pull_request", description: "Read a Gitea pull request", inputSchema },
-  { name: "add_comment", description: "Post one issue or PR comment (requires explicit write opt-in)",
+  { name: "add_comment", description: "Post one issue or PR comment using GITEA_TOKEN and server write permission",
     inputSchema: { ...inputSchema, properties: { ...properties, body: { type: "string" } }, required: ["repo", "number", "body"] } },
 ];
+const defaultLog = (message: string) => { process.stderr.write(`agentinbox-gitea-mcp: ${message}\n`); };
 const events = [
   { name: "gitea.pr.activity", description: "PR changes, comments, reviews and terminal state" },
   { name: "gitea.pr.checks_settled", description: "Converged head commit statuses and PR terminal state" },
@@ -53,7 +54,12 @@ async function call(name: string, args: Obj, api: () => ReturnType<typeof gitea>
   }
 }
 
-export async function handle(frame: unknown, api = () => gitea(process.env)) {
+export async function handle(
+  frame: unknown,
+  api?: () => ReturnType<typeof gitea>,
+  env: NodeJS.ProcessEnv = process.env,
+  log: (message: string) => void = defaultLog,
+) {
   const id = object(frame) && (typeof frame.id === "string" || typeof frame.id === "number") ? frame.id : null;
   const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
   const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -62,6 +68,7 @@ export async function handle(frame: unknown, api = () => gitea(process.env)) {
   if (id === null || (frame.params !== undefined && !object(frame.params))) return fail(-32602, "Invalid parameters");
   const params = frame.params ?? {};
   const { name, arguments: args = {} } = params;
+  const resolveApi = api ?? (() => gitea(env, fetch, log));
   switch (frame.method) {
     case "server/discover":
       return ok({ resultType: "complete", supportedVersions: [modern], capabilities,
@@ -70,10 +77,26 @@ export async function handle(frame: unknown, api = () => gitea(process.env)) {
       return ok({ protocolVersion: params.protocolVersion === modern ? modern : "2025-11-25", capabilities, serverInfo });
     case "ping": return ok({});
     case "events/list": return ok({ resultType: "complete", events });
-    case "tools/list": return ok({ resultType: "complete", tools });
-    case "tools/call":
+    case "tools/list": {
+      const legacy = legacyCommentSwitch(env);
+      if (legacy.blocked && legacy.error) {
+        log(legacy.error);
+        return ok({ resultType: "complete", tools: tools.filter(t => t.name !== "add_comment") });
+      }
+      if (legacy.warning) log(legacy.warning);
+      return ok({ resultType: "complete", tools });
+    }
+    case "tools/call": {
       if (typeof name !== "string" || !tools.some(t => t.name === name) || !object(args)) return fail(-32602, "Invalid tool");
-      return ok(await call(name, args, api));
+      if (name === "add_comment") {
+        const legacy = legacyCommentSwitch(env);
+        if (legacy.blocked && legacy.error) {
+          log(legacy.error);
+          return ok({ isError: true, content: [{ type: "text", text: legacy.error }] });
+        }
+      }
+      return ok(await call(name, args, resolveApi));
+    }
     case "events/poll": {
       if (typeof name !== "string" || !events.some(e => e.name === name)) return fail(-32023, "Unknown event");
       const { cursor = null, maxEvents = 100 } = params;
@@ -82,7 +105,7 @@ export async function handle(frame: unknown, api = () => gitea(process.env)) {
       let pr;
       try { pr = target(args); } catch { return fail(-32602, "Invalid PR"); }
       try {
-        return ok(await poll(name, pr, cursor, Math.min(maxEvents, 100), api()));
+        return ok(await poll(name, pr, cursor, Math.min(maxEvents, 100), resolveApi()));
       } catch (error) {
         if (error instanceof InvalidCursorError) return fail(-32602, error.message);
         return fail(-32000, "Gitea poll failed; check configuration, access and history size");
@@ -93,9 +116,15 @@ export async function handle(frame: unknown, api = () => gitea(process.env)) {
 }
 
 async function main() {
+  const logged = new Set<string>();
+  const logOnce = (message: string) => {
+    if (logged.has(message)) return;
+    logged.add(message);
+    defaultLog(message);
+  };
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     let response;
-    try { response = await handle(JSON.parse(line)); }
+    try { response = await handle(JSON.parse(line), undefined, process.env, logOnce); }
     catch { response = { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } }; }
     if (response) process.stdout.write(JSON.stringify(response) + "\n");
   }
