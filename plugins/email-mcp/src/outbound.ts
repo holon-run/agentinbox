@@ -234,21 +234,14 @@ export async function send(
   const ccRecipients = Object.hasOwn(args, "cc") ? ccList(args.cc) : undefined;
   const attachments = Object.hasOwn(args, "attachments") ? await loadAttachments(args.attachments) : undefined;
   let destination;
-  let draftId;
-  let provider;
   if (name === "reply_text") {
     if (!goodId(args.messageId)) throw new InvalidParams("Invalid original message ID.");
-    provider = mailbox().provider;
-    if (policy.kind === "jmap") {
-      if (!provider.submissionSource || !provider.submit) throw new PluginError("Email replies unavailable.");
-      const original = await provider.replySource?.(args.messageId);
-      if (!original) throw new PluginError("Email replies unavailable.");
-      destination = replyHeaders(original.headers, original.subject);
-    } else {
-      if (!provider.replySource) throw new PluginError("Email replies unavailable.");
-      const source = await provider.replySource(args.messageId);
-      destination = replyHeaders(source.headers, source.subject);
+    const provider = mailbox().provider;
+    if (!provider.replySource || (policy.kind === "jmap" && (!provider.submissionDraft || !provider.submit))) {
+      throw new PluginError("Email replies unavailable.");
     }
+    const source = await provider.replySource(args.messageId);
+    destination = replyHeaders(source.headers, source.subject);
   } else {
     destination = { to: address(args.to), subject: subject(args.subject) };
   }
@@ -262,11 +255,6 @@ export async function send(
     const allowed = policy.recipients;
     if (allowed !== "*" && ccRecipients.some(item => !allowed.includes(item))) throw new PluginError("Email recipient is not authorized.");
   }
-  if (name === "reply_text" && policy.kind === "jmap") {
-    // Check recipients before storing a draft so an unauthorized reply target never writes to the mailbox.
-    const source = await provider!.submissionSource!(args.messageId as string, policy.from, destination.to, ccRecipients, attachments);
-    draftId = source.draftId;
-  }
   const letter: Letter = { ...destination, from: policy.from, text: args.text, messageId: `<${randomUUID()}@${policy.from.split("@")[1]}>` };
   if (ccRecipients) letter.cc = ccRecipients;
   if (attachments) letter.attachments = attachments;
@@ -276,7 +264,10 @@ export async function send(
       const p = mailbox().provider;
       const submitDraft = p.submit;
       if (!p.submissionDraft || !submitDraft) throw new PluginError("Email sending unavailable.");
-      if (!draftId) draftId = await p.submissionDraft({ from: letter.from, to: letter.to, subject: letter.subject, text: letter.text, cc: letter.cc, attachments: letter.attachments });
+      const draftId = await p.submissionDraft({
+        from: letter.from, to: letter.to, subject: letter.subject, text: letter.text,
+        cc: letter.cc, inReplyTo: letter.inReplyTo, references: letter.references, attachments: letter.attachments,
+      });
       const submissionId = await submitDraft.call(p, draftId, letter.from);
       // A server-composed message has no plugin-chosen RFC Message-ID to report.
       return { status: "accepted", submissionId };

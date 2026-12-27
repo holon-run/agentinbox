@@ -631,8 +631,12 @@ test("JMAP never sends OAuth to cross-origin discovery or download URLs", async 
 test("JMAP submission composes one draft per reply and never claims an unverified receipt", async () => {
   const original = {
     id: "msg~1", subject: "Topic", mailboxIds: { inbox1: true },
-    bodyStructure: { partId: "p1", type: "text/plain", size: 4 },
-    bodyValues: { p1: { value: "Body" } },
+    cc: [{ email: "unsolicited-cc@example.test" }],
+    bcc: [{ email: "unsolicited-bcc@example.test" }],
+    replyTo: [{ email: "spoof@example.test" }],
+    sentAt: "2026-01-01T00:00:00Z",
+    bodyStructure: { partId: "p1", type: "text/plain", size: 23 },
+    bodyValues: { p1: { value: "Sensitive original body" } },
     headers: [
       { name: "Message-ID", value: "<parent@example.test>" }, { name: "From", value: "Other <other@example.test>" },
       { name: "Reply-To", value: "peer@example.test" }, { name: "Subject", value: "Topic" },
@@ -650,34 +654,30 @@ test("JMAP submission composes one draft per reply and never claims an unverifie
   const reply = async (lookup: Json) => {
     const mock = harness();
     const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
-    mock.call("Email/get", { list: [original], notFound: [] });
+    mock.call("Email/get", { list: [original], notFound: [] }, (args) => {
+      assert.equal(args.fetchTextBodyValues, undefined);
+      assert.ok(!Array.isArray(args.properties) || (!args.properties.includes("bodyValues") && !args.properties.includes("bodyStructure")));
+    });
     // The reply target comes from a header-only read, which also proves the
     // original belongs to the configured mailbox or a folder nested inside it.
     mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
     mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
-    // Copying the body re-reads the original and re-checks its mailbox membership,
-    // then verifies submission capability/identity before storing any draft.
-    mock.call("Email/get", { list: [original], notFound: [] });
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
+    // Verify submission capability/identity before storing any draft.
     mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
     mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
     mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
-    // The mailbox composes the MIME message, so only the resolved target, the host
-    // sender, one plain text part and a drafts mailbox may be sent.
-    // The drafts role already marks the message; a server that re-evaluates an
-    // explicit `$draft` keyword may refuse to submit it (Mailflare does).
+    // The draft must carry ONLY the caller's reply text, validated threading
+    // headers, and authorized recipients — never the original body or upstream cc/bcc.
     mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
       assert.deepEqual(args.create, { d: {
-        from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], subject: "Topic",
-        inReplyTo: ["<grandparent@example.test>"],
-        // The original's References chain is copied unchanged; the server appends
-        // the thread's own IDs when it composes the outbound message.
-        references: ["<root@example.test>"],
-        bodyValues: { b1: { value: "Body" } },
+        from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }], subject: "Re: Topic",
+        inReplyTo: ["<parent@example.test>"],
+        references: ["<root@example.test>", "<parent@example.test>"],
+        bodyValues: { b1: { value: "Thanks" } },
         textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
         mailboxIds: { drafts1: true }, keywords: { $seen: true },
       } });
+      assert.doesNotMatch(JSON.stringify(args.create), /Sensitive original body|unsolicited-cc|unsolicited-bcc|spoof/);
     });
     mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, (args) => {
       assert.deepEqual(args.create, { s: { emailId: "draft1", identityId: "identity1" } });
@@ -915,13 +915,8 @@ test("JMAP outbound works without EMAIL_JMAP_SUBMIT and rejects missing submissi
   // Session lacking urn:ietf:params:jmap:submission also rejects reply_text BEFORE creating a draft.
   const replyOriginal = {
     id: "msg~1", subject: "Topic", mailboxIds: { inbox1: true },
-    bodyStructure: { partId: "p1", type: "text/plain", size: 4 },
-    bodyValues: { p1: { value: "Body" } },
     headers: [{ name: "Message-ID", value: "<parent@example.test>" }, { name: "From", value: "peer@example.test" }],
   };
-  noSubmitSession.call("Email/get", { list: [replyOriginal], notFound: [] });
-  noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
-  noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
   noSubmitSession.call("Email/get", { list: [replyOriginal], notFound: [] });
   noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
   noSubmitSession.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
@@ -946,40 +941,56 @@ test("JMAP outbound works without EMAIL_JMAP_SUBMIT and rejects missing submissi
   postOnly.done();
 });
 
-test("JMAP submission refuses non plain text originals", async () => {
-  const mock = harness();
-  const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+test("JMAP replies send caller text when original has no copyable plain text and never inherit upstream cc/bcc", async () => {
   const policy = outboundPolicy({
     EMAIL_PROVIDER: "jmap", EMAIL_SMTP_FROM: "me@example.test",
-    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test"] }),
+    EMAIL_OUTBOUND_POLICY: JSON.stringify({ tools: ["reply_text"], recipients: ["peer@example.test", "copy@example.test"] }),
   });
   const base = {
-    id: "msg~1", subject: "Topic", mailboxIds: { inbox1: true }, bodyValues: { p1: { value: "Body" } },
+    id: "msg~1", subject: "Topic", mailboxIds: { inbox1: true },
+    cc: [{ email: "leak-cc@example.test" }],
+    bcc: [{ email: "leak-bcc@example.test" }],
     headers: [{ name: "Message-ID", value: "<parent@example.test>" }, { name: "From", value: "peer@example.test" }],
   };
-  const attempt = async (bodyStructure: Json) => {
-    // The reply target is resolved first, then the body guard runs before any
-    // mailbox or draft request.
-    mock.call("Email/get", { list: [{ ...base, bodyStructure }], notFound: [] });
+  const cases: Array<{ extra: Json; cc?: string[] }> = [
+    { extra: { bodyStructure: { partId: "p1", type: "text/html", size: 20 }, bodyValues: { p1: { value: "<p>secret html</p>" } } } },
+    { extra: { bodyStructure: { type: "multipart/alternative", parts: [] } } },
+    { extra: { bodyStructure: { partId: "p1", type: "text/plain", isTruncated: true }, bodyValues: { p1: { value: "secret truncated" } } } },
+    { extra: {}, cc: ["copy@example.test"] },
+  ];
+  for (const scenario of cases) {
+    const mock = harness();
+    const provider = new Jmap(TOKEN, "INBOX", { endpoint: ENDPOINT, accountId: ACCOUNT, fetcher: mock.fetcher });
+    mock.call("Email/get", { list: [{ ...base, ...scenario.extra }], notFound: [] });
     mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
-    mock.call("Email/get", { list: [{ ...base, bodyStructure }], notFound: [] });
-    // The copy path re-checks the configured mailbox before rejecting the body shape.
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
+    mock.call("Identity/get", { list: [{ id: "identity1" }], primaryIdentityId: "identity1" }, undefined, "Identity/get", true);
     mock.call("Mailbox/get", { list: [{ id: "inbox1", name: "Localized Inbox", role: "inbox" }] });
-    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }] });
-    await assert.rejects(
-      send(policy, "reply_text", { messageId: "msg~1", text: "Thanks" },
-        () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider }), async () => {}),
-      /not plain text/,
+    mock.call("Mailbox/get", { list: [{ id: "inbox1", role: "inbox" }, { id: "drafts1", role: "drafts", parentId: "inbox1" }] });
+    mock.call("Email/set", { created: { d: { id: "draft1" } }, notCreated: {} }, (args) => {
+      assert.deepEqual(args.create, { d: {
+        from: [{ email: "me@example.test" }], to: [{ email: "peer@example.test" }],
+        ...(scenario.cc ? { cc: scenario.cc.map(email => ({ email })) } : {}),
+        subject: "Re: Topic",
+        inReplyTo: ["<parent@example.test>"],
+        references: ["<parent@example.test>"],
+        bodyValues: { b1: { value: "Thanks" } },
+        textBody: [{ partId: "b1", type: "text/plain" }], htmlBody: [],
+        mailboxIds: { drafts1: true }, keywords: { $seen: true },
+      } });
+      assert.doesNotMatch(JSON.stringify(args.create), /secret html|secret truncated|leak-cc|leak-bcc/);
+    });
+    mock.call("EmailSubmission/set", { created: { s: { id: "sub1" } }, notCreated: {} }, undefined, "EmailSubmission/set", true);
+    mock.call("EmailSubmission/get", { list: [{ id: "sub1", emailId: "draft1", undoStatus: "final" }] }, undefined, "EmailSubmission/get", true);
+    const result = await send(
+      policy, "reply_text",
+      { messageId: "msg~1", text: "Thanks", ...(scenario.cc ? { cc: scenario.cc } : {}) },
+      () => ({ kind: "jmap", mailbox: "INBOX", scope: "test", provider }),
+      async () => { throw new Error("SMTP must not run"); },
     );
-    // The body guard runs before any mailbox or draft request.
+    assert.deepEqual(result, { status: "accepted", submissionId: "sub1" });
     mock.done();
-    assert.equal(mock.pending(), 0);
-  };
-  await attempt({ partId: "p1", type: "text/html", size: 4 });
-  await attempt({ partId: "p1", type: "text/plain", parts: [] });
-  await attempt({ partId: "p1", type: "text/plain", isTruncated: true });
-  mock.done();
+  }
 });
 
 
