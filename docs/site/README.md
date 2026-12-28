@@ -16,6 +16,7 @@ inbox delivery, acknowledgements and activation.
 - [Telegram plugin](../../plugins/telegram-mcp/README.md)
 - [WeCom AI bot plugin](../../plugins/wecom-mcp/README.md)
 - [ntfy plugin](../../plugins/ntfy-mcp/README.md)
+- [Feed plugin](../../plugins/feed-mcp/README.md)
 
 ## Development
 

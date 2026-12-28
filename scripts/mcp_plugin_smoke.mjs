@@ -385,9 +385,110 @@ async function checkRecovery(plugin, rpc, serve) {
   console.log(`${plugin}: events/poll replay and resume OK`);
 }
 
+// feed-mcp replay contract (#420): the installed stdio bin polls a loopback RSS
+// document through real MCP frames. Each call is a new process, so the host
+// passes back only the opaque checkpoint: a baseline without replay, stable
+// event IDs on replay, conditional requests, explicit upstream errors, the gap
+// advisory, and the absence of tools.
+async function checkFeedReplay(executable, cwd, env) {
+  const feed = (ids, etag) => ({
+    etag,
+    body: '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Smoke</title>'
+      + '<link>https://example.test/</link><description>d</description>'
+      + ids.map((id) => `<item><guid isPermaLink="false">${id}</guid><title>${id}</title></item>`).join("")
+      + "</channel></rss>",
+  });
+  let current = feed(["aa", "bb"], '"v1"');
+  const validators = [];
+  const hits = [];
+  const server = createServer((req, res) => {
+    hits.push(req.url);
+    if (new URL(req.url, "http://localhost").pathname === "/html") {
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end("<!DOCTYPE html><html><body>login</body></html>");
+    }
+    validators.push(req.headers["if-none-match"] ?? null);
+    if (req.headers["if-none-match"] === current.etag) {
+      res.writeHead(304);
+      return res.end();
+    }
+    res.writeHead(200, { "content-type": "application/rss+xml; charset=utf-8", etag: current.etag });
+    res.end(current.body);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = `http://127.0.0.1:${server.address().port}`;
+  // Loopback is plaintext, which is exactly what the explicit opt-in is for.
+  const childEnv = {
+    ...env, FEED_ALLOW_INSECURE_HTTP: "true",
+    FEED_SOURCES: JSON.stringify({ smoke: `${base}/feed.xml`, page: `${base}/html` }),
+  };
+  const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: {
+    protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "pack-smoke", version: "1.0.0" },
+  } };
+
+  const exec = promisify(execFile);
+  async function call(method, params) {
+    const frames = [initialize, { jsonrpc: "2.0", method: "notifications/initialized" }];
+    // JSON.stringify omits `params` when it is undefined, as the wire expects.
+    const child = exec(executable, [], { cwd, env: childEnv, encoding: "utf8", timeout: 10_000 });
+    child.child.stdin.end([...frames, { jsonrpc: "2.0", id: 4, method, params }].map(JSON.stringify).join("\n") + "\n");
+    const { stdout } = await child;
+    const replies = stdout.trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(replies.map((reply) => reply.id).sort(), [1, 4]);
+    assert.equal(replies.find((reply) => reply.id === 1).result?.serverInfo?.name, "agentinbox-feed-mcp");
+    return replies.find((reply) => reply.id === 4);
+  }
+  const poll = (args, cursor) => call("events/poll", { name: "feed.item.published", arguments: { feed: "smoke", ...args }, cursor });
+  const page = (reply) => {
+    assert.ok(reply.result && !reply.error, JSON.stringify(reply));
+    assert.equal(reply.result.resultType, "complete");
+    assert.equal(reply.result.truncated, false);
+    return reply.result;
+  };
+  try {
+    assert.deepEqual((await call("tools/list")).result, { tools: [] });
+    hits.length = 0;
+    const baseline = page(await poll({ initialFetchLimit: 0 }, null));
+    assert.equal(baseline.events.length, 0);
+    assert.equal(baseline.hasMore, false);
+    assert.equal(hits.length, 1);
+
+    current = feed(["aa", "bb", "cc"], '"v2"');
+    const next = page(await poll({}, baseline.cursor));
+    assert.equal(next.events.length, 1);
+    assert.partialDeepStrictEqual(next.events[0], { name: "feed.item.published", data: { feed: "smoke", title: "cc" } });
+    assert.equal(next.events[0]._meta["io.holon.inbox"].wakeClass, "windowed");
+    assert.deepEqual(validators, [null, '"v1"'], "the stored ETag is sent as a conditional request");
+    assert.equal(page(await poll({}, baseline.cursor)).events[0].eventId, next.events[0].eventId,
+      "replaying the previous checkpoint must reproduce the same event ID");
+    assert.equal(page(await poll({}, next.cursor)).events.length, 0, "the new checkpoint drains without a duplicate");
+    assert.equal(validators.at(-1), '"v2"');
+
+    const fresh = page(await poll({}, null));
+    assert.deepEqual(fresh.events.map((event) => event.data.title), ["aa", "bb", "cc"], "default initial window");
+    current = feed(["xx"], '"v3"');
+    const lost = page(await poll({}, fresh.cursor));
+    // The record-only advisory precedes the entries delivered in the same poll.
+    assert.deepEqual(lost.events.map((event) => [event.data.title, event.data.possibleGap ?? false]), [[undefined, true], ["xx", false]]);
+    assert.equal(lost.events[0].data.reason, "anchor_lost");
+    assert.equal(lost.events[0]._meta["io.holon.inbox"].wakeClass, "record_only");
+
+    const html = await call("events/poll", { name: "feed.item.published", arguments: { feed: "page" } });
+    assert.equal(html.error?.code, -32603);
+    assert.deepEqual(html.error.data, { kind: "feed_error" });
+    assert.match(html.error.message, /HTML page/u);
+    assert.equal((await poll({ feed: "missing" }, null)).error?.code, -32602);
+    assert.ok(!JSON.stringify([html, next, lost]).includes(base), "the source URL stays out of events and errors");
+  } finally {
+    server.close();
+  }
+  console.log("feed: events/poll replay, conditional request, gap advisory and explicit errors OK");
+}
+
 const [plugin, archive, ...rest] = process.argv.slice(2);
-assert.ok(/^(email|feishu|gitea|github|ntfy|telegram|wecom)$/.test(plugin) && archive && !rest.length,
-  "usage: node scripts/mcp_plugin_smoke.mjs <email|feishu|gitea|github|ntfy|telegram|wecom> <tarball>");
+assert.ok(/^(email|feed|feishu|gitea|github|ntfy|telegram|wecom)$/.test(plugin) && archive && !rest.length,
+  "usage: node scripts/mcp_plugin_smoke.mjs <email|feed|feishu|gitea|github|ntfy|telegram|wecom> <tarball>");
 const tarball = resolve(archive);
 const name = `@holon-run/agentinbox-plugin-${plugin}`;
 const bin = `agentinbox-${plugin}-mcp`;
@@ -408,10 +509,14 @@ async function smoke() {
   // Don't inherit provider credentials, npm config, NODE_PATH, or NODE_OPTIONS.
   // The ntfy plugin exposes its publish tool only under an explicit host policy,
   // and handshake smoke tests must never contact a real server.
+  // Like ntfy, feed-mcp answers the handshake only with a valid host configuration,
+  // so the unconfigured probe gets a source that resolves to nothing.
   const pluginEnv = plugin === "ntfy"
     ? { NTFY_BASE_URL: "https://ntfy.invalid", NTFY_TOPICS: "smoke",
         NTFY_PUBLISH_POLICY: '{"tools":["publish_message"],"topics":["smoke"]}' }
-    : {};
+    : plugin === "feed"
+      ? { FEED_SOURCES: '{"smoke":"https://feeds.invalid/smoke.xml"}' }
+      : {};
   const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: cwd, ...pluginEnv };
   writeFileSync(join(cwd, "package.json"), '{"name":"mcp-smoke","private":true}\n');
   installSmokeTarball({ tarball, cwd, env });
@@ -501,7 +606,16 @@ async function smoke() {
     assert.equal(events.events[0]._meta?.["io.holon.consumption"], undefined);
   }
   const tools = replies.get(3)?.tools;
-  assert.ok(Array.isArray(tools) && tools.length > 0, "missing tool descriptors");
+  assert.ok(Array.isArray(tools), "missing tool descriptors");
+  if (plugin === "feed") {
+    // Issue #420: events only. The plugin exposes no tools and never writes anywhere.
+    assert.deepEqual(tools, []);
+    assert.equal(initialize?.capabilities?.tools, undefined);
+    assert.deepEqual(events.events.map((descriptor) => descriptor.name), ["feed.item.published"]);
+    assert.deepEqual(events.events[0].delivery, ["poll"]);
+  } else {
+    assert.ok(tools.length > 0, "missing tool descriptors");
+  }
   if (plugin === "wecom") {
     // The bot SDK uses a fixed WebSocket endpoint, not an HTTP API base.
     assert.deepEqual(events.events.map(e => e.name), ["wecom.aibot.messages"]);
@@ -516,6 +630,12 @@ async function smoke() {
     assert.equal(stream.status, 0, stream.stderr);
     assert.equal(JSON.parse(stream.stdout).error.data.code, "AUTHENTICATION_FAILED");
     console.log(`${name}@${pkg.version}: installed bin, discovery and missing credentials OK`);
+    return;
+  }
+
+  if (plugin === "feed") {
+    await checkFeedReplay(executable, cwd, env);
+    console.log(`${name}@${pkg.version}: installed bin, discovery and tool-free handshake OK`);
     return;
   }
 

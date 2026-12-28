@@ -14,7 +14,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <email|feishu|gitea|github|ntfy|telegram|wecom> [--dry-run] [--configure-trust-only]" >&2
+  echo "usage: $0 <email|feed|feishu|gitea|github|ntfy|telegram|wecom> [--dry-run] [--configure-trust-only]" >&2
   exit 2
 }
 
@@ -22,7 +22,7 @@ if [[ $# -lt 1 ]]; then
   usage
 fi
 plugin="$1"
-if [[ ! "$plugin" =~ ^(email|feishu|gitea|github|ntfy|telegram|wecom)$ ]]; then
+if [[ ! "$plugin" =~ ^(email|feed|feishu|gitea|github|ntfy|telegram|wecom)$ ]]; then
   usage
 fi
 dry_run=false

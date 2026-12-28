@@ -23,6 +23,7 @@ source tree or prerequisites for these plugins.
 | [Telegram](./plugins/telegram-mcp/README.md) | Bot updates, messages and files | `@holon-run/agentinbox-plugin-telegram` |
 | [WeCom](./plugins/wecom-mcp/README.md) | AI bot live events, replies and optional office tools | `@holon-run/agentinbox-plugin-wecom` |
 | [ntfy](./plugins/ntfy-mcp/README.md) | Topic notifications and optional publishing | `@holon-run/agentinbox-plugin-ntfy` |
+| [Feed](./plugins/feed-mcp/README.md) | RSS, Atom and JSON Feed polling events; no tools | `@holon-run/agentinbox-plugin-feed` |
 
 ## Try GitHub from source
 

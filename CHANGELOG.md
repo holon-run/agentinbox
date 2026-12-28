@@ -10,6 +10,13 @@ The format is intentionally simple during public beta:
 
 ## [Unreleased]
 
+### Added
+
+- `feed-mcp` plugin (`@holon-run/agentinbox-plugin-feed`): poll-only MCP
+  events for public RSS, Atom, and JSON Feed sources configured by the host.
+  It exposes no tools; novelty is decided by entry identity, and upstream
+  failures are errors rather than empty pages (#420).
+
 ## [1.15.0] - 2026-12-16
 
 **Final standalone AgentInbox Runtime release.** AgentInbox will continue as
