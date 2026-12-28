@@ -17,7 +17,7 @@ export const LEGACY_PROTOCOL_VERSION = "2025-11-25";
 export const EVENTS_EXTENSION = "io.modelcontextprotocol/events";
 
 export const SERVER_NAME = "agentinbox-github-mcp";
-export const SERVER_VERSION = "0.3.0";
+export const SERVER_VERSION = "0.4.0";
 
 /** JSON-RPC error codes used by the events extension and this server. */
 export const JsonRpcError = {

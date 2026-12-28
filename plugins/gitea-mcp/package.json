@@ -1,6 +1,6 @@
 {
   "name": "@holon-run/agentinbox-plugin-gitea",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Gitea PR follow templates, activity, checks and comment tools for MCP",
   "license": "Apache-2.0",
   "repository": {

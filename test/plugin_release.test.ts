@@ -29,19 +29,19 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       workspace: "plugins/gitea-mcp",
       name: "@holon-run/agentinbox-plugin-gitea",
       bin: "agentinbox-gitea-mcp",
-      version: "0.1.0",
+      version: "0.2.0",
     },
     {
       workspace: "plugins/github-mcp",
       name: "@holon-run/agentinbox-plugin-github",
       bin: "agentinbox-github-mcp",
-      version: "0.3.0",
+      version: "0.4.0",
     },
     {
       workspace: "plugins/email-mcp",
       name: "@holon-run/agentinbox-plugin-email",
       bin: "agentinbox-email-mcp",
-      version: "0.2.1",
+      version: "0.3.0",
     },
     {
       workspace: "plugins/feishu-mcp",
@@ -53,7 +53,7 @@ test("all MCP plugin manifests declare standard npm package metadata without esb
       workspace: "plugins/ntfy-mcp",
       name: "@holon-run/agentinbox-plugin-ntfy",
       bin: "agentinbox-ntfy-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
     },
     {
       workspace: "plugins/telegram-mcp",
@@ -92,8 +92,8 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const ghPackOnly = validatePluginRelease({ plugin: "github", mode: "pack-only", githubSha: sha });
   assert.equal(ghPackOnly.package_name, "@holon-run/agentinbox-plugin-github");
   assert.equal(ghPackOnly.bin_name, "agentinbox-github-mcp");
-  assert.equal(ghPackOnly.version, "0.3.0");
-  assert.equal(ghPackOnly.tarball_name, "holon-run-agentinbox-plugin-github-0.3.0.tgz");
+  assert.equal(ghPackOnly.version, "0.4.0");
+  assert.equal(ghPackOnly.tarball_name, "holon-run-agentinbox-plugin-github-0.4.0.tgz");
   assert.equal(ghPackOnly.publish_npm, "false");
   assert.equal(ghPackOnly.npm_tag, "latest");
   assert.equal("bundle_name" in ghPackOnly, false);
@@ -103,8 +103,8 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const emailPackOnly = validatePluginRelease({ plugin: "email", mode: "pack-only", githubSha: sha });
   assert.equal(emailPackOnly.package_name, "@holon-run/agentinbox-plugin-email");
   assert.equal(emailPackOnly.bin_name, "agentinbox-email-mcp");
-  assert.equal(emailPackOnly.version, "0.2.1");
-  assert.equal(emailPackOnly.tarball_name, "holon-run-agentinbox-plugin-email-0.2.1.tgz");
+  assert.equal(emailPackOnly.version, "0.3.0");
+  assert.equal(emailPackOnly.tarball_name, "holon-run-agentinbox-plugin-email-0.3.0.tgz");
   assert.equal(emailPackOnly.publish_npm, "false");
   assert.equal(emailPackOnly.npm_tag, "latest");
 
@@ -124,8 +124,8 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const ntfyPackOnly = validatePluginRelease({ plugin: "ntfy", mode: "pack-only", githubSha: sha });
   assert.equal(ntfyPackOnly.package_name, "@holon-run/agentinbox-plugin-ntfy");
   assert.equal(ntfyPackOnly.bin_name, "agentinbox-ntfy-mcp");
-  assert.equal(ntfyPackOnly.version, "0.2.0");
-  assert.equal(ntfyPackOnly.tarball_name, "holon-run-agentinbox-plugin-ntfy-0.2.0.tgz");
+  assert.equal(ntfyPackOnly.version, "0.3.0");
+  assert.equal(ntfyPackOnly.tarball_name, "holon-run-agentinbox-plugin-ntfy-0.3.0.tgz");
   assert.equal(ntfyPackOnly.publish_npm, "false");
   assert.equal(ntfyPackOnly.npm_tag, "latest");
 
@@ -145,22 +145,22 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const ghNpm = validatePluginRelease({
     plugin: "github",
     mode: "npm",
-    tag: "github-mcp-v0.3.0",
+    tag: "github-mcp-v0.4.0",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(ghNpm.publish_npm, "true");
-  assert.equal(ghNpm.tag, "github-mcp-v0.3.0");
+  assert.equal(ghNpm.tag, "github-mcp-v0.4.0");
 
   const emailNpm = validatePluginRelease({
     plugin: "email",
     mode: "npm",
-    tag: "email-mcp-v0.2.1",
+    tag: "email-mcp-v0.3.0",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(emailNpm.publish_npm, "true");
-  assert.equal(emailNpm.tag, "email-mcp-v0.2.1");
+  assert.equal(emailNpm.tag, "email-mcp-v0.3.0");
 
   const feishuNpm = validatePluginRelease({
     plugin: "feishu",
@@ -176,12 +176,12 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   const ntfyNpm = validatePluginRelease({
     plugin: "ntfy",
     mode: "npm",
-    tag: "ntfy-mcp-v0.2.0",
+    tag: "ntfy-mcp-v0.3.0",
     githubSha: sha,
     tagSha: sha,
   });
   assert.equal(ntfyNpm.publish_npm, "true");
-  assert.equal(ntfyNpm.tag, "ntfy-mcp-v0.2.0");
+  assert.equal(ntfyNpm.tag, "ntfy-mcp-v0.3.0");
 
   const telegramNpm = validatePluginRelease({
     plugin: "telegram",
@@ -196,7 +196,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
   // Missing tag is rejected in npm publish mode.
   assert.throws(
     () => validatePluginRelease({ plugin: "github", mode: "npm", tag: "", githubSha: sha }),
-    /requires an existing github-mcp-v0\.3\.0 tag/,
+    /requires an existing github-mcp-v0\.4\.0 tag/,
   );
 
   // Retired single-file / GitHub Release modes are rejected.
@@ -250,7 +250,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
       validatePluginRelease({
         plugin: "github",
         mode: "npm",
-        tag: "github-mcp-v0.3.0",
+        tag: "github-mcp-v0.4.0",
         githubSha: sha,
         tagSha: "",
       }),
@@ -261,7 +261,7 @@ test("release metadata validator enforces plugin, package/bin/version, tag, comm
       validatePluginRelease({
         plugin: "github",
         mode: "npm",
-        tag: "github-mcp-v0.3.0",
+        tag: "github-mcp-v0.4.0",
         githubSha: sha,
         tagSha: otherSha,
       }),
@@ -365,7 +365,7 @@ test("validate_plugin_release CLI writes GitHub outputs and rejects removed mode
     const lines = readFileSync(outputPath, "utf8").trim().split("\n");
     assert.ok(lines.includes("package_name=@holon-run/agentinbox-plugin-github"));
     assert.ok(lines.includes("bin_name=agentinbox-github-mcp"));
-    assert.ok(lines.includes("tarball_name=holon-run-agentinbox-plugin-github-0.3.0.tgz"));
+    assert.ok(lines.includes("tarball_name=holon-run-agentinbox-plugin-github-0.4.0.tgz"));
     assert.ok(lines.includes("publish_npm=false"));
     assert.equal(lines.some((line) => line.startsWith("bundle_name=") || line.startsWith("checksum_name=")), false);
 
