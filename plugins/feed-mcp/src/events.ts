@@ -23,6 +23,8 @@ const DEFAULT_POLL_INTERVAL_SECS = 900;
 const MIN_POLL_INTERVAL_SECS = 60;
 
 export type GapReason = "anchor_lost" | "feed_empty" | "window_overflow";
+/** Concurrent advisories are offered in this order; each is remembered on its own. */
+const GAP_PRIORITY: Record<GapReason, number> = { window_overflow: 0, anchor_lost: 1, feed_empty: 2 };
 
 const inputProperties = {
   feed: {
@@ -98,8 +100,8 @@ export interface CursorState {
   seen: string[];
   etag?: string;
   lastModified?: string;
-  /** Digest of the last advisory gap that was emitted for this state. */
-  gap?: string;
+  /** Digests of the advisory gaps already emitted for this state, in canonical order. */
+  gaps?: string[];
 }
 
 export interface PollOptions {
@@ -134,7 +136,9 @@ export function decodeState(encoded: string | null | undefined, scope: string): 
   if (
     !state || typeof state !== "object" || state.v !== CURSOR_VERSION ||
     typeof state.scope !== "string" || !Array.isArray(state.seen) ||
-    state.seen.some((key) => typeof key !== "string" || !key)
+    state.seen.some((key) => typeof key !== "string" || !key) ||
+    (state.gaps !== undefined &&
+      (!Array.isArray(state.gaps) || state.gaps.some((gap) => typeof gap !== "string" || !gap)))
   ) {
     throw invalidCursor();
   }
@@ -192,20 +196,11 @@ export async function pollFeedEvents(
   const current = new Set(ordered.map((item) => item.key));
   const seen = new Set(previous?.seen ?? []);
   const events: PluginEvent[] = [];
-  // An advisory is emitted once per distinct gap in a state and is not repeated while
-  // the recorded key survives in the cursor.
-  let gap: string | undefined = previous?.gap;
-  const advise = (reason: GapReason): void => {
-    const event = gapEvent(alias, scope, reason, now);
-    if (gap === event.eventId) return;
-    events.push(event);
-    gap = event.eventId;
-  };
   // Identities beyond the tracked window are ignored, so a static source always stops paging;
   // entries that leave and re-enter the window may be delivered again. The test is the
   // document size, never the number of remembered keys, so stale keys cannot raise it.
-  // Advisories share the maxEvents budget with entries; a deferred entry stays deliverable.
-  if (entries.length > SEEN_LIMIT) advise("window_overflow");
+  const reasons: GapReason[] = [];
+  if (entries.length > SEEN_LIMIT) reasons.push("window_overflow");
 
   let deliverable: typeof entries;
   if (previous === undefined) {
@@ -222,13 +217,28 @@ export async function pollFeedEvents(
         : ordered.length > 0 && seen.size > 0 && !ordered.some((item) => seen.has(item.key))
           ? "anchor_lost"
           : undefined;
-    if (reason !== undefined) advise(reason);
+    if (reason !== undefined) reasons.push(reason);
   }
 
   // Advisories precede this poll's entries.
+  // Every distinct gap is remembered on its own, so concurrent advisories never replace
+  // each other's record, and none is repeated while its key survives in the cursor. An
+  // advisory that does not fit the budget stays due on the next page.
+  const gaps = new Set(previous?.gaps ?? []);
+  let deferred = false;
+  for (const reason of [...reasons].sort((a, b) => GAP_PRIORITY[a]! - GAP_PRIORITY[b]!)) {
+    const event = gapEvent(alias, scope, reason, now);
+    if (gaps.has(event.eventId)) continue;
+    if (events.length >= maxEvents) {
+      deferred = true;
+      continue;
+    }
+    events.push(event);
+    gaps.add(event.eventId);
+  }
   const budget = Math.max(0, maxEvents - events.length);
   const page = deliverable.slice(0, budget);
-  const hasMore = deliverable.length > page.length;
+  const hasMore = deliverable.length > page.length || deferred;
   for (const item of page) {
     seen.add(item.key);
     events.push(entryEvent(alias, scope, document.format, item.entry, item.key, now));
@@ -256,7 +266,7 @@ export async function pollFeedEvents(
     seen: [...seen].sort(),
     ...(settled && response.etag !== undefined ? { etag: response.etag } : {}),
     ...(settled && response.lastModified !== undefined ? { lastModified: response.lastModified } : {}),
-    ...(gap !== undefined ? { gap } : {}),
+    ...(gaps.size > 0 ? { gaps: [...gaps].sort() } : {}),
   };
   return { events, cursor: encodeState(state), hasMore, nextPollMs: hasMore ? 0 : nextPollMs };
 }

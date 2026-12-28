@@ -354,3 +354,39 @@ test("an advisory and the entries share the maxEvents budget and the deferred en
   assert.deepEqual(rolled.events.map((event) => String(event.data.title) ?? event.data.reason), ["Item 1002"]);
   assert.equal(rolled.hasMore, false);
 });
+
+test("concurrent advisories each keep their record and a fully replaced source still pages to its end", async () => {
+  for (const maxEvents of [1, 2]) {
+    // The source holds one entry, then every identity is replaced by more entries than the
+    // cursor can track, and the document stays unchanged from then on.
+    let body = items(1);
+    const first = await poll(() => body, { maxEvents });
+    assert.equal(first.state?.seen.length, 1);
+    body = items(1001, 2);
+
+    const pages: PluginEvent[][] = [];
+    let outcome = await poll(body, { cursor: first.cursor, maxEvents });
+    for (let polls = 0; outcome.hasMore && polls < 1100; polls++) {
+      pages.push(outcome.events);
+      outcome = await poll(body, { cursor: outcome.cursor, maxEvents });
+    }
+    pages.push(outcome.events);
+
+    const label = `maxEvents ${maxEvents}`;
+    assert.equal(outcome.hasMore, false, `${label}: the static source stops paging`);
+    assert.equal(outcome.nextPollMs, 900_000);
+    assert.equal(pages.length, Math.ceil(2 / maxEvents) + Math.ceil(1000 / maxEvents));
+    for (const page of pages) assert.ok(page.length <= maxEvents, `${label}: a page never exceeds the budget`);
+    assert.deepEqual(gapReasons(pages.flat()), ["window_overflow", "anchor_lost"]);
+    assert.deepEqual(pages[0].map((event) => event.data.title ?? event.data.reason),
+      maxEvents === 1 ? ["window_overflow"] : ["window_overflow", "anchor_lost"]);
+    const delivered = titles(pages.flat());
+    assert.equal(delivered.length, 1000, `${label}: every tracked entry is delivered`);
+    assert.equal(new Set(delivered).size, 1000, `${label}: no entry is delivered twice`);
+    assert.equal(decodeState(outcome.cursor, scope)?.gaps?.length, 2);
+
+    const settled = await poll(body, { cursor: outcome.cursor, maxEvents });
+    assert.equal(settled.events.length, 0, "neither advisory is repeated for the same state");
+    assert.equal(settled.hasMore, false);
+  }
+});
