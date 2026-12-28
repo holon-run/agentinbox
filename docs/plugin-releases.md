@@ -13,14 +13,17 @@ AgentInbox Runtime. The plugin's release version comes from its own workspace
 | `plugins/feishu-mcp` | `@holon-run/agentinbox-plugin-feishu` | `agentinbox-feishu-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=feishu`, existing `feishu-mcp-v<version>` tag for publish) |
 | `plugins/telegram-mcp` | `@holon-run/agentinbox-plugin-telegram` | `agentinbox-telegram-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=telegram`, existing `telegram-mcp-v<version>` tag for publish) |
 | `plugins/ntfy-mcp` | `@holon-run/agentinbox-plugin-ntfy` | `agentinbox-ntfy-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=ntfy`, existing `ntfy-mcp-v<version>` tag for publish) |
+| `plugins/feed-mcp` | `@holon-run/agentinbox-plugin-feed` | `agentinbox-feed-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=feed`, existing `feed-mcp-v<version>` tag for publish) |
 | `plugins/wecom-mcp` | `@holon-run/agentinbox-plugin-wecom` | `agentinbox-wecom-mcp` | Manual dispatch on `main` (`release-plugin.yml`, `plugin=wecom`, existing `wecom-mcp-v<version>` tag for publish) |
 
 CI checks out one plugin at a time with the shared lockfile and scripts.
 It installs only that workspace's dependencies, runs its tests, then
 builds, packs and installs the tarball outside the checkout. The installed
 binary must advertise events and tools and complete a stdio `tools/call`
-against a loopback fixture. For GitHub repository events, Gmail history,
-ntfy and Telegram, CI also starts a fresh installed process per `events/poll`.
+against a loopback fixture. `feed` is the exception: it exposes events only,
+returns an empty `tools/list`, and is checked through `events/poll` alone.
+For GitHub repository events, Gmail history, ntfy, Telegram, and feed, CI
+also starts a fresh installed process per `events/poll`.
 Reusing the previous checkpoint must reproduce the same event ID; passing
 the new checkpoint must drain the fixture without a duplicate. This tests
 the plugin's cursor contract, not durable storage or delivery by the host.
@@ -48,7 +51,7 @@ bash scripts/pack_mcp_plugin.sh github "$(mktemp -d)"
 ```
 
 Replace `github` / `plugins/github-mcp` with another plugin pair (`email`,
-`feishu`, `gitea`, `ntfy`, `telegram`, or `wecom`) to reproduce that plugin's checks.
+`feed`, `feishu`, `gitea`, `ntfy`, `telegram`, or `wecom`) to reproduce that plugin's checks.
 
 `v1.15.0` was the final standalone Runtime release. Do not push another
 root `v*` tag: the legacy workflow can still publish the root package
@@ -63,8 +66,8 @@ An exact version returning `E404` on the public registry is not an install
 path. A source build or manifest version is not proof of publication.
 
 For a published stable npm version, set `PLUGIN_VERSION` to the exact approved
-version and run (example for GitHub; substitute `email`, `feishu`, `gitea`,
-`ntfy`, `telegram`, or `wecom` for that plugin):
+version and run (example for GitHub; substitute `email`, `feed`, `feishu`,
+`gitea`, `ntfy`, `telegram`, or `wecom` for that plugin):
 
 ```sh
 package=@holon-run/agentinbox-plugin-github
@@ -165,7 +168,7 @@ catalog, open a follow-up issue in `holon-run/holon` to add
      configuration can be corrected before any publish attempt.
 3. Optional dry run before tagging: manually dispatch `release-plugin.yml` on
    `main` with `plugin` set to one of `github`, `email`, `feishu`, `gitea`,
-   `ntfy`, `telegram`, or `wecom` and `mode` left at the default `pack-only`
+   `ntfy`, `telegram`, `wecom`, or `feed` and `mode` left at the default `pack-only`
    (leaving `tag` empty).
    The workflow runs isolated workspace tests, builds, packs, and smoke-tests
    the npm tarball, and uploads the tarball artifact without creating tags or
@@ -173,11 +176,11 @@ catalog, open a follow-up issue in `holon-run/holon` to add
 4. When authorized to publish, tag the green `main` commit with the exact
    `<plugin>-mcp-v<version>` tag (`github-mcp-v<version>`,
    `gitea-mcp-v<version>`, `email-mcp-v<version>`, `feishu-mcp-v<version>`,
-   `ntfy-mcp-v<version>`, `telegram-mcp-v<version>`, or
-   `wecom-mcp-v<version>`) matching `plugins/<plugin>-mcp/package.json`,
+   `ntfy-mcp-v<version>`, `telegram-mcp-v<version>`,
+   `wecom-mcp-v<version>`, or `feed-mcp-v<version>`) matching `plugins/<plugin>-mcp/package.json`,
    and push the tag. On the same `main` commit, manually dispatch
    `release-plugin.yml` with `plugin` (`github`, `gitea`, `email`, `feishu`,
-   `ntfy`, `telegram`, or `wecom`), `tag` set to that exact tag, and `mode` set
+   `ntfy`, `telegram`, `wecom`, or `feed`), `tag` set to that exact tag, and `mode` set
    to `npm`.
    - The workflow never creates or moves tags. It rejects missing tags when
      `mode=npm`, mismatched plugin/tag prefixes, version mismatches against
@@ -196,7 +199,7 @@ catalog, open a follow-up issue in `holon-run/holon` to add
 ```sh
 (
   set -eu
-  plugin=github # or email, feishu, gitea, ntfy, telegram, or wecom
+  plugin=github # or email, feed, feishu, gitea, ntfy, telegram, or wecom
   package="@holon-run/agentinbox-plugin-$plugin"
   bin="agentinbox-$plugin-mcp"
   version="${PLUGIN_VERSION:?Set PLUGIN_VERSION to the version just published}"

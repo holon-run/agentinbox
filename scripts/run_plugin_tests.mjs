@@ -11,6 +11,7 @@ export const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 // catches silent test-event drops (such as nodejs/node#67149 under --test-force-exit).
 export const PLUGIN_TEST_BASELINES = Object.freeze({
   email: 83,
+  feed: 47,
   feishu: 24,
   gitea: 13,
   github: 175,
