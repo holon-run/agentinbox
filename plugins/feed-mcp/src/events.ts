@@ -184,7 +184,12 @@ export async function pollFeedEvents(
     rethrow(error);
   }
   const entries = dedupe(document.entries.map((entry) => ({ entry, key: itemKey(scope, entry.id) })));
-  const current = new Set(entries.map((item) => item.key));
+  // Only the most recent identities up to the cursor capacity are tracked. Novelty never
+  // depends on this order; later polls deliver in document order.
+  const ranked = recentFirst(entries).slice(0, SEEN_LIMIT);
+  const tracked = new Set(ranked.map((item) => item.key));
+  const ordered = entries.filter((item) => tracked.has(item.key));
+  const current = new Set(ordered.map((item) => item.key));
   const seen = new Set(previous?.seen ?? []);
   const events: PluginEvent[] = [];
   // An advisory is emitted once per distinct gap in a state and is not repeated while
@@ -196,31 +201,33 @@ export async function pollFeedEvents(
     events.push(event);
     gap = event.eventId;
   };
+  // Identities beyond the tracked window are ignored, so a static source always stops paging;
+  // entries that leave and re-enter the window may be delivered again. The test is the
+  // document size, never the number of remembered keys, so stale keys cannot raise it.
+  // Advisories share the maxEvents budget with entries; a deferred entry stays deliverable.
+  if (entries.length > SEEN_LIMIT) advise("window_overflow");
 
   let deliverable: typeof entries;
   if (previous === undefined) {
-    // The initial window is the document tail. Entries older than the window are
+    // The initial window is the most recent entries. Entries older than the window are
     // marked seen here so they are never emitted by a later poll.
-    const window = entries.slice(Math.max(0, entries.length - Math.min(initialFetchLimit, MAX_EVENTS)));
-    deliverable = initialFetchLimit === 0 ? [] : window;
-    for (const item of entries) if (!deliverable.includes(item)) seen.add(item.key);
+    const window = new Set(ranked.slice(0, Math.min(initialFetchLimit, MAX_EVENTS)).map((item) => item.key));
+    deliverable = initialFetchLimit === 0 ? [] : ordered.filter((item) => window.has(item.key));
+    for (const item of ranked) if (!deliverable.includes(item)) seen.add(item.key);
   } else {
-    deliverable = entries.filter((item) => !seen.has(item.key));
+    deliverable = ordered.filter((item) => !seen.has(item.key));
     const reason: GapReason | undefined =
-      entries.length === 0 && seen.size > 0
+      ordered.length === 0 && seen.size > 0
         ? "feed_empty"
-        : entries.length > 0 && seen.size > 0 && !entries.some((item) => seen.has(item.key))
+        : ordered.length > 0 && seen.size > 0 && !ordered.some((item) => seen.has(item.key))
           ? "anchor_lost"
           : undefined;
     if (reason !== undefined) advise(reason);
   }
 
-  // More identities than the cursor can retain: some are forgotten while still in the
-  // feed, so later polls may deliver them again. Advisories precede this poll's entries.
+  // Advisories precede this poll's entries.
   const budget = Math.max(0, maxEvents - events.length);
   const page = deliverable.slice(0, budget);
-  if (seen.size + page.length > SEEN_LIMIT) advise("window_overflow");
-
   const hasMore = deliverable.length > page.length;
   for (const item of page) {
     seen.add(item.key);
@@ -239,15 +246,41 @@ export async function pollFeedEvents(
     }
   }
 
+  // Validators are kept only once paging has drained. A conditional request made while
+  // pages are still outstanding would answer 304 for a document whose remainder was not
+  // delivered yet, and those entries would never be reached.
+  const settled = !hasMore;
   const state: CursorState = {
     v: CURSOR_VERSION,
     scope,
     seen: [...seen].sort(),
-    ...(response.etag !== undefined ? { etag: response.etag } : {}),
-    ...(response.lastModified !== undefined ? { lastModified: response.lastModified } : {}),
+    ...(settled && response.etag !== undefined ? { etag: response.etag } : {}),
+    ...(settled && response.lastModified !== undefined ? { lastModified: response.lastModified } : {}),
     ...(gap !== undefined ? { gap } : {}),
   };
   return { events, cursor: encodeState(state), hasMore, nextPollMs: hasMore ? 0 : nextPollMs };
+}
+
+/**
+ * Most recent first, to choose the initial window and the tracked window. Entries are
+ * ranked by date (published, else updated). When the dates do not distinguish the
+ * entries, document order is assumed to run from oldest to newest, so the tail is the
+ * most recent. This never decides novelty.
+ */
+function recentFirst<T extends { entry: FeedEntry }>(entries: T[]): T[] {
+  const dates = entries.map((item) => entryDate(item.entry));
+  const distinguishing = dates.some((date) => date !== dates[0]);
+  if (!distinguishing) return [...entries].reverse();
+  return entries
+    .map((item, index) => ({ item, index, date: dates[index]! }))
+    .sort((a, b) => b.date - a.date || a.index - b.index)
+    .map((pair) => pair.item);
+}
+
+/** Usable entry date; an absent or unparseable date ranks as oldest. */
+function entryDate(entry: FeedEntry): number {
+  const time = Date.parse(entry.published ?? entry.updated ?? "");
+  return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
 }
 
 function rethrow(error: unknown): never {

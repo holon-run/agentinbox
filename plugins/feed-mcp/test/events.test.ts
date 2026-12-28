@@ -261,3 +261,96 @@ test("event payloads and inbox hints are bounded and carry no source URL", async
   assert.ok(!JSON.stringify({ events: outcome.events, cursor: outcome.cursor }).includes("feeds.test"), "the configured source URL stays out of events and cursors");
   assert.equal(JSON.stringify(outcome.state).includes("feeds.test"), false);
 });
+
+test("paging a source that answers conditional requests with 304 still reaches every entry", async () => {
+  const etag = '"v1"';
+  const calls: Array<string | null> = [];
+  const served = transport((_url, init) => {
+    const sent = (init.headers as Record<string, string> | undefined)?.["if-none-match"] ?? null;
+    calls.push(sent);
+    return sent === etag ? { status: 304, body: "" } : document(items(3), { etag });
+  });
+  const step = (cursor: string | null) =>
+    pollFeedEvents(served.api, config, { cursor, maxEvents: 1, arguments: { feed: "news" } }, () => NOW);
+  const pages: Array<Awaited<ReturnType<typeof step>>> = [];
+  let cursor: string | null = null;
+  for (let round = 0; round < 5; round += 1) {
+    const outcome = await step(cursor);
+    pages.push(outcome);
+    if (!outcome.hasMore) break;
+    assert.equal(outcome.nextPollMs, 0);
+    assert.equal(decodeState(outcome.cursor, scope)?.etag, undefined, "a validator is kept only once paging has drained");
+    cursor = outcome.cursor;
+  }
+  assert.deepEqual(pages.map((page) => titles(page.events)), [["Item 1"], ["Item 2"], ["Item 3"]]);
+  assert.deepEqual(calls, [null, null, null], "outstanding pages are requested unconditionally");
+  assert.equal(decodeState(pages[2]!.cursor, scope)?.etag, etag, "the last page keeps the validator");
+  const idle = await step(pages[2]!.cursor);
+  assert.deepEqual(calls.slice(3), [etag]);
+  assert.equal(idle.cursor, pages[2]!.cursor);
+  assert.equal(idle.hasMore, false);
+});
+
+test("a source larger than the cursor window stops paging instead of replaying skipped entries", async () => {
+  const first = await poll(items(1200), { maxEvents: 100, arguments: { feed: "news", initialFetchLimit: 0 } });
+  assert.deepEqual(gapReasons(first.events), ["window_overflow"]);
+  assert.equal(first.state?.seen.length, 1000);
+  assert.equal(first.hasMore, false, "entries beyond the tracked window are not a backlog");
+  assert.equal(first.nextPollMs, 900_000);
+  let cursor = first.cursor;
+  for (let round = 0; round < 3; round += 1) {
+    const idle = await poll(items(1200), { cursor, maxEvents: 100, arguments: { feed: "news", initialFetchLimit: 0 } });
+    assert.deepEqual(idle.events, []);
+    assert.equal(idle.hasMore, false);
+    assert.equal(idle.nextPollMs, 900_000);
+    assert.deepEqual(idle.cursor, first.cursor, "a static source reaches a fixed state");
+    cursor = idle.cursor;
+  }
+  const grown = await poll(items(1201), { cursor, maxEvents: 100, arguments: { feed: "news" } });
+  assert.deepEqual(grown.events.map((event) => event.data.title), ["Item 1201"]);
+});
+
+function dated(ascending: boolean, count = 5): string {
+  const list = Array.from({ length: count }, (_, index) => {
+    const number = index + 1;
+    // Item `count` is always the newest; it is written last or first depending on the feed's order.
+    const order = ascending ? number : count + 1 - number;
+    const published = new Date(Date.parse("2026-12-01T00:00:00Z") + order * 3_600_000).toISOString();
+    return { guid: `tag:${number}`, title: `Item ${number}`, published };
+  });
+  return rss(list);
+}
+
+test("the initial window is the most recent entries in either document order", async () => {
+  const newestFirst = await poll(dated(false), { arguments: { feed: "news", initialFetchLimit: 1 } });
+  const oldestFirst = await poll(dated(true), { arguments: { feed: "news", initialFetchLimit: 1 } });
+  const undated = await poll(items(5), { arguments: { feed: "news", initialFetchLimit: 1 } });
+  assert.deepEqual(titles(newestFirst.events), ["Item 1"], "newest first by date, not by document tail");
+  assert.deepEqual(titles(oldestFirst.events), ["Item 5"]);
+  assert.deepEqual(titles(undated.events), ["Item 5"], "without dates the document tail is taken as most recent");
+  for (const first of [newestFirst, oldestFirst, undated]) {
+    assert.equal(first.state?.seen.length, 5, "the rest is marked seen");
+    const source = first === undated ? items(6) : dated(first === oldestFirst, 6);
+    const later = await poll(source, { cursor: first.cursor });
+    assert.deepEqual(titles(later.events), ["Item 6"], "later polls still decide by identity");
+  }
+  const two = await poll(dated(false), { arguments: { feed: "news", initialFetchLimit: 2 } });
+  assert.deepEqual(titles(two.events).sort(), ["Item 1", "Item 2"]);
+});
+
+test("an advisory and the entries share the maxEvents budget and the deferred entry is still delivered", async () => {
+  const args = { feed: "news", initialFetchLimit: 1 };
+  const first = await poll(items(1001), { maxEvents: 1, arguments: args });
+  assert.equal(first.events.length, 1, "the poll never exceeds maxEvents");
+  assert.deepEqual(gapReasons(first.events), ["window_overflow"]);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextPollMs, 0);
+  const second = await poll(items(1001), { cursor: first.cursor, maxEvents: 1, arguments: args });
+  assert.deepEqual(titles(second.events), ["Item 1001"]);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextPollMs, 900_000);
+  assert.equal(decodeState(second.cursor, scope)?.seen.length, 1000);
+  const rolled = await poll(items(1001, 2), { cursor: second.cursor, maxEvents: 1, arguments: args });
+  assert.deepEqual(rolled.events.map((event) => String(event.data.title) ?? event.data.reason), ["Item 1002"]);
+  assert.equal(rolled.hasMore, false);
+});

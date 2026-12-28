@@ -81,6 +81,8 @@ Unknown arguments are rejected with `-32602`. `maxAgeMs` is accepted and
 ignored: feed entries are often old when first seen, so age says nothing about
 novelty. Each poll returns at most `maxEvents` events (default and maximum
 `100`). A backlog is drained with `hasMore: true` and `nextPollMs: 0`.
+Advisories count against the same budget; an entry displaced by one is
+returned by the next page.
 
 Entry payload: `feed`, `format` (`rss`, `atom`, `json`), `itemId`, and when
 present `title`, `link`, `published`, `updated`, `summary`. `summary` is plain
@@ -98,9 +100,18 @@ Novelty is decided by entry identity, never by order or timestamps.
    `sha256:`. Position and timestamps are excluded, so a reordered or redated
    entry keeps its identity.
 
+On a new subscription the initial window is the most recent entries. Entries
+are ranked by `published`, else `updated`; when the dates do not distinguish
+them (including feeds without dates), document order is assumed to run from
+oldest to newest, so the tail is taken as most recent. This only chooses the
+initial window. Later polls decide novelty by identity alone and deliver in
+document order.
+
 A digest of each delivered identity is kept in the cursor, up to `1000`
-entries. When the limit is exceeded, identities that have left the feed are
-dropped first and then the smallest digests. The cursor is opaque base64url,
+entries, and only the `1000` most recent identities of a document are
+tracked. Identities beyond that window are ignored until they re-enter it.
+When the limit is exceeded, identities that have left the feed are dropped
+first and then the smallest digests. The cursor is opaque base64url,
 at most 48,000 characters, and canonical: identical seen sets, validators
 and gap state always serialize to identical bytes, whatever order the
 entries arrived in.
@@ -120,7 +131,9 @@ entries arrived in.
   - `feed_empty`: the feed has no entries although entries were delivered
     before.
   - `window_overflow`: the feed holds more identities than the cursor can
-    retain, so forgotten entries may be delivered again.
+    retain, so entries outside the tracked window may be delivered again if
+    they re-enter it. A feed this large does not produce an endless backlog:
+    a static source stops paging.
 
   The advisory precedes the entries of that poll and is not repeated while
   the state persists. It is a hint to check the source, not proof of loss,
@@ -131,7 +144,9 @@ entries arrived in.
 
 Conditional requests: the cursor stores the response `ETag` and
 `Last-Modified` and sends them as `If-None-Match` and `If-Modified-Since`. A
-`304` returns no events and the unchanged cursor.
+`304` returns no events and the unchanged cursor. Validators are saved only
+once paging has drained; while pages are outstanding the request is
+unconditional, so a `304` can never hide entries that were not delivered yet.
 
 ## Verification
 
