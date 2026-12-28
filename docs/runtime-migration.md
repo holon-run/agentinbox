@@ -30,7 +30,7 @@ for historical reference. A new installation can go straight to the
 | [Email](../plugins/email-mcp/README.md) | `email.message.received` | Confirm provider, mailbox, first-poll baseline and attachment policy. Receiving mail does not authorize sending. |
 | [Telegram](../plugins/telegram-mcp/README.md) | `telegram.bot.updates` | Coordinate all consumers of the bot. Never run competing pollers or a webhook alongside polling. The queue is not chat history. |
 | [ntfy](../plugins/ntfy-mcp/README.md) | `ntfy.message.received` | Select the same instance and topic, choose an initial replay limit and investigate any gap advisory. |
-| [Feed](../plugins/feed-mcp/README.md) | `feed.item.new` | Keep the same alias and URL, choose the initial window on purpose, and treat `possibleGap` advisories as a prompt to check the source. |
+| [Feed](../plugins/feed-mcp/README.md) | `feed.item.published` | Keep the same alias and URL, choose the initial window on purpose, and treat `possibleGap` advisories as a prompt to check the source. |
 
 Recreate timers and wake rules in Holon, not as provider subscriptions.
 There is no automatic conversion of local events, custom remote sources,

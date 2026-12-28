@@ -439,7 +439,7 @@ async function checkFeedReplay(executable, cwd, env) {
     assert.equal(replies.find((reply) => reply.id === 1).result?.serverInfo?.name, "agentinbox-feed-mcp");
     return replies.find((reply) => reply.id === 4);
   }
-  const poll = (args, cursor) => call("events/poll", { name: "feed.item.new", arguments: { feed: "smoke", ...args }, cursor });
+  const poll = (args, cursor) => call("events/poll", { name: "feed.item.published", arguments: { feed: "smoke", ...args }, cursor });
   const page = (reply) => {
     assert.ok(reply.result && !reply.error, JSON.stringify(reply));
     assert.equal(reply.result.resultType, "complete");
@@ -457,7 +457,7 @@ async function checkFeedReplay(executable, cwd, env) {
     current = feed(["aa", "bb", "cc"], '"v2"');
     const next = page(await poll({}, baseline.cursor));
     assert.equal(next.events.length, 1);
-    assert.partialDeepStrictEqual(next.events[0], { name: "feed.item.new", data: { feed: "smoke", title: "cc" } });
+    assert.partialDeepStrictEqual(next.events[0], { name: "feed.item.published", data: { feed: "smoke", title: "cc" } });
     assert.equal(next.events[0]._meta["io.holon.inbox"].wakeClass, "windowed");
     assert.deepEqual(validators, [null, '"v1"'], "the stored ETag is sent as a conditional request");
     assert.equal(page(await poll({}, baseline.cursor)).events[0].eventId, next.events[0].eventId,
@@ -474,7 +474,7 @@ async function checkFeedReplay(executable, cwd, env) {
     assert.equal(lost.events[0].data.reason, "anchor_lost");
     assert.equal(lost.events[0]._meta["io.holon.inbox"].wakeClass, "record_only");
 
-    const html = await call("events/poll", { name: "feed.item.new", arguments: { feed: "page" } });
+    const html = await call("events/poll", { name: "feed.item.published", arguments: { feed: "page" } });
     assert.equal(html.error?.code, -32603);
     assert.deepEqual(html.error.data, { kind: "feed_error" });
     assert.match(html.error.message, /HTML page/u);
@@ -611,7 +611,7 @@ async function smoke() {
     // Issue #420: events only. The plugin exposes no tools and never writes anywhere.
     assert.deepEqual(tools, []);
     assert.equal(initialize?.capabilities?.tools, undefined);
-    assert.deepEqual(events.events.map((descriptor) => descriptor.name), ["feed.item.new"]);
+    assert.deepEqual(events.events.map((descriptor) => descriptor.name), ["feed.item.published"]);
     assert.deepEqual(events.events[0].delivery, ["poll"]);
   } else {
     assert.ok(tools.length > 0, "missing tool descriptors");

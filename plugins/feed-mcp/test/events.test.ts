@@ -31,7 +31,7 @@ const titles = (events: PluginEvent[]) => events.filter((event) => !event.data.p
 const gapReasons = (events: PluginEvent[]) => events.filter((event) => event.data.possibleGap).map((event) => event.data.reason);
 
 test("the feed event descriptor is host-scoped and poll-only", () => {
-  assert.equal(descriptor.name, "feed.item.new");
+  assert.equal(descriptor.name, "feed.item.published");
   assert.deepEqual(descriptor.delivery, ["poll"]);
   const schema = descriptor.inputSchema as { required?: string[]; additionalProperties?: boolean; properties?: Record<string, unknown> };
   assert.deepEqual(schema.required, ["feed"]);
@@ -132,6 +132,29 @@ test("maxEvents pages the window without duplicates and signals hasMore", async 
   assert.equal(idle.hasMore, false);
 });
 
+test("the cursor is canonical: equal states reached by different paths serialize identically", async () => {
+  const direct = await poll(items(3));
+  const stepped = await poll(items(3), { cursor: (await poll(items(2))).cursor });
+  assert.equal(stepped.cursor, direct.cursor);
+  assert.equal(stepped.state?.seen.length, 3);
+  assert.deepEqual(stepped.state?.seen, [...(stepped.state?.seen ?? [])].sort());
+  const edited = await poll(items(3).replace("Item 1", "Item 1 edited"), { cursor: direct.cursor });
+  assert.equal(edited.cursor, direct.cursor, "a same-ID edit changes neither state nor bytes");
+});
+
+test("a feed larger than the seen window raises one window_overflow advisory", async () => {
+  const first = await poll(items(1001));
+  const advisory = first.events[0];
+  assert.equal(advisory.data.possibleGap, true);
+  assert.equal(advisory.data.reason, "window_overflow");
+  assert.equal(advisory._meta?.["io.holon.inbox"]?.wakeClass, "record_only");
+  assert.equal(gapReasons(first.events).length, 1);
+  assert.equal(first.events.length, 11, "the advisory precedes the default ten-entry window");
+  assert.equal(first.state?.seen.length, 1000);
+  const second = await poll(items(1001), { cursor: first.cursor });
+  assert.equal(gapReasons(second.events).length, 0, "the advisory is not repeated for the same state");
+});
+
 test("a cursor is bound to its feed alias and URL and must be well formed", async () => {
   const first = await poll(items(2));
   assert.equal((await rejected({ cursor: first.cursor, arguments: { feed: "other" } })).code, JsonRpcError.InvalidParams);
@@ -141,7 +164,7 @@ test("a cursor is bound to its feed alias and URL and must be well formed", asyn
     pollFeedEvents(served.api, otherScope, { cursor: first.cursor, arguments: { feed: "news" } }, () => NOW),
     (error: unknown) => error instanceof PluginRpcError && /different feed source/u.test(error.message),
   );
-  for (const cursor of ["!!!", Buffer.from("{}").toString("base64url"), encodeState({ v: 1, scope, seen: "x" as unknown as string[], anchor: null })]) {
+  for (const cursor of ["!!!", Buffer.from("{}").toString("base64url"), encodeState({ v: 1, scope, seen: "x" as unknown as string[] })]) {
     const error = await rejected({ cursor });
     assert.equal(error.code, JsonRpcError.InvalidParams);
     assert.equal((error.data as { kind?: string } | undefined)?.kind, "cursor", cursor);
@@ -150,7 +173,7 @@ test("a cursor is bound to its feed alias and URL and must be well formed", asyn
 
 test("304 and maxEvents 0 leave the cursor untouched", async () => {
   const served = transport(() => ({ status: 304, body: "" }));
-  const cursor = encodeState({ v: 1, scope, seen: [], anchor: null });
+  const cursor = encodeState({ v: 1, scope, seen: [] });
   const outcome = await pollFeedEvents(served.api, config, { cursor, arguments: { feed: "news" } }, () => NOW);
   assert.equal(outcome.cursor, cursor);
   assert.equal(outcome.events.length, 0);

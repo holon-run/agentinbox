@@ -10,7 +10,7 @@ import { FeedApi, FeedError, FeedResponse, Validators } from "./feed_http";
 import { FeedDocument, FeedEntry, parseFeedDocument } from "./feed_parse";
 import { cleanText, digest, fields, intOption, oneLine } from "./shared";
 
-export const FEED_ITEM_EVENT = "feed.item.new";
+export const FEED_ITEM_EVENT = "feed.item.published";
 
 const CURSOR_VERSION = 1;
 const CURSOR_LIMIT = 48_000;
@@ -22,7 +22,7 @@ const KEY_LENGTH = 22;
 const DEFAULT_POLL_INTERVAL_SECS = 900;
 const MIN_POLL_INTERVAL_SECS = 60;
 
-export type GapReason = "anchor_lost" | "feed_empty";
+export type GapReason = "anchor_lost" | "feed_empty" | "window_overflow";
 
 const inputProperties = {
   feed: {
@@ -84,7 +84,7 @@ export const descriptor: EventDescriptor = {
         properties: {
           feed: { type: "string", minLength: 1 },
           possibleGap: { const: true },
-          reason: { enum: ["anchor_lost", "feed_empty"] },
+          reason: { enum: ["anchor_lost", "feed_empty", "window_overflow"] },
         },
       },
     ],
@@ -94,10 +94,8 @@ export const descriptor: EventDescriptor = {
 export interface CursorState {
   v: 1;
   scope: string;
-  /** Hashed entry IDs, oldest first. */
+  /** Hashed entry IDs in canonical (sorted) order: equal states serialize to equal bytes. */
   seen: string[];
-  /** Hashed identity of the newest delivered entry, used to detect a lost anchor. */
-  anchor: string | null;
   etag?: string;
   lastModified?: string;
   /** Digest of the last advisory gap that was emitted for this state. */
@@ -136,8 +134,7 @@ export function decodeState(encoded: string | null | undefined, scope: string): 
   if (
     !state || typeof state !== "object" || state.v !== CURSOR_VERSION ||
     typeof state.scope !== "string" || !Array.isArray(state.seen) ||
-    state.seen.some((key) => typeof key !== "string" || !key) ||
-    (state.anchor !== null && typeof state.anchor !== "string")
+    state.seen.some((key) => typeof key !== "string" || !key)
   ) {
     throw invalidCursor();
   }
@@ -190,7 +187,15 @@ export async function pollFeedEvents(
   const current = new Set(entries.map((item) => item.key));
   const seen = new Set(previous?.seen ?? []);
   const events: PluginEvent[] = [];
+  // An advisory is emitted once per distinct gap in a state and is not repeated while
+  // the recorded key survives in the cursor.
   let gap: string | undefined = previous?.gap;
+  const advise = (reason: GapReason): void => {
+    const event = gapEvent(alias, scope, reason, now);
+    if (gap === event.eventId) return;
+    events.push(event);
+    gap = event.eventId;
+  };
 
   let deliverable: typeof entries;
   if (previous === undefined) {
@@ -207,33 +212,37 @@ export async function pollFeedEvents(
         : entries.length > 0 && seen.size > 0 && !entries.some((item) => seen.has(item.key))
           ? "anchor_lost"
           : undefined;
-    if (reason !== undefined) {
-      const key = digest(JSON.stringify([scope, reason, previous.anchor]));
-      if (previous.gap !== key) {
-        events.push(gapEvent(alias, scope, reason, key, now));
-        gap = key;
-      }
-    }
+    if (reason !== undefined) advise(reason);
   }
 
+  // More identities than the cursor can retain: some are forgotten while still in the
+  // feed, so later polls may deliver them again. Advisories precede this poll's entries.
   const budget = Math.max(0, maxEvents - events.length);
   const page = deliverable.slice(0, budget);
+  if (seen.size + page.length > SEEN_LIMIT) advise("window_overflow");
+
   const hasMore = deliverable.length > page.length;
   for (const item of page) {
-    markSeen(seen, item.key, current);
+    seen.add(item.key);
     events.push(entryEvent(alias, scope, document.format, item.entry, item.key, now));
   }
-  // Forget identities that have left the feed window; they cannot come back as new.
+  // Bound the retained identities: drop first those no longer in the feed, then the
+  // smallest keys, so the result depends only on the state and not on arrival order.
   if (seen.size > SEEN_LIMIT) {
-    for (const key of [...seen]) if (!current.has(key)) seen.delete(key);
-    for (const key of [...seen].slice(0, Math.max(0, seen.size - SEEN_LIMIT))) seen.delete(key);
+    for (const key of [...seen].sort()) {
+      if (seen.size <= SEEN_LIMIT) break;
+      if (!current.has(key)) seen.delete(key);
+    }
+    for (const key of [...seen].sort()) {
+      if (seen.size <= SEEN_LIMIT) break;
+      seen.delete(key);
+    }
   }
 
   const state: CursorState = {
     v: CURSOR_VERSION,
     scope,
-    seen: [...seen],
-    anchor: page.length ? page[page.length - 1].key : previous?.anchor ?? null,
+    seen: [...seen].sort(),
     ...(response.etag !== undefined ? { etag: response.etag } : {}),
     ...(response.lastModified !== undefined ? { lastModified: response.lastModified } : {}),
     ...(gap !== undefined ? { gap } : {}),
@@ -265,16 +274,6 @@ function dedupe<T extends { key: string }>(items: T[]): T[] {
   return items.filter((item) => (keys.has(item.key) ? false : (keys.add(item.key), true)));
 }
 
-function markSeen(seen: Set<string>, key: string, current: Set<string>): void {
-  seen.delete(key);
-  seen.add(key);
-  if (seen.size <= SEEN_LIMIT) return;
-  for (const oldest of seen) {
-    if (seen.size <= SEEN_LIMIT) break;
-    if (!current.has(oldest)) seen.delete(oldest);
-  }
-}
-
 function entryEvent(alias: string, scope: string, format: FeedDocument["format"], entry: FeedEntry, key: string, now: () => number): PluginEvent {
   const timestamp = entry.published ?? entry.updated ?? new Date(now()).toISOString();
   const title = cleanText(entry.title, 512);
@@ -303,9 +302,9 @@ function entryEvent(alias: string, scope: string, format: FeedDocument["format"]
   };
 }
 
-function gapEvent(alias: string, scope: string, reason: GapReason, key: string, now: () => number): PluginEvent {
+function gapEvent(alias: string, scope: string, reason: GapReason, now: () => number): PluginEvent {
   return {
-    eventId: `feed:gap:${key.slice(0, KEY_LENGTH)}`,
+    eventId: `feed:gap:${digest(JSON.stringify([scope, reason])).slice(0, KEY_LENGTH)}`,
     name: FEED_ITEM_EVENT,
     timestamp: new Date(now()).toISOString(),
     data: { feed: alias, possibleGap: true, reason },
@@ -313,7 +312,11 @@ function gapEvent(alias: string, scope: string, reason: GapReason, key: string, 
       "io.holon.inbox": {
         subject: `feed ${alias}: possible gap`,
         groupKey: `feed:${digest(scope).slice(0, KEY_LENGTH)}`,
-        summary: reason === "feed_empty" ? "The feed has no entries although items were delivered before." : "No previously seen entry remains in the feed; entries may have been missed.",
+        summary: reason === "feed_empty"
+          ? "The feed has no entries although items were delivered before."
+          : reason === "window_overflow"
+            ? "The feed holds more entries than the cursor can track; some may be delivered again."
+            : "No previously seen entry remains in the feed; entries may have been missed.",
         wakeClass: "record_only",
       },
     },

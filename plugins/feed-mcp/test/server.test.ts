@@ -13,7 +13,7 @@ async function call(method: string, params?: unknown, options: Record<string, un
   return response;
 }
 
-const pollParams = { name: "feed.item.new", arguments: { feed: "news", initialFetchLimit: 1 } };
+const pollParams = { name: "feed.item.published", arguments: { feed: "news", initialFetchLimit: 1 } };
 
 test("the handshake advertises the events extension and no tools", async () => {
   const discover = (await call("server/discover")).result as Record<string, unknown>;
@@ -22,7 +22,7 @@ test("the handshake advertises the events extension and no tools", async () => {
     "io.modelcontextprotocol/serverInfo": { name: SERVER_NAME, version: SERVER_VERSION },
   });
   assert.deepEqual((discover as { supportedVersions?: unknown }).supportedVersions, ["2026-07-28"]);
-  assert.deepEqual(listEventDescriptors().events.map((event) => event.name), ["feed.item.new"]);
+  assert.deepEqual(listEventDescriptors().events.map((event) => event.name), ["feed.item.published"]);
   const modern = await call("initialize", { protocolVersion: "2026-07-28" });
   assert.equal((modern.result as Record<string, unknown>).protocolVersion, "2026-07-28");
   assert.deepEqual((modern.result as Record<string, unknown>).serverInfo, { name: SERVER_NAME, version: SERVER_VERSION });

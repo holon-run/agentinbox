@@ -10,7 +10,7 @@ It exposes no tools.
 The plugin does not run the AgentInbox daemon, use SQLite or UXC, write files,
 fetch pages linked from entries, or accept feed URLs from the model. It only
 issues GET requests to the URLs the host configured in `FEED_SOURCES`. Parsing
-uses [`feedsmith`](https://github.com/ADhumaning/feedsmith) with an explicit
+uses [`feedsmith`](https://github.com/macieklamberski/feedsmith) with an explicit
 well-formedness check in front of it.
 
 ## Run from source
@@ -30,7 +30,13 @@ npm release.
 
 ## Host configuration
 
-Configuration is read from the environment the host injects. Changing it
+Configuration is read from the environment the host injects. A minimal
+configuration for two public sources:
+
+```sh
+export FEED_SOURCES='{"releases":"https://github.com/holon-run/agentinbox/releases.atom","hacker-news":"https://hnrss.org/frontpage"}'
+node plugins/feed-mcp/dist/src/server.js
+``` Changing it
 restarts the cursor scope: a cursor is bound to one alias and its normalized
 URL, and is rejected for any other source.
 
@@ -39,12 +45,29 @@ URL, and is rejected for any other source.
 | `FEED_SOURCES` | Required JSON object mapping an alias to a public feed URL, for example `{"news":"https://example.test/feed.xml"}`. 1 to 50 entries. Aliases match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. |
 | `FEED_ALLOW_INSECURE_HTTP` | Optional. Must be exactly `true` to accept `http://` URLs. The plugin logs a warning for each plaintext source. |
 
+To add a local source such as an RSS-Bridge instance on loopback, also set
+`FEED_ALLOW_INSECURE_HTTP=true` and use its `http://127.0.0.1:...` URL.
+
 URL rules: `http` or `https` only; embedded credentials are rejected; the
 fragment is dropped; the query string is kept, because public feeds commonly
 key it. Query strings may be secret tokens, so source URLs never appear in
 events, cursors, protocol errors, or logs.
 
-## Event plane: `feed.item.new`
+## Non-goals
+
+- Feeds that need HTTP authentication. Only public sources are supported;
+  no header or credential injection exists.
+- On-demand tools such as `fetch_feed`. The plugin exposes no tools.
+- Page discovery or HTML scraping, and fetching pages, enclosures, or other
+  resources linked from entries. A site without a feed needs an external
+  tool such as RSS-Bridge first.
+- OPDS semantics. An OPDS 1.x Atom feed is read as an ordinary Atom feed
+  without paging or link traversal; OPDS 2.0 is not evaluated.
+- Writing back to any source.
+- Events for content updates under an unchanged ID. Only first delivery of
+  an identity produces an event.
+
+## Event plane: `feed.item.published`
 
 `events/poll` with `params.arguments`:
 
@@ -75,9 +98,12 @@ Novelty is decided by entry identity, never by order or timestamps.
    `sha256:`. Position and timestamps are excluded, so a reordered or redated
    entry keeps its identity.
 
-A digest of each delivered identity is kept in the cursor, oldest first, up to
-`1000` entries; identities that leave the feed window are dropped first. The
-cursor is opaque base64url and at most 48,000 characters.
+A digest of each delivered identity is kept in the cursor, up to `1000`
+entries. When the limit is exceeded, identities that have left the feed are
+dropped first and then the smallest digests. The cursor is opaque base64url,
+at most 48,000 characters, and canonical: identical seen sets, validators
+and gap state always serialize to identical bytes, whatever order the
+entries arrived in.
 
 - Replaying with the previous cursor reproduces identical `eventId` values, so
   the host can retry an interrupted commit safely.
@@ -87,14 +113,21 @@ cursor is opaque base64url and at most 48,000 characters.
   XML, unsupported version) is a JSON-RPC error with `data.kind: "feed_error"`.
   It never yields a cursor or an empty page, so the host keeps its previous
   cursor and retries instead of recording a false "nothing new".
-- If no previously seen entry remains in the feed, or the feed becomes empty
-  after delivering entries, the poll emits one advisory event with
-  `data.possibleGap: true` and `data.reason` of `anchor_lost` or `feed_empty`,
-  `wakeClass: "record_only"`. The advisory precedes the entries of that poll
-  and is not repeated while the state persists. Treat it as a hint to check the
-  source, not as proof of loss.
-- Feeds with more than `1000` entries or entry identities that change on every
-  edit can produce duplicates; both are inherent to identity-based polling.
+- The poll emits one advisory event with `data.possibleGap: true`,
+  `wakeClass: "record_only"`, and `data.reason`:
+  - `anchor_lost`: no previously seen entry remains in the feed, so entries
+    may have scrolled past between polls.
+  - `feed_empty`: the feed has no entries although entries were delivered
+    before.
+  - `window_overflow`: the feed holds more identities than the cursor can
+    retain, so forgotten entries may be delivered again.
+
+  The advisory precedes the entries of that poll and is not repeated while
+  the state persists. It is a hint to check the source, not proof of loss,
+  and the plugin does not promise to recover history that is no longer
+  visible.
+- Entry identities that change on every edit produce one event per edit;
+  that is inherent to identity-based polling.
 
 Conditional requests: the cursor stores the response `ETag` and
 `Last-Modified` and sends them as `If-None-Match` and `If-Modified-Since`. A
@@ -105,6 +138,7 @@ Conditional requests: the cursor stores the response `ETag` and
 From the repository root:
 
 ```sh
+npm run build --workspace @holon-run/agentinbox-plugin-feed
 npm test --workspace @holon-run/agentinbox-plugin-feed
 node scripts/run_plugin_tests.mjs feed
 bash scripts/pack_mcp_plugin.sh feed "$(mktemp -d)"

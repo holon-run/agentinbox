@@ -242,7 +242,7 @@ function main(): void {
         "agentinbox-feed-mcp - standard MCP server for public RSS, Atom, and JSON Feed events",
         "",
         "Runs a stdio MCP server (protocol 2026-07-28 + io.modelcontextprotocol/events).",
-        "Exposes the poll-only event feed.item.new and no tools.",
+        "Exposes the poll-only event feed.item.published and no tools.",
         "",
         "Environment:",
         "  FEED_SOURCES               JSON object mapping aliases to public feed URLs (1-50 entries).",
