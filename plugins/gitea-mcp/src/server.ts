@@ -4,7 +4,7 @@ import { gitea, legacyCommentSwitch, RequestFailure } from "./api";
 import { follow, followTools, validRepo } from "./follow";
 import { InvalidCursorError, poll } from "./events";
 
-const serverInfo = { name: "agentinbox-gitea-mcp", version: "0.1.0" };
+const serverInfo = { name: "agentinbox-gitea-mcp", version: "0.2.0" };
 const modern = "2026-07-28";
 const capabilities = { tools: {}, extensions: { "io.modelcontextprotocol/events": {} } };
 const properties = { repo: { type: "string" }, number: { type: "integer", minimum: 1 } };
