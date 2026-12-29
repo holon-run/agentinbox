@@ -6,10 +6,10 @@
     "url": "https://core.telegram.org/bots/api"
   },
   "counts": {
-    "approved": 2,
+    "approved": 10,
     "native": 9,
     "protected": 6,
-    "unreviewed": 177
+    "unreviewed": 169
   },
   "status": {
     "addStickerToSet": "unreviewed",
@@ -17,8 +17,8 @@
     "answerChatJoinRequestQuery": "unreviewed",
     "answerGuestQuery": "unreviewed",
     "answerInlineQuery": "unreviewed",
-    "answerPreCheckoutQuery": "unreviewed",
-    "answerShippingQuery": "unreviewed",
+    "answerPreCheckoutQuery": "approved",
+    "answerShippingQuery": "approved",
     "answerWebAppQuery": "unreviewed",
     "answerWidgetQuery": "unreviewed",
     "approveChatJoinRequest": "unreviewed",
@@ -34,7 +34,7 @@
     "createChatInviteLink": "unreviewed",
     "createChatSubscriptionInviteLink": "unreviewed",
     "createForumTopic": "unreviewed",
-    "createInvoiceLink": "unreviewed",
+    "createInvoiceLink": "approved",
     "createNewStickerSet": "unreviewed",
     "declineChatJoinRequest": "unreviewed",
     "declineSuggestedPost": "unreviewed",
@@ -70,7 +70,7 @@
     "editMessageWidgetData": "unreviewed",
     "editSharedWidgetData": "unreviewed",
     "editStory": "unreviewed",
-    "editUserStarSubscription": "unreviewed",
+    "editUserStarSubscription": "approved",
     "exportChatInviteLink": "unreviewed",
     "forwardMessage": "unreviewed",
     "forwardMessages": "unreviewed",
@@ -97,8 +97,8 @@
     "getMyDescription": "unreviewed",
     "getMyName": "unreviewed",
     "getMyShortDescription": "unreviewed",
-    "getMyStarBalance": "unreviewed",
-    "getStarTransactions": "unreviewed",
+    "getMyStarBalance": "approved",
+    "getStarTransactions": "approved",
     "getStickerSet": "unreviewed",
     "getUniqueGift": "unreviewed",
     "getUpdates": "protected",
@@ -116,7 +116,7 @@
     "postStory": "unreviewed",
     "promoteChatMember": "unreviewed",
     "readBusinessMessage": "unreviewed",
-    "refundStarPayment": "unreviewed",
+    "refundStarPayment": "approved",
     "removeBusinessAccountProfilePhoto": "unreviewed",
     "removeChatVerification": "unreviewed",
     "removeMyProfilePhoto": "unreviewed",
@@ -140,7 +140,7 @@
     "sendDocument": "native",
     "sendGame": "unreviewed",
     "sendGift": "unreviewed",
-    "sendInvoice": "unreviewed",
+    "sendInvoice": "approved",
     "sendLivePhoto": "unreviewed",
     "sendLocation": "unreviewed",
     "sendMediaGroup": "unreviewed",
@@ -208,6 +208,23 @@
     "verifyUser": "unreviewed"
   },
   "omittedParameters": {
+    "answerPreCheckoutQuery": [],
+    "answerShippingQuery": [],
+    "createInvoiceLink": [
+      "business_connection_id"
+    ],
+    "editUserStarSubscription": [],
+    "getMyStarBalance": [],
+    "getStarTransactions": [],
+    "refundStarPayment": [],
+    "sendInvoice": [
+      "direct_messages_topic_id",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters",
+      "reply_markup"
+    ],
     "sendPhoto": [
       "business_connection_id",
       "direct_messages_topic_id",

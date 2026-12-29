@@ -13,6 +13,70 @@
     "getFile": "download_file"
   },
   "reviewed": {
+    "answerPreCheckoutQuery": {
+      "kind": "write",
+      "parameters": [
+        "pre_checkout_query_id", "ok", "error_message"
+      ]
+    },
+    "answerShippingQuery": {
+      "kind": "write",
+      "parameters": [
+        "shipping_query_id", "ok", "shipping_options", "error_message"
+      ],
+      "types": { "shipping_options": "ShippingOptionList" }
+    },
+    "createInvoiceLink": {
+      "kind": "write",
+      "parameters": [
+        "title", "description", "payload", "provider_token", "currency", "prices",
+        "subscription_period", "max_tip_amount", "suggested_tip_amounts", "provider_data",
+        "photo_url", "photo_size", "photo_width", "photo_height",
+        "need_name", "need_phone_number", "need_email", "need_shipping_address",
+        "send_phone_number_to_provider", "send_email_to_provider", "is_flexible"
+      ],
+      "types": {
+        "provider_token": "ProviderTokenRef",
+        "prices": "LabeledPriceList"
+      }
+    },
+    "editUserStarSubscription": {
+      "kind": "write",
+      "parameters": [
+        "user_id", "telegram_payment_charge_id", "is_canceled"
+      ]
+    },
+    "getMyStarBalance": {
+      "kind": "read",
+      "parameters": []
+    },
+    "getStarTransactions": {
+      "kind": "read",
+      "parameters": [
+        "offset", "limit"
+      ]
+    },
+    "refundStarPayment": {
+      "kind": "write",
+      "parameters": [
+        "user_id", "telegram_payment_charge_id"
+      ]
+    },
+    "sendInvoice": {
+      "kind": "write",
+      "parameters": [
+        "chat_id", "message_thread_id", "title", "description", "payload", "provider_token",
+        "currency", "prices", "max_tip_amount", "suggested_tip_amounts", "start_parameter",
+        "provider_data", "photo_url", "photo_size", "photo_width", "photo_height",
+        "need_name", "need_phone_number", "need_email", "need_shipping_address",
+        "send_phone_number_to_provider", "send_email_to_provider", "is_flexible",
+        "disable_notification", "protect_content"
+      ],
+      "types": {
+        "provider_token": "ProviderTokenRef",
+        "prices": "LabeledPriceList"
+      }
+    },
     "sendPhoto": {
       "kind": "write",
       "parameters": [

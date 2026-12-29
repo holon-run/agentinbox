@@ -12,7 +12,12 @@ import {
   type RecordValue,
   type VerifiedBotIdentity,
 } from "./bot_api";
-import { callGeneratedTool, parseGeneratedToolGrants, type GeneratedTool } from "./bot_api_tools";
+import {
+  callGeneratedTool,
+  GENERATED_TOOL_BY_NAME,
+  GENERATED_TOOLS,
+  legacyToolGrantWarnings,
+} from "./bot_api_tools";
 import { AttachmentError, InvalidParams, StructuredRpcError, type StructuredErrorData } from "./errors";
 import {
   assertAllowedUpdatesWithinScope,
@@ -48,9 +53,9 @@ const serverInfoMeta = { "io.modelcontextprotocol/serverInfo": serverInfo };
 export interface ServerRuntimeOptions {
   dispatcher?: FrameDispatcher;
   onStreamFrame?: (frame: RecordValue) => void;
-  /** Environment read for generated-tool grants; defaults to `process.env`. */
+  /** Environment read for legacy migration diagnostics; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
-  /** Receives each ignored grant entry once; defaults to one stderr line per warning. */
+  /** Receives each secret-free legacy migration warning once; defaults to one stderr line per warning. */
   onInvalidToolGrant?: (message: string) => void;
 }
 
@@ -251,15 +256,16 @@ export function createServer(
   let serverClosed = false;
 
   const api = () => (client ??= apiFactory());
-  const warnInvalidGrant = runtimeOptions.onInvalidToolGrant
+  const warnLegacyEnv = runtimeOptions.onInvalidToolGrant
     ?? ((message: string) => process.stderr.write(`agentinbox-telegram-mcp: ${message}\n`));
-  let granted: readonly GeneratedTool[] | undefined;
-  // Generated tools stay closed until the installation grants their methods explicitly.
-  const generatedTools = () => (granted ??= (() => {
-    const grants = parseGeneratedToolGrants(runtimeOptions.env ?? process.env);
-    for (const warning of grants.warnings) warnInvalidGrant(warning);
-    return grants.tools;
-  })());
+  let legacyWarningsEmitted = false;
+  const emitLegacyEnvWarningsOnce = () => {
+    if (legacyWarningsEmitted) return;
+    legacyWarningsEmitted = true;
+    for (const warning of legacyToolGrantWarnings(runtimeOptions.env ?? process.env)) {
+      warnLegacyEnv(warning);
+    }
+  };
 
   function abortPendingIdentityVerification(): void {
     if (!verifyingAbort) return;
@@ -436,23 +442,24 @@ export function createServer(
           }
         }
         case "tools/list":
+          emitLegacyEnvWarningsOnce();
           return ok({
             tools: [
               ...TOOLS,
-              ...generatedTools().map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+              ...GENERATED_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
             ],
           });
         case "tools/call": {
+          emitLegacyEnvWarningsOnce();
           if (typeof params?.name !== "string") throw new InvalidParams("Unknown Telegram tool.");
           const name = params.name;
           const native = TOOL_BY_NAME.get(name);
-          const generated = native ? undefined : generatedTools().find((tool) => tool.name === name);
-          // An ungranted generated tool is indistinguishable from an unknown tool name.
+          const generated = native ? undefined : GENERATED_TOOL_BY_NAME.get(name);
           if (!native && !generated) {
             throw new InvalidParams("Unknown Telegram tool.");
           }
           try {
-            const args = record(params.arguments);
+            const args = params.arguments === undefined ? {} : record(params.arguments);
             if (!args) throw new InvalidParams("Telegram tool requires arguments.");
             const result = native
               ? await callTool(native.name, args, api(), filesFactory())

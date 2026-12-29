@@ -1,6 +1,7 @@
 import { openAsBlob } from "node:fs";
 import { basename } from "node:path";
 import generatedCatalog from "./generated/bot-api-tools.json";
+import { collectPaymentSecrets, resolvePaymentProviderToken } from "./payments";
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const TRANSFER_TIMEOUT_MS = 120_000;
@@ -111,6 +112,7 @@ export class TelegramBotApi {
   readonly env: NodeJS.ProcessEnv;
   readonly #base: string;
   readonly #token: string;
+  readonly #secrets: Set<string>;
   readonly #requestTimeoutMs: number;
 
   constructor(
@@ -126,6 +128,7 @@ export class TelegramBotApi {
     }
     this.botId = match[1];
     this.#token = token;
+    this.#secrets = new Set([token, ...collectPaymentSecrets(env)]);
     const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
     if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0) {
       throw new BotApiError("Telegram request timeout is invalid.");
@@ -203,9 +206,19 @@ export class TelegramBotApi {
   }
 
   /**
+   * Resolves a third-party payment provider token from host env and tracks it in the redaction set.
+   */
+  resolvePaymentProviderToken(ref?: string): string {
+    const secret = resolvePaymentProviderToken(this.env, ref);
+    this.#secrets.add(secret);
+    return secret;
+  }
+
+  /**
    * Calls one reviewed method of the generated catalog. The method name is checked here as well as in
-   * the server, so no arbitrary method can reach the network, and a result that echoes the token is
-   * dropped. The request is sent exactly once: a timed-out write is never repeated automatically.
+   * the server, so no arbitrary method can reach the network, and a result that echoes any configured
+   * secret (bot token or payment provider token) is dropped. The request is sent exactly once: a
+   * timed-out write is never repeated automatically.
    */
   async callGenerated(method: string, body: RecordValue): Promise<RecordValue> {
     if (!GENERATED_METHODS.has(method)) {
@@ -216,8 +229,11 @@ export class TelegramBotApi {
       throw new BotApiError(`Telegram ${method} returned a success response without a result.`);
     }
     const result = record(raw) ?? { result: raw };
-    if (JSON.stringify(result).includes(this.#token)) {
-      throw new BotApiError(`Telegram ${method} returned an unsafe result.`);
+    const serialized = JSON.stringify(result);
+    for (const secret of this.#secrets) {
+      if (serialized.includes(secret)) {
+        throw new BotApiError(`Telegram ${method} returned an unsafe result.`);
+      }
     }
     return result;
   }

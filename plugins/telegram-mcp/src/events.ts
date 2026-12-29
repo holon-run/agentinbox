@@ -102,6 +102,7 @@ export const EVENT_DESCRIPTOR = {
       chatType: { type: "string" },
       messageId: { type: "integer" },
       messageThreadId: { type: "integer" },
+      payment: { type: "object" },
       update: { type: "object" },
     },
   },
@@ -727,6 +728,98 @@ function safeRoutingValue(value: string | undefined): string | undefined {
   return value;
 }
 
+function extractPaymentDetails(
+  updateType: string,
+  payload: RecordValue,
+  message: RecordValue,
+): RecordValue | undefined {
+  if (updateType === "shipping_query") {
+    const from = record(payload.from);
+    const shippingAddress = record(payload.shipping_address);
+    return {
+      kind: "shipping_query",
+      ...(typeof payload.id === "string" ? { queryId: payload.id } : {}),
+      ...(typeof from?.id === "number" && Number.isSafeInteger(from.id) ? { fromUserId: from.id } : {}),
+      ...(typeof payload.invoice_payload === "string" ? { invoicePayload: payload.invoice_payload } : {}),
+      ...(shippingAddress === undefined ? {} : { shippingAddress }),
+    };
+  }
+  if (updateType === "pre_checkout_query") {
+    const from = record(payload.from);
+    const orderInfo = record(payload.order_info);
+    return {
+      kind: "pre_checkout_query",
+      ...(typeof payload.id === "string" ? { queryId: payload.id } : {}),
+      ...(typeof from?.id === "number" && Number.isSafeInteger(from.id) ? { fromUserId: from.id } : {}),
+      ...(typeof payload.currency === "string" ? { currency: payload.currency } : {}),
+      ...(typeof payload.total_amount === "number" && Number.isSafeInteger(payload.total_amount)
+        ? { totalAmount: payload.total_amount }
+        : {}),
+      ...(typeof payload.invoice_payload === "string" ? { invoicePayload: payload.invoice_payload } : {}),
+      ...(typeof payload.shipping_option_id === "string" ? { shippingOptionId: payload.shipping_option_id } : {}),
+      ...(orderInfo === undefined ? {} : { orderInfo }),
+    };
+  }
+  const successfulPayment = record(message.successful_payment);
+  if (successfulPayment) {
+    const from = record(message.from);
+    const orderInfo = record(successfulPayment.order_info);
+    return {
+      kind: "successful_payment",
+      ...(typeof from?.id === "number" && Number.isSafeInteger(from.id) ? { fromUserId: from.id } : {}),
+      ...(typeof successfulPayment.currency === "string" ? { currency: successfulPayment.currency } : {}),
+      ...(typeof successfulPayment.total_amount === "number" && Number.isSafeInteger(successfulPayment.total_amount)
+        ? { totalAmount: successfulPayment.total_amount }
+        : {}),
+      ...(typeof successfulPayment.invoice_payload === "string"
+        ? { invoicePayload: successfulPayment.invoice_payload }
+        : {}),
+      ...(typeof successfulPayment.telegram_payment_charge_id === "string"
+        ? { telegramPaymentChargeId: successfulPayment.telegram_payment_charge_id }
+        : {}),
+      ...(typeof successfulPayment.provider_payment_charge_id === "string"
+        ? { providerPaymentChargeId: successfulPayment.provider_payment_charge_id }
+        : {}),
+      ...(typeof successfulPayment.subscription_expiration_date === "number" &&
+      Number.isSafeInteger(successfulPayment.subscription_expiration_date)
+        ? { subscriptionExpirationDate: successfulPayment.subscription_expiration_date }
+        : {}),
+      ...(typeof successfulPayment.is_recurring === "boolean"
+        ? { isRecurring: successfulPayment.is_recurring }
+        : {}),
+      ...(typeof successfulPayment.is_first_recurring === "boolean"
+        ? { isFirstRecurring: successfulPayment.is_first_recurring }
+        : {}),
+      ...(typeof successfulPayment.shipping_option_id === "string"
+        ? { shippingOptionId: successfulPayment.shipping_option_id }
+        : {}),
+      ...(orderInfo === undefined ? {} : { orderInfo }),
+    };
+  }
+  const refundedPayment = record(message.refunded_payment);
+  if (refundedPayment) {
+    const from = record(message.from);
+    return {
+      kind: "refunded_payment",
+      ...(typeof from?.id === "number" && Number.isSafeInteger(from.id) ? { fromUserId: from.id } : {}),
+      ...(typeof refundedPayment.currency === "string" ? { currency: refundedPayment.currency } : {}),
+      ...(typeof refundedPayment.total_amount === "number" && Number.isSafeInteger(refundedPayment.total_amount)
+        ? { totalAmount: refundedPayment.total_amount }
+        : {}),
+      ...(typeof refundedPayment.invoice_payload === "string"
+        ? { invoicePayload: refundedPayment.invoice_payload }
+        : {}),
+      ...(typeof refundedPayment.telegram_payment_charge_id === "string"
+        ? { telegramPaymentChargeId: refundedPayment.telegram_payment_charge_id }
+        : {}),
+      ...(typeof refundedPayment.provider_payment_charge_id === "string"
+        ? { providerPaymentChargeId: refundedPayment.provider_payment_charge_id }
+        : {}),
+    };
+  }
+  return undefined;
+}
+
 export function extractUpdateFields(
   update: RecordValue,
   updateId: number,
@@ -744,6 +837,7 @@ export function extractUpdateFields(
   const chatType = typeof chat?.type === "string" ? safeRoutingValue(chat.type) : undefined;
   const messageId = isPositiveId(message.message_id) ? message.message_id : undefined;
   const messageThreadId = isPositiveId(message.message_thread_id) ? message.message_thread_id : undefined;
+  const payment = extractPaymentDetails(updateType, payload, message);
   const text =
     typeof message.text === "string"
       ? message.text
@@ -779,13 +873,21 @@ export function extractUpdateFields(
     ...(chatType === undefined ? {} : { chatType }),
     ...(messageId === undefined ? {} : { messageId }),
     ...(messageThreadId === undefined ? {} : { messageThreadId }),
+    ...(payment === undefined ? {} : { payment }),
     update,
   };
+  const paymentKind = typeof payment?.kind === "string" ? payment.kind : undefined;
+  const paymentSummary =
+    paymentKind !== undefined
+      ? typeof payment?.totalAmount === "number" && typeof payment?.currency === "string"
+        ? `Telegram ${paymentKind} (${payment.totalAmount} ${payment.currency})`
+        : `Telegram ${paymentKind}`
+      : undefined;
   const inboxHints: EventInboxHints = {
-    subject: `Telegram ${updateType}`,
+    subject: paymentKind !== undefined ? `Telegram ${paymentKind}` : `Telegram ${updateType}`,
     ...(chatId === undefined ? {} : { groupKey: `chat:${chatId}` }),
-    summary: text?.replace(/\s+/g, " ").trim().slice(0, 180) || `Telegram ${updateType}`,
-    wakeClass: chatType === "private" || mentioned ? "immediate" : "windowed",
+    summary: paymentSummary ?? (text?.replace(/\s+/g, " ").trim().slice(0, 180) || `Telegram ${updateType}`),
+    wakeClass: paymentKind !== undefined || chatType === "private" || mentioned ? "immediate" : "windowed",
   };
   return {
     sourceEventId: `telegram:${botId}:${updateId}`,

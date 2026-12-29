@@ -1,0 +1,150 @@
+{
+  "shippingQuery": {
+    "update_id": 5001,
+    "shipping_query": {
+      "id": "sq_sanitized_001",
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "invoice_payload": "order:physical-1001",
+      "shipping_address": {
+        "country_code": "US",
+        "state": "CA",
+        "city": "Example City",
+        "street_line1": "100 Example Ave",
+        "street_line2": "",
+        "post_code": "00000"
+      }
+    }
+  },
+  "preCheckoutQueryStars": {
+    "update_id": 5002,
+    "pre_checkout_query": {
+      "id": "pcq_sanitized_stars_001",
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "currency": "XTR",
+      "total_amount": 250,
+      "invoice_payload": "order:stars-1001"
+    }
+  },
+  "preCheckoutQueryPhysical": {
+    "update_id": 5003,
+    "pre_checkout_query": {
+      "id": "pcq_sanitized_physical_001",
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "currency": "USD",
+      "total_amount": 2499,
+      "invoice_payload": "order:physical-1001",
+      "shipping_option_id": "express",
+      "order_info": {
+        "name": "Test Buyer",
+        "email": "redacted@example.invalid"
+      }
+    }
+  },
+  "successfulPaymentStars": {
+    "update_id": 5004,
+    "message": {
+      "message_id": 901,
+      "date": 1767000000,
+      "chat": {
+        "id": 42,
+        "type": "private"
+      },
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "successful_payment": {
+        "currency": "XTR",
+        "total_amount": 250,
+        "invoice_payload": "order:stars-1001",
+        "telegram_payment_charge_id": "tg_charge_sanitized_001",
+        "provider_payment_charge_id": "prov_charge_sanitized_001"
+      }
+    }
+  },
+  "successfulPaymentSubscription": {
+    "update_id": 5005,
+    "message": {
+      "message_id": 902,
+      "date": 1767000060,
+      "chat": {
+        "id": 42,
+        "type": "private"
+      },
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "successful_payment": {
+        "currency": "XTR",
+        "total_amount": 500,
+        "invoice_payload": "order:sub-1001",
+        "subscription_expiration_date": 1769592060,
+        "is_recurring": true,
+        "is_first_recurring": true,
+        "telegram_payment_charge_id": "tg_charge_sub_sanitized_001",
+        "provider_payment_charge_id": "prov_charge_sub_sanitized_001"
+      }
+    }
+  },
+  "refundedPaymentStars": {
+    "update_id": 5006,
+    "message": {
+      "message_id": 903,
+      "date": 1767000120,
+      "chat": {
+        "id": 42,
+        "type": "private"
+      },
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "refunded_payment": {
+        "currency": "XTR",
+        "total_amount": 250,
+        "invoice_payload": "order:stars-1001",
+        "telegram_payment_charge_id": "tg_charge_sanitized_001",
+        "provider_payment_charge_id": "prov_charge_sanitized_001"
+      }
+    }
+  },
+  "otherChatSuccessfulPayment": {
+    "update_id": 5007,
+    "message": {
+      "message_id": 904,
+      "date": 1767000180,
+      "chat": {
+        "id": 99,
+        "type": "private"
+      },
+      "from": {
+        "id": 99,
+        "is_bot": false,
+        "first_name": "OtherBuyer"
+      },
+      "successful_payment": {
+        "currency": "XTR",
+        "total_amount": 100,
+        "invoice_payload": "order:other-1001",
+        "telegram_payment_charge_id": "tg_charge_other_001",
+        "provider_payment_charge_id": "prov_charge_other_001"
+      }
+    }
+  }
+}

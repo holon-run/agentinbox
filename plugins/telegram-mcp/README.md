@@ -36,9 +36,11 @@ see [File transfers](#file-transfers).
 | `TELEGRAM_BACKOFF_INITIAL_MS` | Optional initial retry backoff in milliseconds for 429/5xx/transient failures (default `500`, range `1`–`60000`). |
 | `TELEGRAM_BACKOFF_MAX_MS` | Optional maximum exponential retry backoff in milliseconds for 5xx/transient failures (default `30000`, range `1`–`300000`). Explicit Telegram 429 `Retry-After` / `parameters.retry_after` values take precedence up to 600000 ms. |
 | `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS` | Optional comma-separated bounded retry delays in milliseconds (default `1000,2000`, max 4 entries) used only on the first `getUpdates` after a local last-stream abort to tolerate upstream drain races before reporting `GET_UPDATES_CONFLICT`. |
-| `TELEGRAM_BOT_API_TOOLS` | Optional comma-separated Bot API method names from `bot-api/reviewed-methods.json` whose generated read-only tools are enabled. Unset enables none of them. |
-| `TELEGRAM_BOT_API_TOOLS_WRITE` | Optional comma-separated reviewed method names whose generated write tools (currently `sendPhoto` and `sendPoll`) are enabled. Unset enables none of them. |
+| `TELEGRAM_PAYMENT_PROVIDER_TOKEN` | Optional host-configured third-party payment provider token (from `@BotFather`) used when `send_invoice` / `create_invoice_link` uses a non-`XTR` currency without `providerTokenRef`. Omit for Telegram Stars (`XTR`). Never passed through model arguments, tool responses, or logs. |
+| `TELEGRAM_PAYMENT_PROVIDER_TOKENS` | Optional JSON object mapping safe reference names (`^[A-Za-z0-9_-]{1,64}$`) to third-party payment provider tokens for multi-provider installations (selected via `providerTokenRef`). Fails closed on invalid JSON or unsafe keys/values; never exposed to model arguments or logs. |
 | `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout in milliseconds (default `30000`, range `1`–`2147483647`) when stdout remains backpressured without `drain`. |
+
+> **Migration note (`TELEGRAM_BOT_API_TOOLS` / `TELEGRAM_BOT_API_TOOLS_WRITE`):** Both legacy environment switches have been removed. All reviewed Bot API tools (including payments, refunds, and subscription edits) are open by default with no environment switches required. If either variable is still present in the connector environment, the plugin emits a one-time secret-free migration warning on stderr and does **not** restrict tool visibility or calls; use host-level tool grants to restrict which tools an agent may call.
 
 ## Multi-Bot Topology
 
@@ -203,25 +205,162 @@ the native tools above stay untouched:
   the server reads. `npm run bot-api:check` fails when the catalog is out of
   date.
 
-Generated tools are closed by default. An installation grants them by Bot API
-method name: `TELEGRAM_BOT_API_TOOLS` lists reviewed read-only methods and
-`TELEGRAM_BOT_API_TOOLS_WRITE` lists reviewed write methods, so sending media
-and polls stays a separate opt-in. Unknown or misplaced entries are ignored
-with a warning on stderr.
+All reviewed generated tools are **open by default** with no environment
+feature switches required: `tools/list` exposes them alongside the native tools
+and `tools/call` invokes them directly after schema and invariant validation.
+Access control belongs in host-level tool grants, while
+`bot-api/reviewed-methods.json` remains the strict method and parameter
+allowlist (no arbitrary Bot API passthrough; the 6 protected update/webhook/session
+methods `getUpdates`, `setWebhook`, `deleteWebhook`, `getWebhookInfo`, `logOut`,
+and `close` are never generated or callable).
 
-| Tool | Arguments and behavior |
-| --- | --- |
-| `send_photo` | `chatId`, `photo` as the `file_id` of a photo already on Telegram's servers (uploads and URLs are rejected), optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, and `protectContent`. |
-| `send_poll` | `chatId`, `question`, and `options` (1-12 items, each with `text`), optional `type` (`quiz` or `regular`), `isAnonymous`, `allowsMultipleAnswers`, `correctOptionIds`, `explanation`, `openPeriod`, `closeDate`, `isClosed`, `countryCodes`, `messageThreadId`, `disableNotification`, and `protectContent`. |
+| Tool | Kind | Arguments and behavior |
+| --- | --- | --- |
+| `send_invoice` | write | Sends a one-time Stars (`XTR`) or third-party fiat invoice (`chatId`, `title`, `description`, `payload`, `currency`, `prices`, optional `providerTokenRef`, shipping/tip/photo flags). Enforces single price item and positive integer amount for `XTR`, integer minor units for all currencies, and host-configured `provider_token` resolution for non-`XTR`. |
+| `create_invoice_link` | write | Creates an invoice or 30-day Telegram Stars subscription link (`subscriptionPeriod: 2592000`, max `10000` XTR). Returns `{ result: "https://t.me/$..." }`. |
+| `answer_shipping_query` | write | Replies to a flexible-shipping `shipping_query` with `ok: true` + `shippingOptions` (each with `id`, `title`, `prices`) or `ok: false` + `errorMessage`. |
+| `answer_pre_checkout_query` | write | Replies to a `pre_checkout_query` within Telegram's **10-second** deadline (`ok: true` or `ok: false` + `errorMessage`). |
+| `get_my_star_balance` | read | Returns the bot's current Telegram Stars `StarAmount` balance (`amount`, optional `nanostar_amount`). Accepts `{}` or omitted `arguments`. |
+| `get_star_transactions` | read | Lists the bot's Telegram Star transactions in chronological order with optional `offset` (`>= 0`) and `limit` (`1`–`100`) for ledger reconciliation. |
+| `refund_star_payment` | write | Refunds a settled Telegram Stars payment by `userId` and `telegramPaymentChargeId`. Sent once; never auto-retried on ambiguous failure. |
+| `edit_user_star_subscription` | write | Cancels (`isCanceled: true`) or re-enables (`isCanceled: false`) renewal of a user's Telegram Stars subscription by `userId` and `telegramPaymentChargeId`. |
+| `send_photo` | write | `chatId`, `photo` as the `file_id` of a photo already on Telegram's servers (uploads and URLs are rejected), optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, and `protectContent`. |
+| `send_poll` | write | `chatId`, `question`, and `options` (1-12 items, each with `text`), optional `type` (`quiz` or `regular`), `isAnonymous`, `allowsMultipleAnswers`, `correctOptionIds`, `explanation`, `openPeriod`, `closeDate`, `isClosed`, `countryCodes`, `messageThreadId`, `disableNotification`, and `protectContent`. |
 
-A generated tool returns the upstream Bot API result object unchanged (for
-example `message_id`). A transport failure of a generated write tool reports
-that delivery is unknown and is never retried automatically; this also covers
-a response whose body cannot be read or parsed after Telegram has answered,
-and a success response that lacks a result is rejected. Anything the document
-gains later, such as new methods or parameters for paid broadcasts, business
+A generated tool returns the upstream Bot API result object unchanged (or
+`{ result: <scalar> }` when Telegram returns a string or boolean). Any response
+that echoes `TELEGRAM_BOT_TOKEN` or a configured payment provider token is
+dropped as unsafe. A transport failure of a generated write tool reports that
+delivery is unknown and is never retried automatically; this also covers a
+response whose body cannot be read or parsed after Telegram has answered, and a
+success response that lacks a result is rejected. Anything the document gains
+later, such as new methods or parameters for paid broadcasts, business
 connections, or reply targets, stays closed until a maintainer adds it to the
 review record and regenerates the catalog.
+
+## Payments & Telegram Stars
+
+### Payment Events and Chat-Isolation Subscription Topology
+
+All four payment update shapes flow through the existing `telegram.bot.updates`
+stream and single shared `getUpdates` loop (no separate poller or webhook):
+
+| Update | Location | `chatId` present? | Preserved fields (`data.payment` + `data.update`) |
+| --- | --- | --- | --- |
+| `shipping_query` | Top-level `update.shipping_query` | **No** | `queryId`, `fromUserId`, `invoicePayload`, `shippingAddress` |
+| `pre_checkout_query` | Top-level `update.pre_checkout_query` | **No** | `queryId`, `fromUserId`, `currency`, `totalAmount`, `invoicePayload`, `shippingOptionId`, `orderInfo` |
+| `successful_payment` | `update.message.successful_payment` | Yes | `fromUserId`, `currency`, `totalAmount`, `invoicePayload`, `telegramPaymentChargeId`, `providerPaymentChargeId`, `subscriptionExpirationDate`, `isRecurring`, `isFirstRecurring`, `shippingOptionId`, `orderInfo` |
+| `refunded_payment` | `update.message.refunded_payment` | Yes | `fromUserId`, `currency`, `totalAmount`, `invoicePayload`, `telegramPaymentChargeId`, `providerPaymentChargeId` |
+
+All four payment events emit `wakeClass: "immediate"` and non-PII summaries
+(addresses, emails, phone numbers, and payloads are never placed into
+`io.holon.inbox.summary`).
+
+**Subscribing to chatless queries without leaking across chats:**
+`shipping_query` and `pre_checkout_query` do not carry a Telegram `chat_id`.
+The plugin deliberately keeps `data.chatId` unset rather than synthesizing one
+from `from.id`, so chat-filtered streams (`chatId` / `chatIds`) never receive
+unscoped queries and chat isolation stays intact. To ensure checkout queries are
+never silently dropped, open a **dedicated bot-level payment stream without
+`chatId`/`chatIds`**, narrowed to payment queries:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "payment-queries",
+  "method": "events/stream",
+  "params": {
+    "name": "telegram.bot.updates",
+    "arguments": {
+      "allowedUpdates": ["shipping_query", "pre_checkout_query"]
+    }
+  }
+}
+```
+
+Your existing per-chat streams (`{ "chatId": 42 }`) continue to receive
+`message.successful_payment` and `message.refunded_payment` for that chat only.
+(Both `shipping_query` and `pre_checkout_query` are included in Telegram's default
+`allowed_updates: []` scope; if you set `TELEGRAM_ALLOWED_UPDATES` explicitly,
+include `"message"`, `"pre_checkout_query"`, and—for physical goods—`"shipping_query"`.)
+
+### Fast Pre-Checkout Handler (<10s, No LLM Queue)
+
+Telegram requires `answerPreCheckoutQuery` within **10 seconds** of sending
+`pre_checkout_query`. Do **not** queue `pre_checkout_query` behind an LLM turn
+and do **not** default to `ok: true`. Run a dedicated fast subscriber on the
+`payment-queries` stream that checks order state, payer ID, currency, total
+amount (plus shipping option), and remaining time budget before calling
+`answer_pre_checkout_query`:
+
+```ts
+import { evaluatePreCheckoutQuery } from "@holon-run/agentinbox-plugin-telegram/dist/src/payments";
+
+// Runs directly in the host/order service on each `pre_checkout_query` notification,
+// completely outside any LLM turn queue.
+async function onPreCheckoutNotification(eventParams: any, callMcpTool: (name: string, args: any) => Promise<any>) {
+  const decision = await evaluatePreCheckoutQuery(
+    eventParams.data.update.pre_checkout_query,
+    (invoicePayload) => orderStore.findByPayload(invoicePayload),
+    { observedAtMs: Date.parse(eventParams.timestamp), deadlineMs: 8_000 },
+  );
+  if (!decision) return;
+  await callMcpTool("answer_pre_checkout_query", decision);
+}
+```
+
+### Telegram Stars End-to-End Flow & Disconnect Reconciliation
+
+1. **Create an invoice or subscription link** (`send_invoice` or
+   `create_invoice_link`):
+   - Set `currency: "XTR"` and **exactly one** `prices` entry with a positive
+     integer Star amount; omit `providerTokenRef` (the plugin sends
+     `provider_token: ""`).
+   - For a 30-day Stars subscription link, call `create_invoice_link` with
+     `subscriptionPeriod: 2592000` and `prices[0].amount <= 10000`.
+   - Store the pending order keyed by your unique `payload` (1–128 bytes)
+     alongside expected `userId`, `currency`, and `amount`.
+2. **Verify `pre_checkout_query` in <10s** (fast path above):
+   - Validate payload, pending order status, payer `from.id`, currency, and
+     amount, then call `answer_pre_checkout_query`.
+   - **Approving `pre_checkout_query` does NOT mean payment succeeded or funds
+     settled.** Never deliver digital goods or mark an order paid on
+     `pre_checkout_query` alone.
+3. **Verify `successful_payment` and fulfill idempotently**:
+   - Wait for `update.message.successful_payment` (surfaced in `data.payment`
+     and `data.update`), re-verify `invoice_payload`, `currency`, and
+     `total_amount`, and record `telegram_payment_charge_id` as the idempotency
+     key before fulfilling.
+   - If Telegram or a replay delivers the same `telegram_payment_charge_id`
+     again, treat it as already fulfilled and do not double-deliver.
+   - For recurring subscriptions, persist `subscription_expiration_date`,
+     `is_recurring`, and `is_first_recurring`.
+4. **Reconcile after a disconnect or crash**:
+   - Because `telegram.bot.updates` is best-effort Push, a crash after offset
+     advancement can lose an in-flight `successful_payment` notification.
+   - On reconnect or periodic sweep, paginate `get_star_transactions` (`offset`,
+     `limit`) and compare `get_my_star_balance` against your local order ledger.
+     Match settled transactions by their `id` (`telegram_payment_charge_id`) and
+     `source.invoice_payload` to backfill any unfulfilled paid orders idempotently.
+5. **Refunds and subscription management**:
+   - Refund via `refund_star_payment({ userId, telegramPaymentChargeId })`;
+     cancel or re-enable subscription renewal via
+     `edit_user_star_subscription({ userId, telegramPaymentChargeId, isCanceled })`.
+   - If a refund or subscription write times out or drops mid-response, the tool
+     reports unknown delivery and **does not retry automatically**. Check
+     `get_star_transactions` / `refunded_payment` events before deciding whether
+     to retry.
+
+### Third-Party Fiat & Physical Shipping
+
+For non-`XTR` currencies (for example `USD`):
+- Configure `TELEGRAM_PAYMENT_PROVIDER_TOKEN` (single provider) or
+  `TELEGRAM_PAYMENT_PROVIDER_TOKENS='{"stripe":"<token>"}'` (multi-provider) in
+  the host secret store; pass only the safe key name `providerTokenRef` in tool
+  arguments (raw tokens are rejected).
+- Pass integer minor currency units (for example `$20.00` = `2000`). Multiple
+  price line items and `isFlexible: true` + `needShippingAddress: true` are
+  supported; respond to `shipping_query` updates via `answer_shipping_query`.
 
 ### Refreshing the pinned document
 
@@ -280,6 +419,12 @@ scope enforcement, deduplication, independent cancellation, slow-stream overflow
 last-stream abort, 409 stop without `deleteWebhook`, 429/5xx bounded backoff,
 contiguous offset progression, same-epoch catch-up, invalid/expired cursors, the
 best-effort unrecoverable crash window, and all message/file tools against a
-loopback mock Bot API. `test/bot_api_tools.test.ts` verifies that the generator
-exposes only reviewed methods and parameters, that document additions stay
-closed, and that generated tools are granted, validated, and sent once.
+loopback mock Bot API. `test/bot_api_tools.test.ts` verifies that the generator exposes only reviewed
+methods and parameters, that document additions stay closed, that all reviewed
+generated tools are open by default without env switches, and that generated
+tools are validated and sent once. `test/payments.test.ts` exercises all 8
+Bot API 10.5 payment methods, Stars (`XTR`) and fiat validation, host-configured
+`provider_token` resolution and secret redaction, LLM-free pre-checkout
+verification, write-timeout no-retry behavior, permission errors, and all 4
+sanitized payment event shapes (`test/fixtures/payment-updates.json`) over the
+shared `telegram.bot.updates` loop without live network calls or real charges.

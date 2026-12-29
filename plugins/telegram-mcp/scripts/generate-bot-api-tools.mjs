@@ -19,8 +19,54 @@ const CATALOG_SCHEMA_VERSION = 1;
 const KINDS = new Set(["read", "write"]);
 const PRIMITIVES = new Map([["Integer", "integer"], ["Float", "float"], ["String", "string"], ["Boolean", "boolean"]]);
 const CHAT_ID = "Integer or String";
-const TYPE_OVERRIDES = new Set(["FileId"]);
+const TYPE_OVERRIDES = new Set(["FileId", "ProviderTokenRef", "LabeledPriceList", "ShippingOptionList"]);
 const FILE_ID_DESCRIPTION = "Only a file_id of a file that already exists on the Telegram servers is accepted; uploads and URLs are rejected.";
+const PROVIDER_TOKEN_REF_DESCRIPTION =
+  "Optional reference key for a host-configured third-party payment provider token in TELEGRAM_PAYMENT_PROVIDER_TOKENS " +
+  "(omit to use TELEGRAM_PAYMENT_PROVIDER_TOKEN for non-XTR currencies; omit for Telegram Stars XTR). Raw provider tokens are rejected.";
+
+const LABELED_PRICE_SHAPE = {
+  object: [
+    { name: "label", api: "label", required: true, shape: "string" },
+    { name: "amount", api: "amount", required: true, shape: "integer" },
+  ],
+};
+const LABELED_PRICE_LIST_SCHEMA = {
+  type: "array",
+  minItems: 1,
+  items: {
+    type: "object",
+    additionalProperties: false,
+    minProperties: 2,
+    properties: {
+      label: { type: "string", minLength: 1 },
+      amount: { type: "integer" },
+    },
+    required: ["label", "amount"],
+  },
+};
+const SHIPPING_OPTION_SHAPE = {
+  object: [
+    { name: "id", api: "id", required: true, shape: "string" },
+    { name: "title", api: "title", required: true, shape: "string" },
+    { name: "prices", api: "prices", required: true, shape: { array: LABELED_PRICE_SHAPE } },
+  ],
+};
+const SHIPPING_OPTION_LIST_SCHEMA = {
+  type: "array",
+  minItems: 1,
+  items: {
+    type: "object",
+    additionalProperties: false,
+    minProperties: 3,
+    properties: {
+      id: { type: "string", minLength: 1 },
+      title: { type: "string", minLength: 1 },
+      prices: LABELED_PRICE_LIST_SCHEMA,
+    },
+    required: ["id", "title", "prices"],
+  },
+};
 // Methods that consume updates or change how updates are delivered would compete
 // with the plugin's own getUpdates subscription and are never generated.
 const PROTECTED_METHOD = /^(getUpdates|logOut|close)$/;
@@ -75,7 +121,30 @@ function mapType(type, snapshot, depth = 0) {
 function mapParameter(parameter, override, snapshot) {
   if (override !== undefined) {
     if (!TYPE_OVERRIDES.has(override)) throw new Error(`Unsupported type override "${override}".`);
-    return { shape: "file_id", schema: { type: "string", minLength: 1 }, note: FILE_ID_DESCRIPTION };
+    switch (override) {
+      case "FileId":
+        return { shape: "file_id", schema: { type: "string", minLength: 1 }, note: FILE_ID_DESCRIPTION };
+      case "ProviderTokenRef":
+        if (parameter.name !== "provider_token" || parameter.type !== "String") {
+          throw new Error(`Type override "ProviderTokenRef" cannot be applied to parameter "${parameter.name}" (${parameter.type}).`);
+        }
+        return {
+          argumentName: "providerTokenRef",
+          shape: "provider_token_ref",
+          schema: { type: "string", minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9_-]+$" },
+          description: PROVIDER_TOKEN_REF_DESCRIPTION,
+        };
+      case "LabeledPriceList":
+        if (parameter.type !== "Array of LabeledPrice") {
+          throw new Error(`Type override "LabeledPriceList" cannot be applied to parameter "${parameter.name}" (${parameter.type}).`);
+        }
+        return { shape: { array: LABELED_PRICE_SHAPE }, schema: LABELED_PRICE_LIST_SCHEMA };
+      case "ShippingOptionList":
+        if (parameter.type !== "Array of ShippingOption") {
+          throw new Error(`Type override "ShippingOptionList" cannot be applied to parameter "${parameter.name}" (${parameter.type}).`);
+        }
+        return { shape: { array: SHIPPING_OPTION_SHAPE }, schema: SHIPPING_OPTION_LIST_SCHEMA };
+    }
   }
   return mapType(parameter.type, snapshot);
 }
@@ -93,15 +162,15 @@ function buildTool(method, review, snapshot) {
       throw new Error(`${method} cannot be generated: parameter "${name}" has unmappable type "${parameter.type}". Review a type override or remove it.`);
     }
     if (snake(camel(name)) !== name) throw new Error(`${method} parameter "${name}" cannot be mapped to a tool argument.`);
-    const argument = camel(name);
+    const argument = mapped.argumentName ?? camel(name);
     // The chat is always explicit: generated tools never rely on Telegram's implicit chat resolution.
     const isRequired = name === "chat_id" || parameter.required;
     request.push({ name: argument, api: name, required: isRequired, shape: mapped.shape });
-    // An override replaces the documented forms (URLs, uploads) that the tool does not accept.
+    // An override replaces the documented forms (URLs, uploads, raw tokens) that the tool does not accept.
     const lead = parameter.description.split(/(?<=\.)\s/)[0];
     properties[argument] = {
       ...mapped.schema,
-      description: mapped.note ? `${lead} ${mapped.note}` : parameter.description,
+      description: mapped.description ?? (mapped.note ? `${lead} ${mapped.note}` : parameter.description),
     };
     if (isRequired) required.push(argument);
   }
