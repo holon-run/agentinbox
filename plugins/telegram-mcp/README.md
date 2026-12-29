@@ -297,11 +297,12 @@ amount (plus shipping option), and remaining time budget before calling
 import { evaluatePreCheckoutQuery } from "@holon-run/agentinbox-plugin-telegram/dist/src/payments";
 
 // Runs directly in the host/order service on each `pre_checkout_query` notification,
-// completely outside any LLM turn queue.
+// completely outside any LLM turn queue. Bounds lookup to the remaining budget and
+// rejects on timeout or lookup failure instead of approving late.
 async function onPreCheckoutNotification(eventParams: any, callMcpTool: (name: string, args: any) => Promise<any>) {
   const decision = await evaluatePreCheckoutQuery(
     eventParams.data.update.pre_checkout_query,
-    (invoicePayload) => orderStore.findByPayload(invoicePayload),
+    (invoicePayload, signal) => orderStore.findByPayload(invoicePayload, { signal }),
     { observedAtMs: Date.parse(eventParams.timestamp), deadlineMs: 8_000 },
   );
   if (!decision) return;

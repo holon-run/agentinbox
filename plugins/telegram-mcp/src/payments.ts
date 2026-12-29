@@ -355,20 +355,26 @@ export interface PreCheckoutDecision {
 export interface EvaluatePreCheckoutOptions {
   /** Timestamp when the pre_checkout_query update was observed (ms). */
   observedAtMs?: number;
-  /** Current clock time (ms); defaults to Date.now(). */
+  /** Current clock time (ms) for deterministic single-point checks; defaults to Date.now(). */
   nowMs?: number;
+  /** Clock function (ms) evaluated before lookup and again before approval; overrides `nowMs`. */
+  now?: () => number;
   /** Max elapsed time before rejecting as timed out; defaults to 8000ms inside Telegram's 10s limit. */
   deadlineMs?: number;
 }
 
 /**
  * Deterministic, LLM-free pre-checkout verifier for the 10-second Telegram pre_checkout_query window.
- * Never approves by default: rejects unknown orders, non-pending orders, payer/currency/amount
- * mismatches, unexpected shipping options, and expired queries.
+ * Never approves by default: bounds async order lookup to the remaining time budget, rejects on
+ * timeout or lookup failure, re-checks the deadline before approving, and rejects unknown orders,
+ * non-pending orders, payer/currency/amount mismatches, and unexpected shipping options.
  */
 export async function evaluatePreCheckoutQuery(
   rawQuery: unknown,
-  lookupOrder: (invoicePayload: string) => ExpectedPaymentOrder | undefined | Promise<ExpectedPaymentOrder | undefined>,
+  lookupOrder: (
+    invoicePayload: string,
+    signal?: AbortSignal,
+  ) => ExpectedPaymentOrder | undefined | Promise<ExpectedPaymentOrder | undefined>,
   options: EvaluatePreCheckoutOptions = {},
 ): Promise<PreCheckoutDecision | null> {
   const query = record(rawQuery);
@@ -381,9 +387,19 @@ export async function evaluatePreCheckoutQuery(
     errorMessage,
   });
 
-  const nowMs = options.nowMs ?? Date.now();
+  const clock = options.now ?? (options.nowMs !== undefined ? () => options.nowMs! : Date.now);
   const deadlineMs = options.deadlineMs ?? DEFAULT_PRE_CHECKOUT_DEADLINE_MS;
-  if (options.observedAtMs !== undefined && nowMs - options.observedAtMs > deadlineMs) {
+  const startedAtMs = clock();
+  if (
+    !Number.isFinite(deadlineMs) ||
+    deadlineMs <= 0 ||
+    !Number.isFinite(startedAtMs) ||
+    (options.observedAtMs !== undefined && !Number.isFinite(options.observedAtMs))
+  ) {
+    return reject("Checkout verification timed out. Please retry your payment.");
+  }
+  const deadlineAtMs = (options.observedAtMs ?? startedAtMs) + deadlineMs;
+  if (startedAtMs >= deadlineAtMs) {
     return reject("Checkout verification timed out. Please retry your payment.");
   }
 
@@ -402,7 +418,46 @@ export async function evaluatePreCheckoutQuery(
     return reject("Incomplete checkout details.");
   }
 
-  const order = await lookupOrder(invoicePayload);
+  const remainingMs = deadlineAtMs - clock();
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return reject("Checkout verification timed out. Please retry your payment.");
+  }
+
+  const controller = new AbortController();
+  const lookupPromise = Promise.resolve().then(() => lookupOrder(invoicePayload, controller.signal));
+  // Prevent unhandled rejections if lookupOrder settles after the timeout wins the race.
+  lookupPromise.catch(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let lookupResult:
+    | { status: "resolved"; order: ExpectedPaymentOrder | undefined }
+    | { status: "timeout" }
+    | { status: "error" };
+  try {
+    lookupResult = await Promise.race([
+      lookupPromise.then(
+        (order) => ({ status: "resolved" as const, order }),
+        () => ({ status: "error" as const }),
+      ),
+      new Promise<{ status: "timeout" }>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve({ status: "timeout" });
+        }, Math.max(1, Math.ceil(remainingMs)));
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+
+  if (lookupResult.status === "timeout") {
+    return reject("Checkout verification timed out. Please retry your payment.");
+  }
+  if (lookupResult.status === "error") {
+    return reject("Order verification failed. Please retry your payment.");
+  }
+
+  const order = lookupResult.order;
   if (!order) {
     return reject("Order was not found.");
   }
@@ -428,6 +483,12 @@ export async function evaluatePreCheckoutQuery(
 
   if (totalAmount !== expectedTotal) {
     return reject("Payment amount does not match the order.");
+  }
+
+  // Re-check remaining budget immediately before approving so a late lookup never returns ok: true.
+  const finishedAtMs = clock();
+  if (!Number.isFinite(finishedAtMs) || finishedAtMs >= deadlineAtMs) {
+    return reject("Checkout verification timed out. Please retry your payment.");
   }
 
   return { preCheckoutQueryId: queryId, ok: true };

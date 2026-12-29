@@ -475,6 +475,82 @@ test("answer_shipping_query and answer_pre_checkout_query validate options, reje
     });
     assert.equal(expired?.ok, false);
     assert.match(expired!.errorMessage!, /timed out/i);
+
+    // 5. Lookup that starts within budget (e.g. 7s elapsed of 8s budget) but crosses the deadline before finishing
+    let simulatedClock = 8_000;
+    const crossedDeadline = await evaluatePreCheckoutQuery(
+      fixtures.preCheckoutQueryStars.pre_checkout_query,
+      async (payload) => {
+        simulatedClock = 9_500;
+        return lookup(payload);
+      },
+      { observedAtMs: 1_000, now: () => simulatedClock, deadlineMs: 8_000 },
+    );
+    assert.equal(crossedDeadline?.ok, false);
+    assert.match(crossedDeadline!.errorMessage!, /timed out/i);
+
+    // 6. Slow async lookup exceeding remaining wall-clock budget times out promptly and late resolution never approves
+    let lateResolve!: (order: ExpectedPaymentOrder | undefined) => void;
+    let sawAbort = false;
+    const beforeSlowCalls = calls.length;
+    const slowDecision = await evaluatePreCheckoutQuery(
+      fixtures.preCheckoutQueryStars.pre_checkout_query,
+      (_payload, signal) =>
+        new Promise<ExpectedPaymentOrder | undefined>((resolve) => {
+          signal?.addEventListener("abort", () => { sawAbort = true; }, { once: true });
+          lateResolve = resolve;
+        }),
+      { observedAtMs: Date.now() - 40, deadlineMs: 70 },
+    );
+    assert.equal(slowDecision?.ok, false);
+    assert.match(slowDecision!.errorMessage!, /timed out/i);
+    assert.equal(sawAbort, true);
+    const slowAnswer = await callTool("answer_pre_checkout_query", slowDecision as unknown as RecordValue);
+    assert.equal((slowAnswer.result as any).isError, undefined);
+    // Late resolution after timeout must never trigger an approval or extra Bot API call
+    lateResolve(orders.get("order:stars-1001"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(calls.length, beforeSlowCalls + 1);
+    assert.equal(calls.at(-1)!.body.ok, false);
+
+    // 7. Hanging lookup that never resolves still returns a rejection within budget even when observedAtMs is omitted
+    const hangingDecision = await evaluatePreCheckoutQuery(
+      fixtures.preCheckoutQueryStars.pre_checkout_query,
+      () => new Promise<ExpectedPaymentOrder | undefined>(() => {}),
+      { deadlineMs: 30 },
+    );
+    assert.equal(hangingDecision?.ok, false);
+    assert.match(hangingDecision!.errorMessage!, /timed out/i);
+
+    // 8. Sync throw and async rejection from lookupOrder return a clean rejection decision (never throw or approve)
+    const syncThrow = await evaluatePreCheckoutQuery(
+      fixtures.preCheckoutQueryStars.pre_checkout_query,
+      () => { throw new Error("db connection lost"); },
+      { observedAtMs: 1_000, nowMs: 1_050 },
+    );
+    assert.equal(syncThrow?.ok, false);
+    assert.match(syncThrow!.errorMessage!, /verification failed/i);
+
+    const asyncReject = await evaluatePreCheckoutQuery(
+      fixtures.preCheckoutQueryStars.pre_checkout_query,
+      async () => { throw new Error("lookup backend 503"); },
+      { observedAtMs: 1_000, nowMs: 1_050 },
+    );
+    assert.equal(asyncReject?.ok, false);
+    assert.match(asyncReject!.errorMessage!, /verification failed/i);
+
+    // Late rejection after timeout must be safely absorbed without an unhandled rejection
+    let lateReject!: (error: Error) => void;
+    const timeoutThenReject = await evaluatePreCheckoutQuery(
+      fixtures.preCheckoutQueryStars.pre_checkout_query,
+      () => new Promise<ExpectedPaymentOrder | undefined>((_resolve, rejectPromise) => {
+        lateReject = rejectPromise;
+      }),
+      { deadlineMs: 25 },
+    );
+    assert.equal(timeoutThenReject?.ok, false);
+    lateReject(new Error("late db failure"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
   } finally {
     server.close();
   }
