@@ -6,224 +6,344 @@
     "url": "https://core.telegram.org/bots/api"
   },
   "counts": {
-    "approved": 10,
+    "approved": 61,
+    "deferred": 118,
     "native": 9,
     "protected": 6,
-    "unreviewed": 169
+    "unreviewed": 0
   },
   "status": {
-    "addStickerToSet": "unreviewed",
-    "answerCallbackQuery": "unreviewed",
-    "answerChatJoinRequestQuery": "unreviewed",
-    "answerGuestQuery": "unreviewed",
-    "answerInlineQuery": "unreviewed",
+    "addStickerToSet": "deferred",
+    "answerCallbackQuery": "approved",
+    "answerChatJoinRequestQuery": "deferred",
+    "answerGuestQuery": "deferred",
+    "answerInlineQuery": "approved",
     "answerPreCheckoutQuery": "approved",
     "answerShippingQuery": "approved",
-    "answerWebAppQuery": "unreviewed",
-    "answerWidgetQuery": "unreviewed",
-    "approveChatJoinRequest": "unreviewed",
-    "approveSuggestedPost": "unreviewed",
-    "banChatMember": "unreviewed",
-    "banChatSenderChat": "unreviewed",
+    "answerWebAppQuery": "approved",
+    "answerWidgetQuery": "deferred",
+    "approveChatJoinRequest": "deferred",
+    "approveSuggestedPost": "deferred",
+    "banChatMember": "deferred",
+    "banChatSenderChat": "deferred",
     "close": "protected",
-    "closeForumTopic": "unreviewed",
-    "closeGeneralForumTopic": "unreviewed",
-    "convertGiftToStars": "unreviewed",
-    "copyMessage": "unreviewed",
-    "copyMessages": "unreviewed",
-    "createChatInviteLink": "unreviewed",
-    "createChatSubscriptionInviteLink": "unreviewed",
-    "createForumTopic": "unreviewed",
+    "closeForumTopic": "approved",
+    "closeGeneralForumTopic": "approved",
+    "convertGiftToStars": "deferred",
+    "copyMessage": "approved",
+    "copyMessages": "approved",
+    "createChatInviteLink": "deferred",
+    "createChatSubscriptionInviteLink": "approved",
+    "createForumTopic": "approved",
     "createInvoiceLink": "approved",
-    "createNewStickerSet": "unreviewed",
-    "declineChatJoinRequest": "unreviewed",
-    "declineSuggestedPost": "unreviewed",
-    "deleteAllMessageReactions": "unreviewed",
-    "deleteBusinessAccountGift": "unreviewed",
-    "deleteBusinessMessages": "unreviewed",
-    "deleteChatPhoto": "unreviewed",
-    "deleteChatStickerSet": "unreviewed",
-    "deleteEphemeralMessage": "unreviewed",
-    "deleteForumTopic": "unreviewed",
+    "createNewStickerSet": "deferred",
+    "declineChatJoinRequest": "deferred",
+    "declineSuggestedPost": "deferred",
+    "deleteAllMessageReactions": "deferred",
+    "deleteBusinessAccountGift": "deferred",
+    "deleteBusinessMessages": "deferred",
+    "deleteChatPhoto": "deferred",
+    "deleteChatStickerSet": "deferred",
+    "deleteEphemeralMessage": "deferred",
+    "deleteForumTopic": "approved",
     "deleteMessage": "native",
-    "deleteMessageReaction": "unreviewed",
-    "deleteMessages": "unreviewed",
-    "deleteMyCommands": "unreviewed",
-    "deleteStickerFromSet": "unreviewed",
-    "deleteStickerSet": "unreviewed",
-    "deleteStory": "unreviewed",
+    "deleteMessageReaction": "deferred",
+    "deleteMessages": "approved",
+    "deleteMyCommands": "approved",
+    "deleteStickerFromSet": "deferred",
+    "deleteStickerSet": "deferred",
+    "deleteStory": "deferred",
     "deleteWebhook": "protected",
-    "editChatInviteLink": "unreviewed",
-    "editChatSubscriptionInviteLink": "unreviewed",
-    "editEphemeralMessageCaption": "unreviewed",
-    "editEphemeralMessageMedia": "unreviewed",
-    "editEphemeralMessageReplyMarkup": "unreviewed",
-    "editEphemeralMessageText": "unreviewed",
-    "editForumTopic": "unreviewed",
-    "editGeneralForumTopic": "unreviewed",
-    "editMessageCaption": "unreviewed",
-    "editMessageChecklist": "unreviewed",
-    "editMessageLiveLocation": "unreviewed",
-    "editMessageMedia": "unreviewed",
-    "editMessageReplyMarkup": "unreviewed",
+    "editChatInviteLink": "deferred",
+    "editChatSubscriptionInviteLink": "approved",
+    "editEphemeralMessageCaption": "deferred",
+    "editEphemeralMessageMedia": "deferred",
+    "editEphemeralMessageReplyMarkup": "deferred",
+    "editEphemeralMessageText": "deferred",
+    "editForumTopic": "approved",
+    "editGeneralForumTopic": "approved",
+    "editMessageCaption": "approved",
+    "editMessageChecklist": "deferred",
+    "editMessageLiveLocation": "deferred",
+    "editMessageMedia": "deferred",
+    "editMessageReplyMarkup": "approved",
     "editMessageText": "native",
-    "editMessageWidgetData": "unreviewed",
-    "editSharedWidgetData": "unreviewed",
-    "editStory": "unreviewed",
+    "editMessageWidgetData": "deferred",
+    "editSharedWidgetData": "deferred",
+    "editStory": "deferred",
     "editUserStarSubscription": "approved",
-    "exportChatInviteLink": "unreviewed",
-    "forwardMessage": "unreviewed",
-    "forwardMessages": "unreviewed",
-    "getAvailableGifts": "unreviewed",
-    "getBusinessAccountGifts": "unreviewed",
-    "getBusinessAccountStarBalance": "unreviewed",
-    "getBusinessConnection": "unreviewed",
+    "exportChatInviteLink": "deferred",
+    "forwardMessage": "approved",
+    "forwardMessages": "approved",
+    "getAvailableGifts": "deferred",
+    "getBusinessAccountGifts": "deferred",
+    "getBusinessAccountStarBalance": "deferred",
+    "getBusinessConnection": "deferred",
     "getChat": "native",
-    "getChatAdministrators": "unreviewed",
-    "getChatGifts": "unreviewed",
-    "getChatMember": "unreviewed",
+    "getChatAdministrators": "approved",
+    "getChatGifts": "deferred",
+    "getChatMember": "approved",
     "getChatMemberCount": "native",
-    "getChatMenuButton": "unreviewed",
-    "getChatShareThemeBackdrops": "unreviewed",
-    "getCustomEmojiStickers": "unreviewed",
+    "getChatMenuButton": "deferred",
+    "getChatShareThemeBackdrops": "deferred",
+    "getCustomEmojiStickers": "approved",
     "getFile": "native",
-    "getForumTopicIconStickers": "unreviewed",
-    "getGameHighScores": "unreviewed",
-    "getManagedBotAccessSettings": "unreviewed",
-    "getManagedBotToken": "unreviewed",
+    "getForumTopicIconStickers": "approved",
+    "getGameHighScores": "deferred",
+    "getManagedBotAccessSettings": "deferred",
+    "getManagedBotToken": "deferred",
     "getMe": "native",
-    "getMyCommands": "unreviewed",
-    "getMyDefaultAdministratorRights": "unreviewed",
-    "getMyDescription": "unreviewed",
-    "getMyName": "unreviewed",
-    "getMyShortDescription": "unreviewed",
+    "getMyCommands": "approved",
+    "getMyDefaultAdministratorRights": "deferred",
+    "getMyDescription": "approved",
+    "getMyName": "approved",
+    "getMyShortDescription": "approved",
     "getMyStarBalance": "approved",
     "getStarTransactions": "approved",
-    "getStickerSet": "unreviewed",
-    "getUniqueGift": "unreviewed",
+    "getStickerSet": "approved",
+    "getUniqueGift": "deferred",
     "getUpdates": "protected",
-    "getUserChatBoosts": "unreviewed",
-    "getUserGifts": "unreviewed",
-    "getUserPersonalChatMessages": "unreviewed",
-    "getUserProfileAudios": "unreviewed",
-    "getUserProfilePhotos": "unreviewed",
+    "getUserChatBoosts": "approved",
+    "getUserGifts": "deferred",
+    "getUserPersonalChatMessages": "deferred",
+    "getUserProfileAudios": "deferred",
+    "getUserProfilePhotos": "approved",
     "getWebhookInfo": "protected",
-    "giftPremiumSubscription": "unreviewed",
-    "hideGeneralForumTopic": "unreviewed",
-    "leaveChat": "unreviewed",
+    "giftPremiumSubscription": "deferred",
+    "hideGeneralForumTopic": "approved",
+    "leaveChat": "deferred",
     "logOut": "protected",
-    "pinChatMessage": "unreviewed",
-    "postStory": "unreviewed",
-    "promoteChatMember": "unreviewed",
-    "readBusinessMessage": "unreviewed",
+    "pinChatMessage": "approved",
+    "postStory": "deferred",
+    "promoteChatMember": "deferred",
+    "readBusinessMessage": "deferred",
     "refundStarPayment": "approved",
-    "removeBusinessAccountProfilePhoto": "unreviewed",
-    "removeChatVerification": "unreviewed",
-    "removeMyProfilePhoto": "unreviewed",
-    "removeUserVerification": "unreviewed",
-    "reopenForumTopic": "unreviewed",
-    "reopenGeneralForumTopic": "unreviewed",
-    "replaceManagedBotToken": "unreviewed",
-    "replaceStickerInSet": "unreviewed",
-    "repostStory": "unreviewed",
-    "restrictChatMember": "unreviewed",
-    "revokeChatInviteLink": "unreviewed",
-    "savePreparedInlineMessage": "unreviewed",
-    "savePreparedKeyboardButton": "unreviewed",
-    "sendAnimation": "unreviewed",
-    "sendAudio": "unreviewed",
-    "sendChatAction": "unreviewed",
-    "sendChatJoinRequestWebApp": "unreviewed",
-    "sendChecklist": "unreviewed",
-    "sendContact": "unreviewed",
-    "sendDice": "unreviewed",
+    "removeBusinessAccountProfilePhoto": "deferred",
+    "removeChatVerification": "deferred",
+    "removeMyProfilePhoto": "deferred",
+    "removeUserVerification": "deferred",
+    "reopenForumTopic": "approved",
+    "reopenGeneralForumTopic": "approved",
+    "replaceManagedBotToken": "deferred",
+    "replaceStickerInSet": "deferred",
+    "repostStory": "deferred",
+    "restrictChatMember": "deferred",
+    "revokeChatInviteLink": "deferred",
+    "savePreparedInlineMessage": "deferred",
+    "savePreparedKeyboardButton": "deferred",
+    "sendAnimation": "approved",
+    "sendAudio": "approved",
+    "sendChatAction": "approved",
+    "sendChatJoinRequestWebApp": "deferred",
+    "sendChecklist": "deferred",
+    "sendContact": "approved",
+    "sendDice": "approved",
     "sendDocument": "native",
-    "sendGame": "unreviewed",
-    "sendGift": "unreviewed",
+    "sendGame": "deferred",
+    "sendGift": "deferred",
     "sendInvoice": "approved",
-    "sendLivePhoto": "unreviewed",
-    "sendLocation": "unreviewed",
-    "sendMediaGroup": "unreviewed",
+    "sendLivePhoto": "deferred",
+    "sendLocation": "approved",
+    "sendMediaGroup": "approved",
     "sendMessage": "native",
-    "sendMessageDraft": "unreviewed",
-    "sendPaidMedia": "unreviewed",
+    "sendMessageDraft": "deferred",
+    "sendPaidMedia": "approved",
     "sendPhoto": "approved",
     "sendPoll": "approved",
-    "sendRichMessage": "unreviewed",
-    "sendRichMessageDraft": "unreviewed",
-    "sendSharedWidget": "unreviewed",
-    "sendSticker": "unreviewed",
-    "sendVenue": "unreviewed",
-    "sendVideo": "unreviewed",
-    "sendVideoNote": "unreviewed",
-    "sendVoice": "unreviewed",
-    "sendWidget": "unreviewed",
-    "setBusinessAccountBio": "unreviewed",
-    "setBusinessAccountGiftSettings": "unreviewed",
-    "setBusinessAccountName": "unreviewed",
-    "setBusinessAccountProfilePhoto": "unreviewed",
-    "setBusinessAccountUsername": "unreviewed",
-    "setChatAdministratorCustomTitle": "unreviewed",
-    "setChatDescription": "unreviewed",
-    "setChatMemberTag": "unreviewed",
-    "setChatMenuButton": "unreviewed",
-    "setChatPermissions": "unreviewed",
-    "setChatPhoto": "unreviewed",
-    "setChatStickerSet": "unreviewed",
-    "setChatTitle": "unreviewed",
-    "setCustomEmojiStickerSetThumbnail": "unreviewed",
-    "setGameScore": "unreviewed",
-    "setManagedBotAccessSettings": "unreviewed",
+    "sendRichMessage": "deferred",
+    "sendRichMessageDraft": "deferred",
+    "sendSharedWidget": "deferred",
+    "sendSticker": "approved",
+    "sendVenue": "approved",
+    "sendVideo": "approved",
+    "sendVideoNote": "approved",
+    "sendVoice": "approved",
+    "sendWidget": "deferred",
+    "setBusinessAccountBio": "deferred",
+    "setBusinessAccountGiftSettings": "deferred",
+    "setBusinessAccountName": "deferred",
+    "setBusinessAccountProfilePhoto": "deferred",
+    "setBusinessAccountUsername": "deferred",
+    "setChatAdministratorCustomTitle": "deferred",
+    "setChatDescription": "deferred",
+    "setChatMemberTag": "deferred",
+    "setChatMenuButton": "deferred",
+    "setChatPermissions": "deferred",
+    "setChatPhoto": "deferred",
+    "setChatStickerSet": "deferred",
+    "setChatTitle": "deferred",
+    "setCustomEmojiStickerSetThumbnail": "deferred",
+    "setGameScore": "deferred",
+    "setManagedBotAccessSettings": "deferred",
     "setMessageReaction": "native",
-    "setMyCommands": "unreviewed",
-    "setMyDefaultAdministratorRights": "unreviewed",
-    "setMyDescription": "unreviewed",
-    "setMyName": "unreviewed",
-    "setMyProfilePhoto": "unreviewed",
-    "setMySettings": "unreviewed",
-    "setMyShortDescription": "unreviewed",
-    "setPassportDataErrors": "unreviewed",
-    "setStickerEmojiList": "unreviewed",
-    "setStickerKeywords": "unreviewed",
-    "setStickerMaskPosition": "unreviewed",
-    "setStickerPositionInSet": "unreviewed",
-    "setStickerSetThumbnail": "unreviewed",
-    "setStickerSetTitle": "unreviewed",
-    "setUserEmojiStatus": "unreviewed",
+    "setMyCommands": "approved",
+    "setMyDefaultAdministratorRights": "deferred",
+    "setMyDescription": "deferred",
+    "setMyName": "deferred",
+    "setMyProfilePhoto": "deferred",
+    "setMySettings": "deferred",
+    "setMyShortDescription": "deferred",
+    "setPassportDataErrors": "deferred",
+    "setStickerEmojiList": "deferred",
+    "setStickerKeywords": "deferred",
+    "setStickerMaskPosition": "deferred",
+    "setStickerPositionInSet": "deferred",
+    "setStickerSetThumbnail": "deferred",
+    "setStickerSetTitle": "deferred",
+    "setUserEmojiStatus": "deferred",
     "setWebhook": "protected",
-    "stopMessageLiveLocation": "unreviewed",
-    "stopPoll": "unreviewed",
-    "transferBusinessAccountStars": "unreviewed",
-    "transferGift": "unreviewed",
-    "unbanChatMember": "unreviewed",
-    "unbanChatSenderChat": "unreviewed",
-    "unhideGeneralForumTopic": "unreviewed",
-    "unpinAllChatMessages": "unreviewed",
-    "unpinAllForumTopicMessages": "unreviewed",
-    "unpinAllGeneralForumTopicMessages": "unreviewed",
-    "unpinChatMessage": "unreviewed",
-    "upgradeGift": "unreviewed",
-    "uploadStickerFile": "unreviewed",
-    "verifyChat": "unreviewed",
-    "verifyUser": "unreviewed"
+    "stopMessageLiveLocation": "deferred",
+    "stopPoll": "approved",
+    "transferBusinessAccountStars": "deferred",
+    "transferGift": "deferred",
+    "unbanChatMember": "deferred",
+    "unbanChatSenderChat": "deferred",
+    "unhideGeneralForumTopic": "approved",
+    "unpinAllChatMessages": "deferred",
+    "unpinAllForumTopicMessages": "deferred",
+    "unpinAllGeneralForumTopicMessages": "deferred",
+    "unpinChatMessage": "approved",
+    "upgradeGift": "deferred",
+    "uploadStickerFile": "deferred",
+    "verifyChat": "deferred",
+    "verifyUser": "deferred"
   },
   "omittedParameters": {
+    "answerCallbackQuery": [],
+    "answerInlineQuery": [],
     "answerPreCheckoutQuery": [],
     "answerShippingQuery": [],
+    "answerWebAppQuery": [],
+    "closeForumTopic": [],
+    "closeGeneralForumTopic": [],
+    "copyMessage": [
+      "direct_messages_topic_id",
+      "caption_entities",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "copyMessages": [
+      "direct_messages_topic_id"
+    ],
+    "createChatSubscriptionInviteLink": [],
+    "createForumTopic": [],
     "createInvoiceLink": [
       "business_connection_id"
     ],
+    "deleteForumTopic": [],
+    "deleteMessages": [],
+    "deleteMyCommands": [],
+    "editChatSubscriptionInviteLink": [],
+    "editForumTopic": [],
+    "editGeneralForumTopic": [],
+    "editMessageCaption": [
+      "business_connection_id",
+      "caption_entities"
+    ],
+    "editMessageReplyMarkup": [
+      "business_connection_id"
+    ],
     "editUserStarSubscription": [],
+    "forwardMessage": [
+      "direct_messages_topic_id",
+      "message_effect_id",
+      "suggested_post_parameters"
+    ],
+    "forwardMessages": [
+      "direct_messages_topic_id"
+    ],
+    "getChatAdministrators": [],
+    "getChatMember": [],
+    "getCustomEmojiStickers": [],
+    "getForumTopicIconStickers": [],
+    "getMyCommands": [],
+    "getMyDescription": [],
+    "getMyName": [],
+    "getMyShortDescription": [],
     "getMyStarBalance": [],
     "getStarTransactions": [],
+    "getStickerSet": [],
+    "getUserChatBoosts": [],
+    "getUserProfilePhotos": [],
+    "hideGeneralForumTopic": [],
+    "pinChatMessage": [
+      "business_connection_id"
+    ],
     "refundStarPayment": [],
+    "reopenForumTopic": [],
+    "reopenGeneralForumTopic": [],
+    "sendAnimation": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "caption_entities",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendAudio": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "caption_entities",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendChatAction": [
+      "business_connection_id"
+    ],
+    "sendContact": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendDice": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
     "sendInvoice": [
       "direct_messages_topic_id",
       "allow_paid_broadcast",
       "message_effect_id",
       "suggested_post_parameters",
-      "reply_parameters",
-      "reply_markup"
+      "reply_parameters"
+    ],
+    "sendLocation": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendMediaGroup": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "reply_parameters"
+    ],
+    "sendPaidMedia": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "caption_entities",
+      "allow_paid_broadcast",
+      "suggested_post_parameters",
+      "reply_parameters"
     ],
     "sendPhoto": [
       "business_connection_id",
@@ -233,8 +353,7 @@
       "allow_paid_broadcast",
       "message_effect_id",
       "suggested_post_parameters",
-      "reply_parameters",
-      "reply_markup"
+      "reply_parameters"
     ],
     "sendPoll": [
       "business_connection_id",
@@ -254,8 +373,536 @@
       "media",
       "allow_paid_broadcast",
       "message_effect_id",
-      "reply_parameters",
-      "reply_markup"
+      "reply_parameters"
+    ],
+    "sendSticker": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendVenue": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendVideo": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "caption_entities",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendVideoNote": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "sendVoice": [
+      "business_connection_id",
+      "direct_messages_topic_id",
+      "ephemeral_message_parameters",
+      "caption_entities",
+      "allow_paid_broadcast",
+      "message_effect_id",
+      "suggested_post_parameters",
+      "reply_parameters"
+    ],
+    "setMyCommands": [],
+    "stopPoll": [
+      "business_connection_id"
+    ],
+    "unhideGeneralForumTopic": [],
+    "unpinChatMessage": [
+      "business_connection_id"
     ]
+  },
+  "deferred": {
+    "addStickerToSet": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring requires InputSticker upload/format handling beyond the file_id-only tool boundary."
+    },
+    "answerChatJoinRequestQuery": {
+      "group": "group-admin",
+      "reason": "Chat join request access-control decisions require dedicated moderation review."
+    },
+    "answerGuestQuery": {
+      "group": "interactive-extended",
+      "reason": "Bot API 10.5 guest query flow has no established event/routing workflow yet."
+    },
+    "answerWidgetQuery": {
+      "group": "widgets-and-rich",
+      "reason": "Widget lifecycle tools require dedicated review of widget data and security boundaries."
+    },
+    "approveChatJoinRequest": {
+      "group": "group-admin",
+      "reason": "Membership admission mutates chat access control; requires independent moderation review."
+    },
+    "approveSuggestedPost": {
+      "group": "group-admin",
+      "reason": "Channel suggested-post approval can involve paid post settlement; requires separate review."
+    },
+    "banChatMember": {
+      "group": "group-admin",
+      "reason": "High-impact member moderation/banning requires independent authorization review."
+    },
+    "banChatSenderChat": {
+      "group": "group-admin",
+      "reason": "High-impact channel-sender banning requires independent authorization review."
+    },
+    "convertGiftToStars": {
+      "group": "gifts-and-funds",
+      "reason": "Irreversible gift-to-Stars asset conversion requires independent financial risk review."
+    },
+    "createChatInviteLink": {
+      "group": "group-admin",
+      "reason": "Arbitrary invite link creation expands chat access control; separate from Star subscription links."
+    },
+    "createNewStickerSet": {
+      "group": "stickers",
+      "reason": "Sticker pack creation requires multipart upload / InputSticker authoring outside current scope."
+    },
+    "declineChatJoinRequest": {
+      "group": "group-admin",
+      "reason": "Membership moderation mutates chat access control; requires independent review."
+    },
+    "declineSuggestedPost": {
+      "group": "group-admin",
+      "reason": "Channel suggested-post moderation requires separate channel workflow review."
+    },
+    "deleteAllMessageReactions": {
+      "group": "group-admin",
+      "reason": "Bulk reaction clearing is a chat-wide moderation action; native set_message_reaction covers bot reactions."
+    },
+    "deleteBusinessAccountGift": {
+      "group": "gifts-and-funds",
+      "reason": "Destructive Business-account gift deletion requires independent asset and Business review."
+    },
+    "deleteBusinessMessages": {
+      "group": "business",
+      "reason": "Telegram Business account delegation requires separate business_connection_id scoping and threat review."
+    },
+    "deleteChatPhoto": {
+      "group": "group-admin",
+      "reason": "Chat metadata administration requires independent group-admin review."
+    },
+    "deleteChatStickerSet": {
+      "group": "group-admin",
+      "reason": "Chat metadata administration requires independent group-admin review."
+    },
+    "deleteEphemeralMessage": {
+      "group": "ephemeral",
+      "reason": "Ephemeral message lifecycle requires dedicated review of receiver_user_id and ephemeral event handling."
+    },
+    "deleteMessageReaction": {
+      "group": "group-admin",
+      "reason": "Removing another user's reaction is a chat-moderation action; native set_message_reaction clears bot reactions."
+    },
+    "deleteStickerFromSet": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "deleteStickerSet": {
+      "group": "stickers",
+      "reason": "Destructive sticker pack deletion is deferred from the core operational toolset."
+    },
+    "deleteStory": {
+      "group": "business",
+      "reason": "Business Stories management requires separate Business connection scoping and media upload review."
+    },
+    "editChatInviteLink": {
+      "group": "group-admin",
+      "reason": "General invite link administration mutates chat access control; deferred for moderation review."
+    },
+    "editEphemeralMessageCaption": {
+      "group": "ephemeral",
+      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review."
+    },
+    "editEphemeralMessageMedia": {
+      "group": "ephemeral",
+      "reason": "Ephemeral message media editing requires InputMedia union review alongside ephemeral semantics."
+    },
+    "editEphemeralMessageReplyMarkup": {
+      "group": "ephemeral",
+      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review."
+    },
+    "editEphemeralMessageText": {
+      "group": "ephemeral",
+      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review."
+    },
+    "editMessageChecklist": {
+      "group": "business",
+      "reason": "Business checklist mutations require separate business_connection_id scoping and InputChecklist review."
+    },
+    "editMessageLiveLocation": {
+      "group": "media-extended",
+      "reason": "Live-location streaming updates are deferred until live-location session workflows are needed."
+    },
+    "editMessageMedia": {
+      "group": "media-extended",
+      "reason": "Generic InputMedia replacement requires dedicated file_id-only InputMedia union review."
+    },
+    "editMessageWidgetData": {
+      "group": "widgets-and-rich",
+      "reason": "Widget data updates require separate review of widget state boundaries."
+    },
+    "editSharedWidgetData": {
+      "group": "widgets-and-rich",
+      "reason": "Shared widget mutations require separate review of widget state boundaries."
+    },
+    "editStory": {
+      "group": "business",
+      "reason": "Business Stories management requires separate Business connection and InputStoryContent review."
+    },
+    "exportChatInviteLink": {
+      "group": "group-admin",
+      "reason": "Revokes and rotates primary chat invite link; high-impact access-control mutation."
+    },
+    "getAvailableGifts": {
+      "group": "gifts-and-funds",
+      "reason": "Gift catalog reads are paired with deferred gift sending/spending flows."
+    },
+    "getBusinessAccountGifts": {
+      "group": "business",
+      "reason": "Requires Telegram Business connection scoping; deferred with Business group."
+    },
+    "getBusinessAccountStarBalance": {
+      "group": "business",
+      "reason": "Requires Telegram Business connection scoping; deferred with Business group."
+    },
+    "getBusinessConnection": {
+      "group": "business",
+      "reason": "Requires Telegram Business connection scoping; deferred with Business group."
+    },
+    "getChatGifts": {
+      "group": "gifts-and-funds",
+      "reason": "Gift inspection is deferred alongside the Gifts/Star-spending group."
+    },
+    "getChatMenuButton": {
+      "group": "bot-settings",
+      "reason": "Paired with deferred setChatMenuButton UI/WebApp configuration."
+    },
+    "getChatShareThemeBackdrops": {
+      "group": "media-extended",
+      "reason": "Theme backdrop catalog is a niche cosmetic API with no active workflow."
+    },
+    "getGameHighScores": {
+      "group": "games-and-passport",
+      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset."
+    },
+    "getManagedBotAccessSettings": {
+      "group": "credentials-and-managed-bots",
+      "reason": "Managed-bot administration touches bot delegation and requires independent security review."
+    },
+    "getManagedBotToken": {
+      "group": "credentials-and-managed-bots",
+      "reason": "High-risk credential retrieval: returns a bot token secret that must never pass through model/tool outputs."
+    },
+    "getMyDefaultAdministratorRights": {
+      "group": "group-admin",
+      "reason": "Paired with high-risk setMyDefaultAdministratorRights admin-rights configuration."
+    },
+    "getUniqueGift": {
+      "group": "gifts-and-funds",
+      "reason": "Collectible gift inspection is deferred alongside gift transfer/upgrade review."
+    },
+    "getUserGifts": {
+      "group": "gifts-and-funds",
+      "reason": "Gift inspection is deferred alongside the Gifts/Star-spending group."
+    },
+    "getUserPersonalChatMessages": {
+      "group": "business",
+      "reason": "Reads personal chat history on behalf of a user; requires separate privacy and scoping review."
+    },
+    "getUserProfileAudios": {
+      "group": "media-extended",
+      "reason": "Profile audio lookup is a niche profile API deferred from the initial operational batch."
+    },
+    "giftPremiumSubscription": {
+      "group": "gifts-and-funds",
+      "reason": "High-risk Star expenditure: spends bot Stars to gift Premium; requires independent financial review."
+    },
+    "leaveChat": {
+      "group": "group-admin",
+      "reason": "Irreversibly ejects the bot from a chat/channel; requires independent operational risk review."
+    },
+    "postStory": {
+      "group": "business",
+      "reason": "Business Stories publishing requires separate Business connection and media upload review."
+    },
+    "promoteChatMember": {
+      "group": "group-admin",
+      "reason": "High-risk privilege escalation: grants or revokes chat administrator rights; requires independent review."
+    },
+    "readBusinessMessage": {
+      "group": "business",
+      "reason": "Business account state mutation requires separate business_connection_id scoping review."
+    },
+    "removeBusinessAccountProfilePhoto": {
+      "group": "business",
+      "reason": "Business account profile mutation requires separate Business delegation review."
+    },
+    "removeChatVerification": {
+      "group": "group-admin",
+      "reason": "Third-party verification status mutation requires independent trust/governance review."
+    },
+    "removeMyProfilePhoto": {
+      "group": "bot-settings",
+      "reason": "Bot identity/profile mutation is deferred for separate operator-level review."
+    },
+    "removeUserVerification": {
+      "group": "group-admin",
+      "reason": "Third-party verification status mutation requires independent trust/governance review."
+    },
+    "replaceManagedBotToken": {
+      "group": "credentials-and-managed-bots",
+      "reason": "High-risk credential rotation: revokes and returns a bot token secret; must not pass through model/tool outputs."
+    },
+    "replaceStickerInSet": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring requires InputSticker upload handling outside current scope."
+    },
+    "repostStory": {
+      "group": "business",
+      "reason": "Business Stories management requires separate Business connection scoping review."
+    },
+    "restrictChatMember": {
+      "group": "group-admin",
+      "reason": "Member permission restriction is a high-impact moderation action requiring independent review."
+    },
+    "revokeChatInviteLink": {
+      "group": "group-admin",
+      "reason": "Invite link revocation mutates chat access control; requires independent moderation review."
+    },
+    "savePreparedInlineMessage": {
+      "group": "interactive-extended",
+      "reason": "Mini App prepared inline messages require dedicated WebApp/user-sharing workflow review."
+    },
+    "savePreparedKeyboardButton": {
+      "group": "interactive-extended",
+      "reason": "Prepared keyboard button workflows are deferred pending Mini App demand."
+    },
+    "sendChatJoinRequestWebApp": {
+      "group": "group-admin",
+      "reason": "Join-request WebApp flow is coupled with deferred chat join request moderation."
+    },
+    "sendChecklist": {
+      "group": "business",
+      "reason": "Requires Business account delegation (business_connection_id) and InputChecklist review."
+    },
+    "sendGame": {
+      "group": "games-and-passport",
+      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset."
+    },
+    "sendGift": {
+      "group": "gifts-and-funds",
+      "reason": "High-risk Star expenditure: spends bot Stars to send gifts; requires independent financial review."
+    },
+    "sendLivePhoto": {
+      "group": "media-extended",
+      "reason": "Dual-file live photo delivery is deferred until file_id-only live photo usage is validated."
+    },
+    "sendMessageDraft": {
+      "group": "widgets-and-rich",
+      "reason": "Streaming draft API requires separate protocol evaluation alongside MCP reply semantics."
+    },
+    "sendRichMessage": {
+      "group": "widgets-and-rich",
+      "reason": "Bot API 10.5 InputRichMessage schema is deferred pending rich-content schema review."
+    },
+    "sendRichMessageDraft": {
+      "group": "widgets-and-rich",
+      "reason": "Streaming rich-message drafts are deferred alongside sendRichMessage and sendMessageDraft."
+    },
+    "sendSharedWidget": {
+      "group": "widgets-and-rich",
+      "reason": "Widget rendering/sharing requires separate security and UX boundary review."
+    },
+    "sendWidget": {
+      "group": "widgets-and-rich",
+      "reason": "Accepts raw HTML widget payloads; requires independent XSS/sandboxing review."
+    },
+    "setBusinessAccountBio": {
+      "group": "business",
+      "reason": "Business account profile mutation requires separate Business delegation review."
+    },
+    "setBusinessAccountGiftSettings": {
+      "group": "business",
+      "reason": "Business account monetization/gift settings require separate Business review."
+    },
+    "setBusinessAccountName": {
+      "group": "business",
+      "reason": "Business account identity mutation requires separate Business delegation review."
+    },
+    "setBusinessAccountProfilePhoto": {
+      "group": "business",
+      "reason": "Business account profile upload requires multipart InputProfilePhoto and Business review."
+    },
+    "setBusinessAccountUsername": {
+      "group": "business",
+      "reason": "High-impact Business account username mutation requires independent security review."
+    },
+    "setChatAdministratorCustomTitle": {
+      "group": "group-admin",
+      "reason": "Administrator metadata mutation is deferred with promoteChatMember and admin controls."
+    },
+    "setChatDescription": {
+      "group": "group-admin",
+      "reason": "Chat-wide metadata administration requires independent group-admin review."
+    },
+    "setChatMemberTag": {
+      "group": "group-admin",
+      "reason": "Member metadata moderation requires independent group-admin review."
+    },
+    "setChatMenuButton": {
+      "group": "bot-settings",
+      "reason": "Menu button / WebApp URL configuration is deferred for dedicated Mini App review."
+    },
+    "setChatPermissions": {
+      "group": "group-admin",
+      "reason": "Chat-wide default permission mutation requires independent moderation review."
+    },
+    "setChatPhoto": {
+      "group": "group-admin",
+      "reason": "Requires multipart InputFile upload and chat-wide administrative permissions."
+    },
+    "setChatStickerSet": {
+      "group": "group-admin",
+      "reason": "Chat-wide metadata administration requires independent group-admin review."
+    },
+    "setChatTitle": {
+      "group": "group-admin",
+      "reason": "Chat-wide metadata administration requires independent group-admin review."
+    },
+    "setCustomEmojiStickerSetThumbnail": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "setGameScore": {
+      "group": "games-and-passport",
+      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset."
+    },
+    "setManagedBotAccessSettings": {
+      "group": "credentials-and-managed-bots",
+      "reason": "Mutates managed-bot access restrictions; requires independent security review."
+    },
+    "setMyDefaultAdministratorRights": {
+      "group": "group-admin",
+      "reason": "High-risk admin privilege template mutation; requires independent authorization review."
+    },
+    "setMyDescription": {
+      "group": "bot-settings",
+      "reason": "Bot-wide public profile mutation is deferred for operator-level review."
+    },
+    "setMyName": {
+      "group": "bot-settings",
+      "reason": "Bot-wide public identity mutation is deferred for operator-level review."
+    },
+    "setMyProfilePhoto": {
+      "group": "bot-settings",
+      "reason": "Bot-wide profile photo mutation requires InputProfilePhoto upload handling and operator review."
+    },
+    "setMySettings": {
+      "group": "bot-settings",
+      "reason": "Bot-wide account settings mutation requires independent operator-level review."
+    },
+    "setMyShortDescription": {
+      "group": "bot-settings",
+      "reason": "Bot-wide public profile mutation is deferred for operator-level review."
+    },
+    "setPassportDataErrors": {
+      "group": "games-and-passport",
+      "reason": "Telegram Passport handles sensitive identity documents and requires dedicated compliance review."
+    },
+    "setStickerEmojiList": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "setStickerKeywords": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "setStickerMaskPosition": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "setStickerPositionInSet": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "setStickerSetThumbnail": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring requires multipart upload handling outside current scope."
+    },
+    "setStickerSetTitle": {
+      "group": "stickers",
+      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+    },
+    "setUserEmojiStatus": {
+      "group": "bot-settings",
+      "reason": "Mutates another user's emoji status (requires explicit user grant); deferred for separate review."
+    },
+    "stopMessageLiveLocation": {
+      "group": "media-extended",
+      "reason": "Paired with deferred editMessageLiveLocation live-location streaming workflow."
+    },
+    "transferBusinessAccountStars": {
+      "group": "gifts-and-funds",
+      "reason": "High-risk irreversible fund transfer: transfers Stars out of a Business account; requires independent financial review."
+    },
+    "transferGift": {
+      "group": "gifts-and-funds",
+      "reason": "High-risk irreversible asset transfer (may also spend Stars); requires independent financial review."
+    },
+    "unbanChatMember": {
+      "group": "group-admin",
+      "reason": "Member moderation/access-control mutation requires independent authorization review."
+    },
+    "unbanChatSenderChat": {
+      "group": "group-admin",
+      "reason": "Channel-sender moderation mutation requires independent authorization review."
+    },
+    "unpinAllChatMessages": {
+      "group": "group-admin",
+      "reason": "Bulk chat-wide unpinning is destructive compared to single-message unpinChatMessage."
+    },
+    "unpinAllForumTopicMessages": {
+      "group": "forum",
+      "reason": "Bulk topic-wide unpinning is deferred; single-message unpinChatMessage covers targeted cleanup."
+    },
+    "unpinAllGeneralForumTopicMessages": {
+      "group": "forum",
+      "reason": "Bulk topic-wide unpinning is deferred; single-message unpinChatMessage covers targeted cleanup."
+    },
+    "upgradeGift": {
+      "group": "gifts-and-funds",
+      "reason": "High-risk irreversible asset/Star expenditure (upgrades gift to collectible); requires independent financial review."
+    },
+    "uploadStickerFile": {
+      "group": "stickers",
+      "reason": "Requires multipart InputFile upload for sticker pack authoring; deferred from file_id-only generated tools."
+    },
+    "verifyChat": {
+      "group": "group-admin",
+      "reason": "Third-party verification endorsement carries trust/reputation impact; requires independent review."
+    },
+    "verifyUser": {
+      "group": "group-admin",
+      "reason": "Third-party verification endorsement carries trust/reputation impact; requires independent review."
+    }
   }
 }

@@ -176,12 +176,12 @@ Every tool calls the Bot API with the installed bot. Use the event's
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `send_message` | `chatId`, `text`, optional `replyToMessageId`, `messageThreadId`, `parseMode`, and `disableNotification`. |
-| `edit_message` | `chatId`, `messageId`, `text`, optional `parseMode`. Bots can edit only messages they sent. |
+| `send_message` | `chatId`, `text`, optional `replyToMessageId`, `messageThreadId`, `parseMode`, `disableNotification`, and `replyMarkup` (`inlineKeyboard`, `keyboard`, `removeKeyboard`, or `forceReply`). |
+| `edit_message` | `chatId`, `messageId`, `text`, optional `parseMode` and `replyMarkup` (`inlineKeyboard` only). Bots can edit only messages they sent. |
 | `delete_message` | `chatId`, `messageId`. Deleting another user's message requires the bot to be a chat administrator with delete rights. |
 | `get_chat` | `chatId` as a numeric ID or `@username`. Returns the chat type, title, username, description, forum flag, and member count when Telegram provides them. |
 | `set_message_reaction` | `chatId`, `messageId`, optional `emoji` and `isBig`. Omitting `emoji` clears the bot's reactions; the Bot API allows non-premium bots one reaction per message. |
-| `send_document` | `chatId`, `filePath`, optional `caption`, `replyToMessageId`, `messageThreadId`, `parseMode`, and `disableNotification`. Uploads a local file as a multipart document. |
+| `send_document` | `chatId`, `filePath`, optional `caption`, `replyToMessageId`, `messageThreadId`, `parseMode`, `disableNotification`, and `replyMarkup`. Uploads a local file as a multipart document. |
 | `download_file` | `fileId`, optional `fileName`. Resolves `getFile` and saves the bytes into the attachment directory. Returns the absolute path, size, and file ID. |
 
 The reply fails rather than falling back to a new message if Telegram cannot
@@ -224,8 +224,36 @@ and `close` are never generated or callable).
 | `get_star_transactions` | read | Lists the bot's Telegram Star transactions in chronological order with optional `offset` (`>= 0`) and `limit` (`1`–`100`) for ledger reconciliation. |
 | `refund_star_payment` | write | Refunds a settled Telegram Stars payment by `userId` and `telegramPaymentChargeId`. Sent once; never auto-retried on ambiguous failure. |
 | `edit_user_star_subscription` | write | Cancels (`isCanceled: true`) or re-enables (`isCanceled: false`) renewal of a user's Telegram Stars subscription by `userId` and `telegramPaymentChargeId`. |
-| `send_photo` | write | `chatId`, `photo` as the `file_id` of a photo already on Telegram's servers (uploads and URLs are rejected), optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, and `protectContent`. |
-| `send_poll` | write | `chatId`, `question`, and `options` (1-12 items, each with `text`), optional `type` (`quiz` or `regular`), `isAnonymous`, `allowsMultipleAnswers`, `correctOptionIds`, `explanation`, `openPeriod`, `closeDate`, `isClosed`, `countryCodes`, `messageThreadId`, `disableNotification`, and `protectContent`. |
+| `send_photo` | write | `chatId`, `photo` as the `file_id` of a photo already on Telegram's servers (uploads and URLs are rejected), optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, `protectContent`, and `replyMarkup`. |
+| `send_poll` | write | `chatId`, `question`, and `options` (1-12 items, each with `text`), optional `type` (`quiz` or `regular`), `isAnonymous`, `allowsMultipleAnswers`, `correctOptionIds`, `explanation`, `openPeriod`, `closeDate`, `isClosed`, `countryCodes`, `messageThreadId`, `disableNotification`, `protectContent`, and `replyMarkup`. |
+
+#### Additional Reviewed Bot API 10.5 Tool Groups (Open by Default)
+
+All 194 methods in the pinned Bot API 10.5 snapshot are audited in
+`bot-api/reviewed-methods.json` and recorded in `bot-api/methods.generated.json`
+(`9` native, `6` protected, `61` reviewed generated, `118` explicitly deferred,
+`0` unreviewed):
+
+- **Monetization (3):** `send_paid_media` (`file_id`-only `photo`/`video`, `starCount` `1`–`25000`, optional `payload` & `replyMarkup`), `create_chat_subscription_invite_link` (`subscriptionPeriod: 2592000`, `subscriptionPrice: 1–10000`), `edit_chat_subscription_invite_link`.
+- **Buttons & Interactive (4):** `answer_callback_query`, `edit_message_reply_markup` (supports `chatId`+`messageId` or `inlineMessageId`), `answer_inline_query` (`article` + cached `file_id` media + `InlineQueryResultsButton`), `answer_web_app_query`.
+- **Delivery, Media & Operations (26):** `send_media_group` (2–10 `file_id` items), `send_video`, `send_audio`, `send_voice`, `send_animation`, `send_video_note`, `send_sticker` (all `file_id`-only, rejecting URLs/upload handles), `send_location`, `send_venue`, `send_contact`, `send_dice`, `copy_message`, `copy_messages`, `forward_message`, `forward_messages`, `edit_message_caption`, `delete_messages`, `stop_poll`, `pin_chat_message`, `unpin_chat_message`, `send_chat_action`, `get_chat_member`, `get_chat_administrators`, `get_my_commands`, `set_my_commands`, `delete_my_commands`.
+- **Forum Topics (9):** `create_forum_topic`, `edit_forum_topic`, `edit_general_forum_topic`, `close_forum_topic`, `reopen_forum_topic`, `delete_forum_topic`, `close_general_forum_topic`, `reopen_general_forum_topic`, `hide_general_forum_topic`, `unhide_general_forum_topic` (plus `get_forum_topic_icon_stickers`).
+- **Safe Reads (8):** `get_user_profile_photos`, `get_user_chat_boosts`, `get_sticker_set`, `get_custom_emoji_stickers`, `get_forum_topic_icon_stickers`, `get_my_name`, `get_my_description`, `get_my_short_description`.
+
+#### Deferred Bot API 10.5 Methods
+
+High-risk and specialized method groups are explicitly audited under `"deferred"`
+in `bot-api/reviewed-methods.json` (never generated or callable; never opened by
+method-name prefix):
+
+| Deferred group | Representative methods | Deferral reason |
+| --- | --- | --- |
+| `gifts-and-funds` | `transferBusinessAccountStars`, `sendGift`, `giftPremiumSubscription`, `convertGiftToStars`, `upgradeGift`, `transferGift`, `deleteBusinessAccountGift` | Irreversible Star spending or asset transfers require independent financial risk review. |
+| `credentials-and-managed-bots` | `getManagedBotToken`, `replaceManagedBotToken`, `getManagedBotAccessSettings`, `setManagedBotAccessSettings` | Returns or rotates bot token secrets / delegation controls; must not traverse model outputs. |
+| `group-admin` | `promoteChatMember`, `setMyDefaultAdministratorRights`, `banChatMember`, `restrictChatMember`, `setChatPermissions`, `leaveChat`, `approveChatJoinRequest`, `createChatInviteLink`, `revokeChatInviteLink`, `unpinAll*` | Admin privilege escalation, member moderation, and chat access-control mutations require separate authorization review. |
+| `business` | `getBusinessConnection`, `getBusinessAccount*`, `readBusinessMessage`, `deleteBusinessMessages`, `setBusinessAccount*`, `sendChecklist`, `postStory`/`editStory`/`deleteStory` | Telegram Business delegation and Stories require dedicated `business_connection_id` scoping and threat modeling. |
+| `stickers` | `uploadStickerFile`, `createNewStickerSet`, `addStickerToSet`, `setSticker*`, `deleteSticker*` | Sticker pack authoring requires multipart uploads and `InputSticker` authoring outside the `file_id`-only boundary. |
+| `bot-settings`, `media-extended`, `interactive-extended`, `ephemeral`, `widgets-and-rich`, `games-and-passport` | `setMyName`/`setMyProfilePhoto`, `editMessageMedia`, `sendWidget`, `sendRichMessage`, `deleteEphemeralMessage`, `sendGame`, `setPassportDataErrors` | Bot-wide profile mutations, raw HTML widgets, ephemeral/rich/game/passport workflows require separate schema or compliance review. |
 
 A generated tool returns the upstream Bot API result object unchanged (or
 `{ result: <scalar> }` when Telegram returns a string or boolean). Any response
@@ -251,18 +279,19 @@ stream and single shared `getUpdates` loop (no separate poller or webhook):
 | `pre_checkout_query` | Top-level `update.pre_checkout_query` | **No** | `queryId`, `fromUserId`, `currency`, `totalAmount`, `invoicePayload`, `shippingOptionId`, `orderInfo` |
 | `successful_payment` | `update.message.successful_payment` | Yes | `fromUserId`, `currency`, `totalAmount`, `invoicePayload`, `telegramPaymentChargeId`, `providerPaymentChargeId`, `subscriptionExpirationDate`, `isRecurring`, `isFirstRecurring`, `shippingOptionId`, `orderInfo` |
 | `refunded_payment` | `update.message.refunded_payment` | Yes | `fromUserId`, `currency`, `totalAmount`, `invoicePayload`, `telegramPaymentChargeId`, `providerPaymentChargeId` |
+| `purchased_paid_media` | Top-level `update.purchased_paid_media` | **No** | `fromUserId`, `paidMediaPayload` |
 
-All four payment events emit `wakeClass: "immediate"` and non-PII summaries
+All payment and monetization events emit `wakeClass: "immediate"` and non-PII summaries
 (addresses, emails, phone numbers, and payloads are never placed into
 `io.holon.inbox.summary`).
 
 **Subscribing to chatless queries without leaking across chats:**
-`shipping_query` and `pre_checkout_query` do not carry a Telegram `chat_id`.
-The plugin deliberately keeps `data.chatId` unset rather than synthesizing one
-from `from.id`, so chat-filtered streams (`chatId` / `chatIds`) never receive
-unscoped queries and chat isolation stays intact. To ensure checkout queries are
-never silently dropped, open a **dedicated bot-level payment stream without
-`chatId`/`chatIds`**, narrowed to payment queries:
+`shipping_query`, `pre_checkout_query`, and `purchased_paid_media` do not carry a
+Telegram `chat_id`. The plugin deliberately keeps `data.chatId` unset rather than
+synthesizing one from `from.id`, so chat-filtered streams (`chatId` / `chatIds`)
+never receive unscoped queries and chat isolation stays intact. To ensure checkout
+and paid-media events are never silently dropped, open a **dedicated bot-level
+payment stream without `chatId`/`chatIds`**, narrowed to payment updates:
 
 ```json
 {
@@ -272,7 +301,7 @@ never silently dropped, open a **dedicated bot-level payment stream without
   "params": {
     "name": "telegram.bot.updates",
     "arguments": {
-      "allowedUpdates": ["shipping_query", "pre_checkout_query"]
+      "allowedUpdates": ["shipping_query", "pre_checkout_query", "purchased_paid_media"]
     }
   }
 }
@@ -429,3 +458,7 @@ Bot API 10.5 payment methods, Stars (`XTR`) and fiat validation, host-configured
 verification, write-timeout no-retry behavior, permission errors, and all 4
 sanitized payment event shapes (`test/fixtures/payment-updates.json`) over the
 shared `telegram.bot.updates` loop without live network calls or real charges.
+`test/p1_bot_api.test.ts` covers P1 monetization (`send_paid_media`,
+`purchased_paid_media`, subscription invite links), `replyMarkup` on native and
+generated tools, callback/inline/WebApp answers, media/delivery/commands/forum
+tools, and enforcement that deferred high-risk methods remain closed.

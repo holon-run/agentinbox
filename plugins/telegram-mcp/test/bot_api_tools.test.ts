@@ -53,23 +53,12 @@ function generate(snapshotValue: unknown, reviewValue: unknown, dir: string) {
   };
 }
 
-const EXPECTED_GENERATED_TOOLS = [
-  "answer_pre_checkout_query",
-  "answer_shipping_query",
-  "create_invoice_link",
-  "edit_user_star_subscription",
-  "get_my_star_balance",
-  "get_star_transactions",
-  "refund_star_payment",
-  "send_invoice",
-  "send_photo",
-  "send_poll",
-];
+const EXPECTED_GENERATED_TOOLS = catalog.tools.map((tool: GeneratedTool) => tool.name);
 
 test("committed Bot API tools match the pinned snapshot and review record", () => {
   const check = spawnSync(process.execPath, [join(pluginRoot, "scripts/generate-bot-api-tools.mjs"), "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
-  assert.deepEqual(catalog.tools.map((tool: GeneratedTool) => tool.name), EXPECTED_GENERATED_TOOLS);
+  assert.equal(catalog.tools.length, 61);
   assert.deepEqual(catalog.tools.map((tool: GeneratedTool) => tool.method), Object.keys(review.reviewed).sort());
   assert.deepEqual(GENERATED_TOOLS.map((tool) => tool.name), EXPECTED_GENERATED_TOOLS);
 });
@@ -81,8 +70,11 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   const committed = generate(snapshot, review, dir);
   assert.equal(committed.status, 0, committed.stderr);
   assert.equal(committed.catalog, readFileSync(join(pluginRoot, "src/generated/bot-api-tools.json"), "utf8"));
-  assert.equal(committed.inventory.counts.approved, 10);
+  assert.equal(committed.inventory.counts.approved, 61);
+  assert.equal(committed.inventory.counts.deferred, 118);
   assert.equal(committed.inventory.counts.protected, 6);
+  assert.equal(committed.inventory.counts.native, 9);
+  assert.equal(committed.inventory.counts.unreviewed, 0);
   assert.equal(committed.inventory.status.getUpdates, "protected");
   assert.equal(committed.inventory.status.setWebhook, "protected");
   assert.equal(committed.inventory.status.deleteWebhook, "protected");
@@ -90,9 +82,13 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   assert.equal(committed.inventory.status.logOut, "protected");
   assert.equal(committed.inventory.status.close, "protected");
   assert.equal(committed.inventory.status.sendMessage, "native");
-  assert.equal(committed.inventory.status.getChatMember, "unreviewed");
+  assert.equal(committed.inventory.status.getChatMember, "approved");
   assert.equal(committed.inventory.status.sendInvoice, "approved");
   assert.equal(committed.inventory.status.refundStarPayment, "approved");
+  assert.equal(committed.inventory.status.transferBusinessAccountStars, "deferred");
+  assert.equal(committed.inventory.status.getManagedBotToken, "deferred");
+  assert.equal(committed.inventory.status.promoteChatMember, "deferred");
+  assert.equal(committed.inventory.deferred.transferBusinessAccountStars.group, "gifts-and-funds");
   assert.ok(committed.inventory.omittedParameters.sendPhoto.includes("allow_paid_broadcast"));
   assert.ok(committed.inventory.omittedParameters.sendInvoice.includes("allow_paid_broadcast"));
   assert.deepEqual(
@@ -141,6 +137,9 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   reject((copy) => { copy.reviewed.sendPoll.types = { question: "ProviderTokenRef" }; }, /cannot be applied to parameter "question"/);
   reject((copy) => { copy.reviewed.sendPoll.types = { question: "LabeledPriceList" }; }, /cannot be applied to parameter "question"/);
   reject((copy) => { copy.reviewed.sendPoll.types = { question: "ShippingOptionList" }; }, /cannot be applied to parameter "question"/);
+  reject((copy) => { copy.deferred.getUpdates = { group: "protected", reason: "nope" }; }, /Deferred method getUpdates is protected/);
+  reject((copy) => { copy.deferred.sendPoll = { group: "media", reason: "dup" }; }, /Reviewed method sendPoll is also listed as deferred/);
+  reject((copy) => { copy.deferred.sendGift = { group: "", reason: "missing group" }; }, /must declare non-empty "group" and "reason"/);
   // A reviewed parameter whose documented type cannot be mapped fails the build instead of being guessed.
   const unmappable = clone(snapshot);
   unmappable.methods.sendPoll.parameters.find((parameter: any) => parameter.name === "options").type = "InputPollOption or String";
@@ -395,8 +394,11 @@ test("server lists and calls all reviewed read and write tools by default withou
     ]);
     assert.deepEqual((sent?.result as any).structuredContent, { message_id: 9, chat: { id: 5 } });
 
-    // Unreviewed and protected methods stay closed.
-    for (const blocked of ["get_chat_member", "get_updates", "set_webhook", "delete_webhook", "log_out", "close"]) {
+    // Deferred high-risk and protected methods stay closed.
+    for (const blocked of [
+      "transfer_business_account_stars", "get_managed_bot_token", "promote_chat_member",
+      "send_gift", "get_updates", "set_webhook", "delete_webhook", "log_out", "close",
+    ]) {
       assert.deepEqual(
         (await call(defaultOpen, "tools/call", { name: blocked, arguments: {} }))?.error,
         { code: -32602, message: "Unknown Telegram tool." },

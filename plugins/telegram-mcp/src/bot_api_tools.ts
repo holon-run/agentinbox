@@ -1,11 +1,19 @@
 import { BotApiError, record, type RecordValue, type TelegramBotApi } from "./bot_api";
+import {
+  convertBotCommandScope,
+  convertInlineKeyboardMarkup,
+  convertInlineQueryResult,
+  convertInlineQueryResultsButton,
+  convertInputMediaGroupList,
+  convertInputPaidMediaList,
+  convertReplyMarkup,
+  FILE_ID_PATTERN,
+  prepareBotApiRequest,
+} from "./bot_api_shapes";
 import { InvalidParams } from "./errors";
-import { preparePaymentRequest, PROVIDER_TOKEN_REF_PATTERN } from "./payments";
+import { PROVIDER_TOKEN_REF_PATTERN } from "./payments";
 import { TOOL_BY_NAME } from "./tools";
 import generatedCatalog from "./generated/bot-api-tools.json";
-
-/** Telegram issues file_id values as opaque base64url text; upload handles, URLs, and padding never match. */
-const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
 
 /**
  * Runtime half of the generated tools. `src/generated/bot-api-tools.json` is the only source of method
@@ -14,7 +22,20 @@ const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
  */
 
 export type RequestShape =
-  | "string" | "integer" | "float" | "boolean" | "integer_or_string" | "file_id" | "provider_token_ref"
+  | "string"
+  | "integer"
+  | "float"
+  | "boolean"
+  | "integer_or_string"
+  | "file_id"
+  | "provider_token_ref"
+  | "inline_keyboard_markup"
+  | "reply_markup"
+  | "input_paid_media_list"
+  | "input_media_group_list"
+  | "inline_query_result"
+  | "inline_query_results_button"
+  | "bot_command_scope"
   | { array: RequestShape }
   | { object: RequestField[] };
 
@@ -78,6 +99,24 @@ export function legacyToolGrantWarnings(env: NodeJS.ProcessEnv): readonly string
 
 function convert(value: unknown, shape: RequestShape, path: string): unknown {
   if (typeof shape === "string") {
+    switch (shape) {
+      case "inline_keyboard_markup":
+        return convertInlineKeyboardMarkup(value, path);
+      case "reply_markup":
+        return convertReplyMarkup(value, path);
+      case "input_paid_media_list":
+        return convertInputPaidMediaList(value, path);
+      case "input_media_group_list":
+        return convertInputMediaGroupList(value, path);
+      case "inline_query_result":
+        return convertInlineQueryResult(value, path);
+      case "inline_query_results_button":
+        return convertInlineQueryResultsButton(value, path);
+      case "bot_command_scope":
+        return convertBotCommandScope(value, path);
+      default:
+        break;
+    }
     const valid = shape === "string" ? typeof value === "string"
       : shape === "integer" ? Number.isSafeInteger(value)
         : shape === "float" ? typeof value === "number" && Number.isFinite(value)
@@ -138,7 +177,7 @@ export function buildGeneratedRequest(tool: GeneratedTool, args: RecordValue): R
  */
 export async function callGeneratedTool(tool: GeneratedTool, args: RecordValue, api: TelegramBotApi): Promise<RecordValue> {
   const rawBody = buildGeneratedRequest(tool, args);
-  const body = preparePaymentRequest(tool.method, rawBody, (ref) => api.resolvePaymentProviderToken(ref));
+  const body = prepareBotApiRequest(tool.method, rawBody, (ref) => api.resolvePaymentProviderToken(ref));
   try {
     return await api.callGenerated(tool.method, body);
   } catch (error) {
