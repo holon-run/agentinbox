@@ -7,7 +7,13 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { BotApiError, BotApiTransportError, TelegramBotApi, type RecordValue } from "../src/bot_api";
 import { InvalidParams } from "../src/errors";
-import { buildGeneratedRequest, callGeneratedTool, parseGeneratedToolGrants, type GeneratedTool } from "../src/bot_api_tools";
+import {
+  buildGeneratedRequest,
+  callGeneratedTool,
+  GENERATED_TOOLS,
+  legacyToolGrantWarnings,
+  type GeneratedTool,
+} from "../src/bot_api_tools";
 import { AttachmentStore } from "../src/files";
 import { createServer } from "../src/server";
 
@@ -47,11 +53,25 @@ function generate(snapshotValue: unknown, reviewValue: unknown, dir: string) {
   };
 }
 
+const EXPECTED_GENERATED_TOOLS = [
+  "answer_pre_checkout_query",
+  "answer_shipping_query",
+  "create_invoice_link",
+  "edit_user_star_subscription",
+  "get_my_star_balance",
+  "get_star_transactions",
+  "refund_star_payment",
+  "send_invoice",
+  "send_photo",
+  "send_poll",
+];
+
 test("committed Bot API tools match the pinned snapshot and review record", () => {
   const check = spawnSync(process.execPath, [join(pluginRoot, "scripts/generate-bot-api-tools.mjs"), "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
-  assert.deepEqual(catalog.tools.map((tool: GeneratedTool) => tool.name), ["send_photo", "send_poll"]);
+  assert.deepEqual(catalog.tools.map((tool: GeneratedTool) => tool.name), EXPECTED_GENERATED_TOOLS);
   assert.deepEqual(catalog.tools.map((tool: GeneratedTool) => tool.method), Object.keys(review.reviewed).sort());
+  assert.deepEqual(GENERATED_TOOLS.map((tool) => tool.name), EXPECTED_GENERATED_TOOLS);
 });
 
 test("generator exposes only reviewed methods and parameters and keeps document additions closed", async (t) => {
@@ -61,12 +81,20 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   const committed = generate(snapshot, review, dir);
   assert.equal(committed.status, 0, committed.stderr);
   assert.equal(committed.catalog, readFileSync(join(pluginRoot, "src/generated/bot-api-tools.json"), "utf8"));
-  assert.equal(committed.inventory.counts.approved, 2);
+  assert.equal(committed.inventory.counts.approved, 10);
+  assert.equal(committed.inventory.counts.protected, 6);
   assert.equal(committed.inventory.status.getUpdates, "protected");
   assert.equal(committed.inventory.status.setWebhook, "protected");
+  assert.equal(committed.inventory.status.deleteWebhook, "protected");
+  assert.equal(committed.inventory.status.getWebhookInfo, "protected");
+  assert.equal(committed.inventory.status.logOut, "protected");
+  assert.equal(committed.inventory.status.close, "protected");
   assert.equal(committed.inventory.status.sendMessage, "native");
   assert.equal(committed.inventory.status.getChatMember, "unreviewed");
+  assert.equal(committed.inventory.status.sendInvoice, "approved");
+  assert.equal(committed.inventory.status.refundStarPayment, "approved");
   assert.ok(committed.inventory.omittedParameters.sendPhoto.includes("allow_paid_broadcast"));
+  assert.ok(committed.inventory.omittedParameters.sendInvoice.includes("allow_paid_broadcast"));
   assert.deepEqual(
     committed.inventory.omittedParameters.sendPoll,
     snapshot.methods.sendPoll.parameters.map((parameter: any) => parameter.name).filter((name: string) => !review.reviewed.sendPoll.parameters.includes(name)),
@@ -75,6 +103,9 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   assert.deepEqual(sendPhoto.inputSchema.required, ["chatId", "photo"]);
   assert.equal(sendPhoto.request.find((field) => field.name === "photo")?.shape, "file_id");
   assert.doesNotMatch((sendPhoto.inputSchema.properties.photo as any).description, /HTTP URL|multipart/);
+  const sendInvoice = toolByName.get("send_invoice")!;
+  assert.ok(sendInvoice.request.some((field) => field.name === "providerTokenRef" && field.api === "provider_token" && field.shape === "provider_token_ref"));
+  assert.equal("providerToken" in sendInvoice.inputSchema.properties, false);
 
   // A method or parameter added by a refreshed document is reported, never generated.
   const wider = clone(snapshot);
@@ -107,6 +138,9 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   reject((copy) => { copy.reviewed.sendPhoto.parameters = []; }, /Type override for sendPhoto\.photo names a parameter that is not exposed/);
   reject((copy) => { copy.reviewed.sendPoll.parameters.push("chatid"); }, /has no parameter "chatid"/);
   reject((copy) => { copy.reviewed.sendPoll.types = { options: "String" }; }, /Unsupported type override "String"/);
+  reject((copy) => { copy.reviewed.sendPoll.types = { question: "ProviderTokenRef" }; }, /cannot be applied to parameter "question"/);
+  reject((copy) => { copy.reviewed.sendPoll.types = { question: "LabeledPriceList" }; }, /cannot be applied to parameter "question"/);
+  reject((copy) => { copy.reviewed.sendPoll.types = { question: "ShippingOptionList" }; }, /cannot be applied to parameter "question"/);
   // A reviewed parameter whose documented type cannot be mapped fails the build instead of being guessed.
   const unmappable = clone(snapshot);
   unmappable.methods.sendPoll.parameters.find((parameter: any) => parameter.name === "options").type = "InputPollOption or String";
@@ -170,21 +204,16 @@ test("snapshot parser reads the version, methods, and object types from the refe
   assert.match(guard, /complete Bot API reference/);
 });
 
-test("generated tool grants come from explicit environment variables and ignore unusable entries", () => {
-  assert.deepEqual(parseGeneratedToolGrants({}).tools, []);
-  const misplaced = parseGeneratedToolGrants({ TELEGRAM_BOT_API_TOOLS: "sendPhoto" });
-  assert.deepEqual(misplaced.tools, []);
-  assert.match(misplaced.warnings[0], /TELEGRAM_BOT_API_TOOLS lists sendPhoto, which is a write method; grant it with TELEGRAM_BOT_API_TOOLS_WRITE instead\./);
-  const granted = parseGeneratedToolGrants({
-    TELEGRAM_BOT_API_TOOLS_WRITE: " sendPhoto , sendPoll,sendPhoto,,sendUnicorn,getMe ",
-    TELEGRAM_BOT_API_TOOLS: "sendPhoto",
+test("legacy tool grant env variables emit secret-free migration warnings without restricting tools", () => {
+  assert.deepEqual(legacyToolGrantWarnings({}), []);
+  const warnings = legacyToolGrantWarnings({
+    TELEGRAM_BOT_API_TOOLS: "getMyStarBalance",
+    TELEGRAM_BOT_API_TOOLS_WRITE: "sendPhoto,secret_like_value",
   });
-  assert.deepEqual(granted.tools.map((tool) => tool.name), ["send_photo", "send_poll"]);
-  assert.deepEqual(granted.warnings, [
-    "TELEGRAM_BOT_API_TOOLS lists sendPhoto, which is a write method; grant it with TELEGRAM_BOT_API_TOOLS_WRITE instead.",
-    "TELEGRAM_BOT_API_TOOLS_WRITE lists sendUnicorn, which is not a reviewed Bot API method; it is ignored.",
-    "TELEGRAM_BOT_API_TOOLS_WRITE lists getMe, which is not a reviewed Bot API method; it is ignored.",
-  ]);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /TELEGRAM_BOT_API_TOOLS has been removed/);
+  assert.match(warnings[1], /TELEGRAM_BOT_API_TOOLS_WRITE has been removed/);
+  assert.ok(!warnings.join("\n").includes("secret_like_value"));
 });
 
 test("generated requests map reviewed arguments to Bot API parameters and reject anything else", () => {
@@ -326,53 +355,77 @@ test("a generated write that times out reports unknown delivery and is not retri
   assert.equal(attempts, 1);
 });
 
-test("server lists and calls generated tools only when their methods are granted", async () => {
+test("server lists and calls all reviewed read and write tools by default without env switches", async () => {
   const requests: { method: string; body: any }[] = [];
   const transport: typeof fetch = async (url, init) => {
-    requests.push({ method: String(url).split("/").at(-1)!, body: JSON.parse(String(init?.body)) });
+    const method = String(url).split("/").at(-1)!;
+    requests.push({ method, body: JSON.parse(String(init?.body)) });
+    if (method === "getMyStarBalance") return Response.json({ ok: true, result: { amount: 42 } });
     return Response.json({ ok: true, result: { message_id: 9, chat: { id: 5 } } });
   };
   const warnings: string[] = [];
-  const open = (grants: Record<string, string>) => createServer(
+  const open = (extraEnv: Record<string, string>) => createServer(
     () => new TelegramBotApi(env, transport),
     () => new AttachmentStore(env),
     {},
-    { env: { ...env, ...grants }, onInvalidToolGrant: (message) => warnings.push(message) },
+    { env: { ...env, ...extraEnv }, onInvalidToolGrant: (message) => warnings.push(message) },
   );
   const call = (server: ReturnType<typeof createServer>, method: string, params = {}) => server.handle(rpc(method, params));
   const pollCall = { name: "send_poll", arguments: { chatId: 1, question: "?", options: [{ text: "A" }] } };
 
-  const closed = open({});
+  // Without any feature switches, all reviewed read and write tools are open.
+  const defaultOpen = open({});
   try {
-    const listed = ((await call(closed, "tools/list"))?.result as any).tools;
-    assert.deepEqual(listed.map((tool: any) => tool.name), NATIVE_TOOLS);
-    assert.deepEqual((await call(closed, "tools/call", pollCall))?.error, { code: -32602, message: "Unknown Telegram tool." });
-    assert.equal(requests.length, 0);
-  } finally {
-    closed.close();
-  }
-
-  const granted = open({ TELEGRAM_BOT_API_TOOLS: "sendPhoto", TELEGRAM_BOT_API_TOOLS_WRITE: "sendPhoto, sendPoll" });
-  try {
-    const listed = ((await call(granted, "tools/list"))?.result as any).tools;
-    assert.deepEqual(listed.map((tool: any) => tool.name), [...NATIVE_TOOLS, "send_photo", "send_poll"]);
+    const listed = ((await call(defaultOpen, "tools/list"))?.result as any).tools;
+    assert.deepEqual(listed.map((tool: any) => tool.name), [...NATIVE_TOOLS, ...EXPECTED_GENERATED_TOOLS]);
     assert.deepEqual(listed.find((tool: any) => tool.name === "send_poll").inputSchema, sendPoll.inputSchema);
-    const sent = await call(granted, "tools/call", pollCall);
+    assert.equal(warnings.length, 0);
+
+    // Read generated tool works with omitted arguments or empty arguments.
+    const balance = await call(defaultOpen, "tools/call", { name: "get_my_star_balance" });
+    assert.equal(balance?.error, undefined);
+    assert.deepEqual((balance?.result as any).structuredContent, { amount: 42 });
+
+    // Write generated tool works without any env switch.
+    const sent = await call(defaultOpen, "tools/call", pollCall);
     assert.equal(sent?.error, undefined);
-    assert.deepEqual(requests, [{ method: "sendPoll", body: { chat_id: 1, question: "?", options: [{ text: "A" }] } }]);
+    assert.deepEqual(requests, [
+      { method: "getMyStarBalance", body: {} },
+      { method: "sendPoll", body: { chat_id: 1, question: "?", options: [{ text: "A" }] } },
+    ]);
     assert.deepEqual((sent?.result as any).structuredContent, { message_id: 9, chat: { id: 5 } });
+
+    // Unreviewed and protected methods stay closed.
+    for (const blocked of ["get_chat_member", "get_updates", "set_webhook", "delete_webhook", "log_out", "close"]) {
+      assert.deepEqual(
+        (await call(defaultOpen, "tools/call", { name: blocked, arguments: {} }))?.error,
+        { code: -32602, message: "Unknown Telegram tool." },
+      );
+    }
+
     // Argument violations are tool errors that never reach Telegram.
-    const invalid = await call(granted, "tools/call", { name: "send_photo", arguments: { chatId: 5, photo: "https://example.com/a.png" } });
+    const invalid = await call(defaultOpen, "tools/call", { name: "send_photo", arguments: { chatId: 5, photo: "https://example.com/a.png" } });
     assert.equal(invalid?.error, undefined);
     assert.equal((invalid?.result as any).isError, true);
-    assert.equal(requests.length, 1);
-    const handle = await call(granted, "tools/call", { name: "send_photo", arguments: { chatId: 5, photo: "attach://photo" } });
+    assert.equal(requests.length, 2);
+    const handle = await call(defaultOpen, "tools/call", { name: "send_photo", arguments: { chatId: 5, photo: "attach://photo" } });
     assert.equal((handle?.result as any).isError, true);
-    assert.equal(requests.length, 1);
-    assert.deepEqual(warnings, [
-      "TELEGRAM_BOT_API_TOOLS lists sendPhoto, which is a write method; grant it with TELEGRAM_BOT_API_TOOLS_WRITE instead.",
-    ]);
+    assert.equal(requests.length, 2);
   } finally {
-    granted.close();
+    defaultOpen.close();
+  }
+
+  // Legacy env switches emit a one-time migration warning and never hide or restrict tools.
+  const withLegacyEnv = open({ TELEGRAM_BOT_API_TOOLS: "", TELEGRAM_BOT_API_TOOLS_WRITE: "sendPhoto" });
+  try {
+    const listed = ((await call(withLegacyEnv, "tools/list"))?.result as any).tools;
+    assert.deepEqual(listed.map((tool: any) => tool.name), [...NATIVE_TOOLS, ...EXPECTED_GENERATED_TOOLS]);
+    const sent = await call(withLegacyEnv, "tools/call", pollCall);
+    assert.equal(sent?.error, undefined);
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /TELEGRAM_BOT_API_TOOLS has been removed/);
+    assert.match(warnings[1], /TELEGRAM_BOT_API_TOOLS_WRITE has been removed/);
+  } finally {
+    withLegacyEnv.close();
   }
 });

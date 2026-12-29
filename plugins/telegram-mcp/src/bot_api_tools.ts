@@ -1,5 +1,6 @@
 import { BotApiError, record, type RecordValue, type TelegramBotApi } from "./bot_api";
 import { InvalidParams } from "./errors";
+import { preparePaymentRequest, PROVIDER_TOKEN_REF_PATTERN } from "./payments";
 import { TOOL_BY_NAME } from "./tools";
 import generatedCatalog from "./generated/bot-api-tools.json";
 
@@ -8,11 +9,12 @@ const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
 
 /**
  * Runtime half of the generated tools. `src/generated/bot-api-tools.json` is the only source of method
- * names, argument schemas, and request mappings; this module grants, validates, and forwards.
+ * names, argument schemas, and request mappings; every reviewed generated tool is open by default,
+ * validated against its reviewed schema, and forwarded without arbitrary API passthrough.
  */
 
 export type RequestShape =
-  | "string" | "integer" | "float" | "boolean" | "integer_or_string" | "file_id"
+  | "string" | "integer" | "float" | "boolean" | "integer_or_string" | "file_id" | "provider_token_ref"
   | { array: RequestShape }
   | { object: RequestField[] };
 
@@ -44,49 +46,34 @@ interface GeneratedCatalog {
 }
 
 const catalog = generatedCatalog as unknown as GeneratedCatalog;
-const GENERATED_TOOLS: readonly GeneratedTool[] = catalog.tools;
-const GENERATED_METHODS: ReadonlyMap<string, GeneratedTool> = new Map(GENERATED_TOOLS.map((tool) => [tool.method, tool]));
 
-/** Environment variables that grant reviewed methods; write methods need their own explicit variable. */
-export const TOOL_GRANT_VARIABLES = {
-  read: "TELEGRAM_BOT_API_TOOLS",
-  write: "TELEGRAM_BOT_API_TOOLS_WRITE",
-} as const;
-type ToolKind = keyof typeof TOOL_GRANT_VARIABLES;
+/** All reviewed generated tools, exposed by default without environment feature switches. */
+export const GENERATED_TOOLS: readonly GeneratedTool[] = catalog.tools.filter((tool) => !TOOL_BY_NAME.has(tool.name));
+export const GENERATED_TOOL_BY_NAME: ReadonlyMap<string, GeneratedTool> = new Map(
+  GENERATED_TOOLS.map((tool) => [tool.name, tool]),
+);
 
-export interface GeneratedToolGrants {
-  /** Granted tools in catalog order. */
-  tools: readonly GeneratedTool[];
-  /** Operator mistakes that were ignored; never contain the granted values. */
-  warnings: readonly string[];
-}
+/** Legacy environment variables retired in #422; kept only for secret-free migration diagnostics. */
+export const LEGACY_TOOL_GRANT_VARIABLES = [
+  "TELEGRAM_BOT_API_TOOLS",
+  "TELEGRAM_BOT_API_TOOLS_WRITE",
+] as const;
 
-/** Lists reviewed methods by method name; unknown or misfiled entries are dropped with a warning. */
-export function parseGeneratedToolGrants(env: NodeJS.ProcessEnv): GeneratedToolGrants {
-  const granted = new Set<GeneratedTool>();
+/**
+ * Returns secret-free migration warnings when retired tool-gating environment variables are still set.
+ * Never changes tool registration, visibility, or invocation.
+ */
+export function legacyToolGrantWarnings(env: NodeJS.ProcessEnv): readonly string[] {
   const warnings: string[] = [];
-  const grant = (kind: ToolKind) => {
-    const variable = TOOL_GRANT_VARIABLES[kind];
-    const value = env[variable];
-    if (value === undefined) return;
-    for (const entry of value.split(",")) {
-      const method = entry.trim();
-      if (!method) continue;
-      const tool = GENERATED_METHODS.get(method);
-      if (!tool) {
-        warnings.push(`${variable} lists ${method}, which is not a reviewed Bot API method; it is ignored.`);
-      } else if (TOOL_BY_NAME.has(tool.name)) {
-        warnings.push(`${variable} lists ${method}, whose tool name is reserved by a native tool; it is ignored.`);
-      } else if (tool.kind !== kind) {
-        warnings.push(`${variable} lists ${method}, which is a ${tool.kind} method; grant it with ${TOOL_GRANT_VARIABLES[tool.kind]} instead.`);
-      } else {
-        granted.add(tool);
-      }
+  for (const variable of LEGACY_TOOL_GRANT_VARIABLES) {
+    if (env[variable] !== undefined) {
+      warnings.push(
+        `${variable} has been removed and no longer controls tool registration, visibility, or calls; ` +
+          `all reviewed Bot API tools are open by default. Control tool access via host-level tool grants and remove ${variable}.`,
+      );
     }
-  };
-  grant("read");
-  grant("write");
-  return { tools: GENERATED_TOOLS.filter((tool) => granted.has(tool)), warnings };
+  }
+  return warnings;
 }
 
 function convert(value: unknown, shape: RequestShape, path: string): unknown {
@@ -96,9 +83,12 @@ function convert(value: unknown, shape: RequestShape, path: string): unknown {
         : shape === "float" ? typeof value === "number" && Number.isFinite(value)
           : shape === "boolean" ? typeof value === "boolean"
             : shape === "integer_or_string" ? Number.isSafeInteger(value) || (typeof value === "string" && value.trim().length > 0)
-                // A media reference must be an existing file_id; URLs and upload handles would make Telegram
-                // fetch or accept other content.
-                : shape === "file_id" ? typeof value === "string" && FILE_ID_PATTERN.test(value)
+              // A media reference must be an existing file_id; URLs and upload handles would make Telegram
+              // fetch or accept other content.
+              : shape === "file_id" ? typeof value === "string" && FILE_ID_PATTERN.test(value)
+                // A provider token reference names an entry in TELEGRAM_PAYMENT_PROVIDER_TOKENS;
+                // raw provider tokens (which contain colons/secrets) never pass this shape.
+                : shape === "provider_token_ref" ? typeof value === "string" && PROVIDER_TOKEN_REF_PATTERN.test(value)
                   : false;
     if (!valid) throw new InvalidParams(`Invalid ${path}.`);
     return value;
@@ -144,10 +134,11 @@ export function buildGeneratedRequest(tool: GeneratedTool, args: RecordValue): R
 /**
  * Sends a generated tool request exactly once. When the request may have reached Telegram but no usable
  * answer came back, write tools report that delivery is unknown instead of letting the host assume the
- * message was not sent.
+ * operation was not applied.
  */
 export async function callGeneratedTool(tool: GeneratedTool, args: RecordValue, api: TelegramBotApi): Promise<RecordValue> {
-  const body = buildGeneratedRequest(tool, args);
+  const rawBody = buildGeneratedRequest(tool, args);
+  const body = preparePaymentRequest(tool.method, rawBody, (ref) => api.resolvePaymentProviderToken(ref));
   try {
     return await api.callGenerated(tool.method, body);
   } catch (error) {
