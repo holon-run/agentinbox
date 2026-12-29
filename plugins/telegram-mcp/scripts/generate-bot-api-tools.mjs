@@ -116,7 +116,7 @@ const INLINE_KEYBOARD_MARKUP_SCHEMA = {
               required: ["text"],
               properties: { text: { type: "string", minLength: 1, maxLength: 256 } },
             },
-            pay: { type: "boolean" },
+            pay: { const: true },
             style: { type: "string", minLength: 1 },
             iconCustomEmojiId: { type: "string", minLength: 1 },
           },

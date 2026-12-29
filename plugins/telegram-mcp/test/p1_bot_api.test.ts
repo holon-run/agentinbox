@@ -270,9 +270,24 @@ test("P1 buttons & interactive: native replyMarkup, callback/inline/webapp queri
 
     const editInlineMarkup = await callTool("edit_message_reply_markup", {
       inlineMessageId: "inline_msg_1",
-      replyMarkup: { inlineKeyboard: [[{ text: "Refreshed", callbackData: "refresh" }]] },
+      replyMarkup: {
+        inlineKeyboard: [[
+          { text: "Refreshed", callbackData: "refresh" },
+          { text: "Search", switchInlineQuery: "" },
+          { text: "Search Here", switchInlineQueryCurrentChat: "" },
+          { text: "Pay", pay: true },
+        ]],
+      },
     });
     assert.equal((editInlineMarkup.result as any).isError, undefined);
+    assert.deepEqual((calls.at(-1)!.body as RecordValue).reply_markup, {
+      inline_keyboard: [[
+        { text: "Refreshed", callback_data: "refresh" },
+        { text: "Search", switch_inline_query: "" },
+        { text: "Search Here", switch_inline_query_current_chat: "" },
+        { text: "Pay", pay: true },
+      ]],
+    });
 
     // answer_inline_query with article + cached photo + button
     const inline = await callTool("answer_inline_query", {
@@ -314,6 +329,11 @@ test("P1 buttons & interactive: native replyMarkup, callback/inline/webapp queri
     const beforeBad = calls.length;
     for (const [tool, args] of [
       ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "XSS", url: "javascript:alert(1)" }]] } }],
+      ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "NoAction" }]] } }],
+      ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "StyledOnly", style: "primary", iconCustomEmojiId: "123" }]] } }],
+      ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "DualAction", url: "https://example.org", callbackData: "confirm" }]] } }],
+      ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "DualEmptyQuery", switchInlineQuery: "", callbackData: "confirm" }]] } }],
+      ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "PayFalse", pay: false }]] } }],
       ["send_message", { chatId: 42, text: "x", replyMarkup: { inlineKeyboard: [[{ text: "TooLong", callbackData: "a".repeat(65) }]] } }],
       ["send_message", { chatId: 42, text: "x", replyMarkup: { removeKeyboard: true, forceReply: true } }],
       ["edit_message", { chatId: 42, messageId: 1, text: "x", replyMarkup: { removeKeyboard: true } }],

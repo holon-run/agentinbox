@@ -236,7 +236,7 @@
                               }
                             },
                             "pay": {
-                              "type": "boolean"
+                              "const": true
                             },
                             "style": {
                               "type": "string",
@@ -717,7 +717,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -992,7 +992,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -2094,7 +2094,7 @@
                         }
                       },
                       "pay": {
-                        "type": "boolean"
+                        "const": true
                       },
                       "style": {
                         "type": "string",
@@ -2254,7 +2254,7 @@
                         }
                       },
                       "pay": {
-                        "type": "boolean"
+                        "const": true
                       },
                       "style": {
                         "type": "string",
@@ -3350,7 +3350,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -3694,7 +3694,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -4068,7 +4068,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -4357,7 +4357,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -4729,7 +4729,7 @@
                         }
                       },
                       "pay": {
-                        "type": "boolean"
+                        "const": true
                       },
                       "style": {
                         "type": "string",
@@ -5059,7 +5059,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -5584,7 +5584,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -5902,7 +5902,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -6258,7 +6258,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -6615,7 +6615,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -6919,7 +6919,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -7281,7 +7281,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -7631,7 +7631,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -7932,7 +7932,7 @@
                             }
                           },
                           "pay": {
-                            "type": "boolean"
+                            "const": true
                           },
                           "style": {
                             "type": "string",
@@ -8328,7 +8328,7 @@
                         }
                       },
                       "pay": {
-                        "type": "boolean"
+                        "const": true
                       },
                       "style": {
                         "type": "string",

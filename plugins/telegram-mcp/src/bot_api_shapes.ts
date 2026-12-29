@@ -100,6 +100,20 @@ function convertInlineKeyboardButton(value: unknown, path: string): RecordValue 
   if (!input) throw new InvalidParams(`Invalid ${path}.`);
   assertNoUnknownKeys(input, INLINE_BUTTON_KEYS, path);
   const out: RecordValue = { text: assertNonEmptyString(input.text, `${path}.text`) };
+  const actionCount = [
+    input.url !== undefined,
+    input.callbackData !== undefined,
+    input.webApp !== undefined,
+    input.switchInlineQuery !== undefined,
+    input.switchInlineQueryCurrentChat !== undefined,
+    input.copyText !== undefined,
+    input.pay !== undefined,
+  ].filter(Boolean).length;
+  if (actionCount !== 1) {
+    throw new InvalidParams(
+      `${path} must specify exactly one action (url, callbackData, webApp, switchInlineQuery, switchInlineQueryCurrentChat, copyText, or pay).`,
+    );
+  }
   if (input.url !== undefined) out.url = assertHttpUrl(input.url, `${path}.url`);
   if (input.callbackData !== undefined) {
     out.callback_data = assertUtf8Bytes(input.callbackData, `${path}.callbackData`, 1, 64);
@@ -122,8 +136,8 @@ function convertInlineKeyboardButton(value: unknown, path: string): RecordValue 
     out.copy_text = { text: assertNonEmptyString(copy.text, `${path}.copyText.text`, 256) };
   }
   if (input.pay !== undefined) {
-    if (typeof input.pay !== "boolean") throw new InvalidParams(`Invalid ${path}.pay.`);
-    out.pay = input.pay;
+    if (input.pay !== true) throw new InvalidParams(`${path}.pay must be true.`);
+    out.pay = true;
   }
   if (input.style !== undefined) {
     out.style = assertNonEmptyString(input.style, `${path}.style`, 64);
@@ -779,7 +793,7 @@ export const INLINE_KEYBOARD_MARKUP_SCHEMA = {
               required: ["text"],
               properties: { text: { type: "string", minLength: 1, maxLength: 256 } },
             },
-            pay: { type: "boolean" },
+            pay: { const: true },
             style: { type: "string", minLength: 1 },
             iconCustomEmojiId: { type: "string", minLength: 1 },
           },
