@@ -321,6 +321,7 @@ test("P1 buttons & interactive: native replyMarkup, callback/inline/webapp queri
       ["edit_message_reply_markup", { chatId: 42, messageId: 1, inlineMessageId: "dup" }],
       ["answer_callback_query", { callbackQueryId: "cbq_1", url: "javascript:void(0)" }],
       ["answer_inline_query", { inlineQueryId: "iq_1", results: [{ type: "photo", id: "1", photoFileId: "https://evil.test/a.jpg" }] }],
+      ["answer_inline_query", { inlineQueryId: "iq_1", results: [], nextOffset: "x".repeat(65) }],
       ["answer_inline_query", { inlineQueryId: "iq_1", results: [], button: { text: "Bad", webApp: { url: "https://a.test" }, startParameter: "x" } }],
     ] as const) {
       const res = await callTool(tool, args as RecordValue);
@@ -396,7 +397,10 @@ test("P1 delivery, operations, commands, and forum tools validate inputs and blo
       ["send_video", { chatId: 42, video: "attach://vid.mp4" }],
       ["send_chat_action", { chatId: 42, action: "dance" }],
       ["copy_messages", { chatId: 42, fromChatId: -100, messageIds: [] }],
+      ["copy_messages", { chatId: 42, fromChatId: -100, messageIds: [10, 10] }],
+      ["forward_messages", { chatId: 42, fromChatId: -100, messageIds: [12, 11] }],
       ["set_my_commands", { commands: [{ command: "BAD-CMD", description: "Invalid" }] }],
+      ["set_my_commands", { commands: Array.from({ length: 101 }, (_, i) => ({ command: `cmd_${i}`, description: "d" })) }],
       ["get_my_commands", { scope: { type: "chat_member", chatId: -100 } }],
     ] as const) {
       const res = await callTool(tool, args as RecordValue);
@@ -412,6 +416,9 @@ test("P1 delivery, operations, commands, and forum tools validate inputs and blo
       "replaceManagedBotToken",
       "promoteChatMember",
       "banChatMember",
+      "deleteMessages",
+      "getUserPersonalChatMessages",
+      "setPassportDataErrors",
       "sendGift",
       "giftPremiumSubscription",
     ]) {

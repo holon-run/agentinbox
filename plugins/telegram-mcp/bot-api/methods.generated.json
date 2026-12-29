@@ -6,8 +6,8 @@
     "url": "https://core.telegram.org/bots/api"
   },
   "counts": {
-    "approved": 61,
-    "deferred": 118,
+    "approved": 60,
+    "deferred": 119,
     "native": 9,
     "protected": 6,
     "unreviewed": 0
@@ -48,7 +48,7 @@
     "deleteForumTopic": "approved",
     "deleteMessage": "native",
     "deleteMessageReaction": "deferred",
-    "deleteMessages": "approved",
+    "deleteMessages": "deferred",
     "deleteMyCommands": "approved",
     "deleteStickerFromSet": "deferred",
     "deleteStickerSet": "deferred",
@@ -233,7 +233,6 @@
       "business_connection_id"
     ],
     "deleteForumTopic": [],
-    "deleteMessages": [],
     "deleteMyCommands": [],
     "editChatSubscriptionInviteLink": [],
     "editForumTopic": [],
@@ -434,475 +433,598 @@
   "deferred": {
     "addStickerToSet": {
       "group": "stickers",
-      "reason": "Sticker pack authoring requires InputSticker upload/format handling beyond the file_id-only tool boundary."
+      "reason": "Sticker pack authoring requires InputSticker upload/format handling beyond the file_id-only tool boundary.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "answerChatJoinRequestQuery": {
       "group": "group-admin",
-      "reason": "Chat join request access-control decisions require dedicated moderation review."
+      "reason": "Chat join request access-control decisions require dedicated moderation review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "answerGuestQuery": {
       "group": "interactive-extended",
-      "reason": "Bot API 10.5 guest query flow has no established event/routing workflow yet."
+      "reason": "Bot API 10.5 guest query flow has no established event/routing workflow yet.",
+      "reviewCondition": "Dedicated Mini App / guest-query event and UX contract review when a concrete consumer workflow is defined."
     },
     "answerWidgetQuery": {
       "group": "widgets-and-rich",
-      "reason": "Widget lifecycle tools require dedicated review of widget data and security boundaries."
+      "reason": "Widget lifecycle tools require dedicated review of widget data and security boundaries.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "approveChatJoinRequest": {
       "group": "group-admin",
-      "reason": "Membership admission mutates chat access control; requires independent moderation review."
+      "reason": "Membership admission mutates chat access control; requires independent moderation review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "approveSuggestedPost": {
       "group": "group-admin",
-      "reason": "Channel suggested-post approval can involve paid post settlement; requires separate review."
+      "reason": "Channel suggested-post approval can involve paid post settlement; requires separate review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "banChatMember": {
       "group": "group-admin",
-      "reason": "High-impact member moderation/banning requires independent authorization review."
+      "reason": "High-impact member moderation/banning requires independent authorization review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "banChatSenderChat": {
       "group": "group-admin",
-      "reason": "High-impact channel-sender banning requires independent authorization review."
+      "reason": "High-impact channel-sender banning requires independent authorization review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "convertGiftToStars": {
       "group": "gifts-and-funds",
-      "reason": "Irreversible gift-to-Stars asset conversion requires independent financial risk review."
+      "reason": "Irreversible gift-to-Stars asset conversion requires independent financial risk review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "createChatInviteLink": {
       "group": "group-admin",
-      "reason": "Arbitrary invite link creation expands chat access control; separate from Star subscription links."
+      "reason": "Arbitrary invite link creation expands chat access control; separate from Star subscription links.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "createNewStickerSet": {
       "group": "stickers",
-      "reason": "Sticker pack creation requires multipart upload / InputSticker authoring outside current scope."
+      "reason": "Sticker pack creation requires multipart upload / InputSticker authoring outside current scope.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "declineChatJoinRequest": {
       "group": "group-admin",
-      "reason": "Membership moderation mutates chat access control; requires independent review."
+      "reason": "Membership moderation mutates chat access control; requires independent review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "declineSuggestedPost": {
       "group": "group-admin",
-      "reason": "Channel suggested-post moderation requires separate channel workflow review."
+      "reason": "Channel suggested-post moderation requires separate channel workflow review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "deleteAllMessageReactions": {
       "group": "group-admin",
-      "reason": "Bulk reaction clearing is a chat-wide moderation action; native set_message_reaction covers bot reactions."
+      "reason": "Bulk reaction clearing is a chat-wide moderation action; native set_message_reaction covers bot reactions.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "deleteBusinessAccountGift": {
       "group": "gifts-and-funds",
-      "reason": "Destructive Business-account gift deletion requires independent asset and Business review."
+      "reason": "Destructive Business-account gift deletion requires independent asset and Business review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "deleteBusinessMessages": {
       "group": "business",
-      "reason": "Telegram Business account delegation requires separate business_connection_id scoping and threat review."
+      "reason": "Telegram Business account delegation requires separate business_connection_id scoping and threat review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "deleteChatPhoto": {
       "group": "group-admin",
-      "reason": "Chat metadata administration requires independent group-admin review."
+      "reason": "Chat metadata administration requires independent group-admin review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "deleteChatStickerSet": {
       "group": "group-admin",
-      "reason": "Chat metadata administration requires independent group-admin review."
+      "reason": "Chat metadata administration requires independent group-admin review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "deleteEphemeralMessage": {
       "group": "ephemeral",
-      "reason": "Ephemeral message lifecycle requires dedicated review of receiver_user_id and ephemeral event handling."
+      "reason": "Ephemeral message lifecycle requires dedicated review of receiver_user_id and ephemeral event handling.",
+      "reviewCondition": "Dedicated ephemeral-message lifecycle and receiver_user_id isolation review when ephemeral workflows are requested."
     },
     "deleteMessageReaction": {
       "group": "group-admin",
-      "reason": "Removing another user's reaction is a chat-moderation action; native set_message_reaction clears bot reactions."
+      "reason": "Removing another user's reaction is a chat-moderation action; native set_message_reaction clears bot reactions.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
+    },
+    "deleteMessages": {
+      "group": "group-admin",
+      "reason": "High-risk bulk deletion (up to 100 messages at once); native delete_message already handles single-message deletion.",
+      "reviewCondition": "Independent moderation/safety review with explicit bulk-delete safeguards and audit logging requirements."
     },
     "deleteStickerFromSet": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "deleteStickerSet": {
       "group": "stickers",
-      "reason": "Destructive sticker pack deletion is deferred from the core operational toolset."
+      "reason": "Destructive sticker pack deletion is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "deleteStory": {
       "group": "business",
-      "reason": "Business Stories management requires separate Business connection scoping and media upload review."
+      "reason": "Business Stories management requires separate Business connection scoping and media upload review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "editChatInviteLink": {
       "group": "group-admin",
-      "reason": "General invite link administration mutates chat access control; deferred for moderation review."
+      "reason": "General invite link administration mutates chat access control; deferred for moderation review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "editEphemeralMessageCaption": {
       "group": "ephemeral",
-      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review."
+      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review.",
+      "reviewCondition": "Dedicated ephemeral-message lifecycle and receiver_user_id isolation review when ephemeral workflows are requested."
     },
     "editEphemeralMessageMedia": {
       "group": "ephemeral",
-      "reason": "Ephemeral message media editing requires InputMedia union review alongside ephemeral semantics."
+      "reason": "Ephemeral message media editing requires InputMedia union review alongside ephemeral semantics.",
+      "reviewCondition": "Dedicated ephemeral-message lifecycle and receiver_user_id isolation review when ephemeral workflows are requested."
     },
     "editEphemeralMessageReplyMarkup": {
       "group": "ephemeral",
-      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review."
+      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review.",
+      "reviewCondition": "Dedicated ephemeral-message lifecycle and receiver_user_id isolation review when ephemeral workflows are requested."
     },
     "editEphemeralMessageText": {
       "group": "ephemeral",
-      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review."
+      "reason": "Ephemeral message editing is deferred pending dedicated ephemeral messaging review.",
+      "reviewCondition": "Dedicated ephemeral-message lifecycle and receiver_user_id isolation review when ephemeral workflows are requested."
     },
     "editMessageChecklist": {
       "group": "business",
-      "reason": "Business checklist mutations require separate business_connection_id scoping and InputChecklist review."
+      "reason": "Business checklist mutations require separate business_connection_id scoping and InputChecklist review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "editMessageLiveLocation": {
       "group": "media-extended",
-      "reason": "Live-location streaming updates are deferred until live-location session workflows are needed."
+      "reason": "Live-location streaming updates are deferred until live-location session workflows are needed.",
+      "reviewCondition": "Dedicated schema and file_id-only validation review for the extended media/live-location workflow when requested."
     },
     "editMessageMedia": {
       "group": "media-extended",
-      "reason": "Generic InputMedia replacement requires dedicated file_id-only InputMedia union review."
+      "reason": "Generic InputMedia replacement requires dedicated file_id-only InputMedia union review.",
+      "reviewCondition": "Dedicated schema and file_id-only validation review for the extended media/live-location workflow when requested."
     },
     "editMessageWidgetData": {
       "group": "widgets-and-rich",
-      "reason": "Widget data updates require separate review of widget state boundaries."
+      "reason": "Widget data updates require separate review of widget state boundaries.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "editSharedWidgetData": {
       "group": "widgets-and-rich",
-      "reason": "Shared widget mutations require separate review of widget state boundaries."
+      "reason": "Shared widget mutations require separate review of widget state boundaries.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "editStory": {
       "group": "business",
-      "reason": "Business Stories management requires separate Business connection and InputStoryContent review."
+      "reason": "Business Stories management requires separate Business connection and InputStoryContent review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "exportChatInviteLink": {
       "group": "group-admin",
-      "reason": "Revokes and rotates primary chat invite link; high-impact access-control mutation."
+      "reason": "Revokes and rotates primary chat invite link; high-impact access-control mutation.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "getAvailableGifts": {
       "group": "gifts-and-funds",
-      "reason": "Gift catalog reads are paired with deferred gift sending/spending flows."
+      "reason": "Gift catalog reads are paired with deferred gift sending/spending flows.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "getBusinessAccountGifts": {
       "group": "business",
-      "reason": "Requires Telegram Business connection scoping; deferred with Business group."
+      "reason": "Requires Telegram Business connection scoping; deferred with Business group.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "getBusinessAccountStarBalance": {
       "group": "business",
-      "reason": "Requires Telegram Business connection scoping; deferred with Business group."
+      "reason": "Requires Telegram Business connection scoping; deferred with Business group.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "getBusinessConnection": {
       "group": "business",
-      "reason": "Requires Telegram Business connection scoping; deferred with Business group."
+      "reason": "Requires Telegram Business connection scoping; deferred with Business group.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "getChatGifts": {
       "group": "gifts-and-funds",
-      "reason": "Gift inspection is deferred alongside the Gifts/Star-spending group."
+      "reason": "Gift inspection is deferred alongside the Gifts/Star-spending group.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "getChatMenuButton": {
       "group": "bot-settings",
-      "reason": "Paired with deferred setChatMenuButton UI/WebApp configuration."
+      "reason": "Paired with deferred setChatMenuButton UI/WebApp configuration.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "getChatShareThemeBackdrops": {
       "group": "media-extended",
-      "reason": "Theme backdrop catalog is a niche cosmetic API with no active workflow."
+      "reason": "Theme backdrop catalog is a niche cosmetic API with no active workflow.",
+      "reviewCondition": "Dedicated schema and file_id-only validation review for the extended media/live-location workflow when requested."
     },
     "getGameHighScores": {
       "group": "games-and-passport",
-      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset."
+      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated feature and compliance review (including PII/identity-document handling for Telegram Passport) when requested."
     },
     "getManagedBotAccessSettings": {
       "group": "credentials-and-managed-bots",
-      "reason": "Managed-bot administration touches bot delegation and requires independent security review."
+      "reason": "Managed-bot administration touches bot delegation and requires independent security review.",
+      "reviewCondition": "Dedicated host-side secret-store architecture review ensuring bot tokens and delegation credentials never enter model tool arguments, outputs, or logs."
     },
     "getManagedBotToken": {
       "group": "credentials-and-managed-bots",
-      "reason": "High-risk credential retrieval: returns a bot token secret that must never pass through model/tool outputs."
+      "reason": "High-risk credential retrieval: returns a bot token secret that must never pass through model/tool outputs.",
+      "reviewCondition": "Never expose raw tokens to models; only revisit if a host-only secret-exchange boundary is designed outside LLM tool outputs."
     },
     "getMyDefaultAdministratorRights": {
       "group": "group-admin",
-      "reason": "Paired with high-risk setMyDefaultAdministratorRights admin-rights configuration."
+      "reason": "Paired with high-risk setMyDefaultAdministratorRights admin-rights configuration.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "getUniqueGift": {
       "group": "gifts-and-funds",
-      "reason": "Collectible gift inspection is deferred alongside gift transfer/upgrade review."
+      "reason": "Collectible gift inspection is deferred alongside gift transfer/upgrade review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "getUserGifts": {
       "group": "gifts-and-funds",
-      "reason": "Gift inspection is deferred alongside the Gifts/Star-spending group."
+      "reason": "Gift inspection is deferred alongside the Gifts/Star-spending group.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "getUserPersonalChatMessages": {
       "group": "business",
-      "reason": "Reads personal chat history on behalf of a user; requires separate privacy and scoping review."
+      "reason": "Reads personal chat history on behalf of a user; requires separate privacy and scoping review.",
+      "reviewCondition": "Dedicated privacy and consent threat model defining strict user-scope isolation and redaction before reading personal chat history."
     },
     "getUserProfileAudios": {
       "group": "media-extended",
-      "reason": "Profile audio lookup is a niche profile API deferred from the initial operational batch."
+      "reason": "Profile audio lookup is a niche profile API deferred from the initial operational batch.",
+      "reviewCondition": "Dedicated schema and file_id-only validation review for the extended media/live-location workflow when requested."
     },
     "giftPremiumSubscription": {
       "group": "gifts-and-funds",
-      "reason": "High-risk Star expenditure: spends bot Stars to gift Premium; requires independent financial review."
+      "reason": "High-risk Star expenditure: spends bot Stars to gift Premium; requires independent financial review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "leaveChat": {
       "group": "group-admin",
-      "reason": "Irreversibly ejects the bot from a chat/channel; requires independent operational risk review."
+      "reason": "Irreversibly ejects the bot from a chat/channel; requires independent operational risk review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "postStory": {
       "group": "business",
-      "reason": "Business Stories publishing requires separate Business connection and media upload review."
+      "reason": "Business Stories publishing requires separate Business connection and media upload review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "promoteChatMember": {
       "group": "group-admin",
-      "reason": "High-risk privilege escalation: grants or revokes chat administrator rights; requires independent review."
+      "reason": "High-risk privilege escalation: grants or revokes chat administrator rights; requires independent review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "readBusinessMessage": {
       "group": "business",
-      "reason": "Business account state mutation requires separate business_connection_id scoping review."
+      "reason": "Business account state mutation requires separate business_connection_id scoping review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "removeBusinessAccountProfilePhoto": {
       "group": "business",
-      "reason": "Business account profile mutation requires separate Business delegation review."
+      "reason": "Business account profile mutation requires separate Business delegation review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "removeChatVerification": {
       "group": "group-admin",
-      "reason": "Third-party verification status mutation requires independent trust/governance review."
+      "reason": "Third-party verification status mutation requires independent trust/governance review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "removeMyProfilePhoto": {
       "group": "bot-settings",
-      "reason": "Bot identity/profile mutation is deferred for separate operator-level review."
+      "reason": "Bot identity/profile mutation is deferred for separate operator-level review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "removeUserVerification": {
       "group": "group-admin",
-      "reason": "Third-party verification status mutation requires independent trust/governance review."
+      "reason": "Third-party verification status mutation requires independent trust/governance review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "replaceManagedBotToken": {
       "group": "credentials-and-managed-bots",
-      "reason": "High-risk credential rotation: revokes and returns a bot token secret; must not pass through model/tool outputs."
+      "reason": "High-risk credential rotation: revokes and returns a bot token secret; must not pass through model/tool outputs.",
+      "reviewCondition": "Never expose rotated tokens to models; only revisit if a host-only credential-rotation workflow is designed outside LLM tool outputs."
     },
     "replaceStickerInSet": {
       "group": "stickers",
-      "reason": "Sticker pack authoring requires InputSticker upload handling outside current scope."
+      "reason": "Sticker pack authoring requires InputSticker upload handling outside current scope.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "repostStory": {
       "group": "business",
-      "reason": "Business Stories management requires separate Business connection scoping review."
+      "reason": "Business Stories management requires separate Business connection scoping review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "restrictChatMember": {
       "group": "group-admin",
-      "reason": "Member permission restriction is a high-impact moderation action requiring independent review."
+      "reason": "Member permission restriction is a high-impact moderation action requiring independent review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "revokeChatInviteLink": {
       "group": "group-admin",
-      "reason": "Invite link revocation mutates chat access control; requires independent moderation review."
+      "reason": "Invite link revocation mutates chat access control; requires independent moderation review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "savePreparedInlineMessage": {
       "group": "interactive-extended",
-      "reason": "Mini App prepared inline messages require dedicated WebApp/user-sharing workflow review."
+      "reason": "Mini App prepared inline messages require dedicated WebApp/user-sharing workflow review.",
+      "reviewCondition": "Dedicated Mini App / guest-query event and UX contract review when a concrete consumer workflow is defined."
     },
     "savePreparedKeyboardButton": {
       "group": "interactive-extended",
-      "reason": "Prepared keyboard button workflows are deferred pending Mini App demand."
+      "reason": "Prepared keyboard button workflows are deferred pending Mini App demand.",
+      "reviewCondition": "Dedicated Mini App / guest-query event and UX contract review when a concrete consumer workflow is defined."
     },
     "sendChatJoinRequestWebApp": {
       "group": "group-admin",
-      "reason": "Join-request WebApp flow is coupled with deferred chat join request moderation."
+      "reason": "Join-request WebApp flow is coupled with deferred chat join request moderation.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "sendChecklist": {
       "group": "business",
-      "reason": "Requires Business account delegation (business_connection_id) and InputChecklist review."
+      "reason": "Requires Business account delegation (business_connection_id) and InputChecklist review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "sendGame": {
       "group": "games-and-passport",
-      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset."
+      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated feature and compliance review (including PII/identity-document handling for Telegram Passport) when requested."
     },
     "sendGift": {
       "group": "gifts-and-funds",
-      "reason": "High-risk Star expenditure: spends bot Stars to send gifts; requires independent financial review."
+      "reason": "High-risk Star expenditure: spends bot Stars to send gifts; requires independent financial review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "sendLivePhoto": {
       "group": "media-extended",
-      "reason": "Dual-file live photo delivery is deferred until file_id-only live photo usage is validated."
+      "reason": "Dual-file live photo delivery is deferred until file_id-only live photo usage is validated.",
+      "reviewCondition": "Dedicated schema and file_id-only validation review for the extended media/live-location workflow when requested."
     },
     "sendMessageDraft": {
       "group": "widgets-and-rich",
-      "reason": "Streaming draft API requires separate protocol evaluation alongside MCP reply semantics."
+      "reason": "Streaming draft API requires separate protocol evaluation alongside MCP reply semantics.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "sendRichMessage": {
       "group": "widgets-and-rich",
-      "reason": "Bot API 10.5 InputRichMessage schema is deferred pending rich-content schema review."
+      "reason": "Bot API 10.5 InputRichMessage schema is deferred pending rich-content schema review.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "sendRichMessageDraft": {
       "group": "widgets-and-rich",
-      "reason": "Streaming rich-message drafts are deferred alongside sendRichMessage and sendMessageDraft."
+      "reason": "Streaming rich-message drafts are deferred alongside sendRichMessage and sendMessageDraft.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "sendSharedWidget": {
       "group": "widgets-and-rich",
-      "reason": "Widget rendering/sharing requires separate security and UX boundary review."
+      "reason": "Widget rendering/sharing requires separate security and UX boundary review.",
+      "reviewCondition": "Dedicated security and schema review (including HTML sandboxing/XSS boundaries for widgets and streaming draft semantics)."
     },
     "sendWidget": {
       "group": "widgets-and-rich",
-      "reason": "Accepts raw HTML widget payloads; requires independent XSS/sandboxing review."
+      "reason": "Accepts raw HTML widget payloads; requires independent XSS/sandboxing review.",
+      "reviewCondition": "Dedicated HTML sanitization/sandboxing security review before accepting raw HTML widget payloads."
     },
     "setBusinessAccountBio": {
       "group": "business",
-      "reason": "Business account profile mutation requires separate Business delegation review."
+      "reason": "Business account profile mutation requires separate Business delegation review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "setBusinessAccountGiftSettings": {
       "group": "business",
-      "reason": "Business account monetization/gift settings require separate Business review."
+      "reason": "Business account monetization/gift settings require separate Business review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "setBusinessAccountName": {
       "group": "business",
-      "reason": "Business account identity mutation requires separate Business delegation review."
+      "reason": "Business account identity mutation requires separate Business delegation review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "setBusinessAccountProfilePhoto": {
       "group": "business",
-      "reason": "Business account profile upload requires multipart InputProfilePhoto and Business review."
+      "reason": "Business account profile upload requires multipart InputProfilePhoto and Business review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "setBusinessAccountUsername": {
       "group": "business",
-      "reason": "High-impact Business account username mutation requires independent security review."
+      "reason": "High-impact Business account username mutation requires independent security review.",
+      "reviewCondition": "Dedicated Telegram Business threat model and business_connection_id scoping review (including privacy boundaries for personal chat access)."
     },
     "setChatAdministratorCustomTitle": {
       "group": "group-admin",
-      "reason": "Administrator metadata mutation is deferred with promoteChatMember and admin controls."
+      "reason": "Administrator metadata mutation is deferred with promoteChatMember and admin controls.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setChatDescription": {
       "group": "group-admin",
-      "reason": "Chat-wide metadata administration requires independent group-admin review."
+      "reason": "Chat-wide metadata administration requires independent group-admin review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setChatMemberTag": {
       "group": "group-admin",
-      "reason": "Member metadata moderation requires independent group-admin review."
+      "reason": "Member metadata moderation requires independent group-admin review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setChatMenuButton": {
       "group": "bot-settings",
-      "reason": "Menu button / WebApp URL configuration is deferred for dedicated Mini App review."
+      "reason": "Menu button / WebApp URL configuration is deferred for dedicated Mini App review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "setChatPermissions": {
       "group": "group-admin",
-      "reason": "Chat-wide default permission mutation requires independent moderation review."
+      "reason": "Chat-wide default permission mutation requires independent moderation review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setChatPhoto": {
       "group": "group-admin",
-      "reason": "Requires multipart InputFile upload and chat-wide administrative permissions."
+      "reason": "Requires multipart InputFile upload and chat-wide administrative permissions.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setChatStickerSet": {
       "group": "group-admin",
-      "reason": "Chat-wide metadata administration requires independent group-admin review."
+      "reason": "Chat-wide metadata administration requires independent group-admin review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setChatTitle": {
       "group": "group-admin",
-      "reason": "Chat-wide metadata administration requires independent group-admin review."
+      "reason": "Chat-wide metadata administration requires independent group-admin review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setCustomEmojiStickerSetThumbnail": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setGameScore": {
       "group": "games-and-passport",
-      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset."
+      "reason": "Telegram HTML5 Games API is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated feature and compliance review (including PII/identity-document handling for Telegram Passport) when requested."
     },
     "setManagedBotAccessSettings": {
       "group": "credentials-and-managed-bots",
-      "reason": "Mutates managed-bot access restrictions; requires independent security review."
+      "reason": "Mutates managed-bot access restrictions; requires independent security review.",
+      "reviewCondition": "Dedicated host-side secret-store architecture review ensuring bot tokens and delegation credentials never enter model tool arguments, outputs, or logs."
     },
     "setMyDefaultAdministratorRights": {
       "group": "group-admin",
-      "reason": "High-risk admin privilege template mutation; requires independent authorization review."
+      "reason": "High-risk admin privilege template mutation; requires independent authorization review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "setMyDescription": {
       "group": "bot-settings",
-      "reason": "Bot-wide public profile mutation is deferred for operator-level review."
+      "reason": "Bot-wide public profile mutation is deferred for operator-level review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "setMyName": {
       "group": "bot-settings",
-      "reason": "Bot-wide public identity mutation is deferred for operator-level review."
+      "reason": "Bot-wide public identity mutation is deferred for operator-level review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "setMyProfilePhoto": {
       "group": "bot-settings",
-      "reason": "Bot-wide profile photo mutation requires InputProfilePhoto upload handling and operator review."
+      "reason": "Bot-wide profile photo mutation requires InputProfilePhoto upload handling and operator review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "setMySettings": {
       "group": "bot-settings",
-      "reason": "Bot-wide account settings mutation requires independent operator-level review."
+      "reason": "Bot-wide account settings mutation requires independent operator-level review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "setMyShortDescription": {
       "group": "bot-settings",
-      "reason": "Bot-wide public profile mutation is deferred for operator-level review."
+      "reason": "Bot-wide public profile mutation is deferred for operator-level review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "setPassportDataErrors": {
       "group": "games-and-passport",
-      "reason": "Telegram Passport handles sensitive identity documents and requires dedicated compliance review."
+      "reason": "Telegram Passport handles sensitive identity documents and requires dedicated compliance review.",
+      "reviewCondition": "Dedicated identity-data compliance and PII redaction review before supporting Telegram Passport."
     },
     "setStickerEmojiList": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setStickerKeywords": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setStickerMaskPosition": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setStickerPositionInSet": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setStickerSetThumbnail": {
       "group": "stickers",
-      "reason": "Sticker pack authoring requires multipart upload handling outside current scope."
+      "reason": "Sticker pack authoring requires multipart upload handling outside current scope.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setStickerSetTitle": {
       "group": "stickers",
-      "reason": "Sticker pack authoring is deferred from the core operational toolset."
+      "reason": "Sticker pack authoring is deferred from the core operational toolset.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "setUserEmojiStatus": {
       "group": "bot-settings",
-      "reason": "Mutates another user's emoji status (requires explicit user grant); deferred for separate review."
+      "reason": "Mutates another user's emoji status (requires explicit user grant); deferred for separate review.",
+      "reviewCondition": "Operator-level bot identity/profile governance review separating instance configuration from chat-level agent actions."
     },
     "stopMessageLiveLocation": {
       "group": "media-extended",
-      "reason": "Paired with deferred editMessageLiveLocation live-location streaming workflow."
+      "reason": "Paired with deferred editMessageLiveLocation live-location streaming workflow.",
+      "reviewCondition": "Dedicated schema and file_id-only validation review for the extended media/live-location workflow when requested."
     },
     "transferBusinessAccountStars": {
       "group": "gifts-and-funds",
-      "reason": "High-risk irreversible fund transfer: transfers Stars out of a Business account; requires independent financial review."
+      "reason": "High-risk irreversible fund transfer: transfers Stars out of a Business account; requires independent financial review.",
+      "reviewCondition": "Independent financial transfer threat model, explicit human-approval gate, and non-retryable ledger reconciliation design."
     },
     "transferGift": {
       "group": "gifts-and-funds",
-      "reason": "High-risk irreversible asset transfer (may also spend Stars); requires independent financial review."
+      "reason": "High-risk irreversible asset transfer (may also spend Stars); requires independent financial review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "unbanChatMember": {
       "group": "group-admin",
-      "reason": "Member moderation/access-control mutation requires independent authorization review."
+      "reason": "Member moderation/access-control mutation requires independent authorization review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "unbanChatSenderChat": {
       "group": "group-admin",
-      "reason": "Channel-sender moderation mutation requires independent authorization review."
+      "reason": "Channel-sender moderation mutation requires independent authorization review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "unpinAllChatMessages": {
       "group": "group-admin",
-      "reason": "Bulk chat-wide unpinning is destructive compared to single-message unpinChatMessage."
+      "reason": "Bulk chat-wide unpinning is destructive compared to single-message unpinChatMessage.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "unpinAllForumTopicMessages": {
       "group": "forum",
-      "reason": "Bulk topic-wide unpinning is deferred; single-message unpinChatMessage covers targeted cleanup."
+      "reason": "Bulk topic-wide unpinning is deferred; single-message unpinChatMessage covers targeted cleanup.",
+      "reviewCondition": "Moderation review confirming bulk topic-wide unpin safeguards alongside targeted unpin_chat_message."
     },
     "unpinAllGeneralForumTopicMessages": {
       "group": "forum",
-      "reason": "Bulk topic-wide unpinning is deferred; single-message unpinChatMessage covers targeted cleanup."
+      "reason": "Bulk topic-wide unpinning is deferred; single-message unpinChatMessage covers targeted cleanup.",
+      "reviewCondition": "Moderation review confirming bulk topic-wide unpin safeguards alongside targeted unpin_chat_message."
     },
     "upgradeGift": {
       "group": "gifts-and-funds",
-      "reason": "High-risk irreversible asset/Star expenditure (upgrades gift to collectible); requires independent financial review."
+      "reason": "High-risk irreversible asset/Star expenditure (upgrades gift to collectible); requires independent financial review.",
+      "reviewCondition": "Independent financial-risk and idempotency review with explicit operator authorization model for irreversible Star or gift transfers."
     },
     "uploadStickerFile": {
       "group": "stickers",
-      "reason": "Requires multipart InputFile upload for sticker pack authoring; deferred from file_id-only generated tools."
+      "reason": "Requires multipart InputFile upload for sticker pack authoring; deferred from file_id-only generated tools.",
+      "reviewCondition": "Dedicated multipart attachment/InputSticker validation review extending the current file_id-only generated tool boundary."
     },
     "verifyChat": {
       "group": "group-admin",
-      "reason": "Third-party verification endorsement carries trust/reputation impact; requires independent review."
+      "reason": "Third-party verification endorsement carries trust/reputation impact; requires independent review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     },
     "verifyUser": {
       "group": "group-admin",
-      "reason": "Third-party verification endorsement carries trust/reputation impact; requires independent review."
+      "reason": "Third-party verification endorsement carries trust/reputation impact; requires independent review.",
+      "reviewCondition": "Independent moderation and access-control review defining explicit chat-scope authorization and rollback/audit expectations."
     }
   }
 }

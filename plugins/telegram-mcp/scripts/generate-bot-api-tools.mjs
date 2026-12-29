@@ -14,6 +14,7 @@ const DEFAULTS = {
   reviewed: resolve(pluginRoot, "bot-api/reviewed-methods.json"),
   catalog: resolve(pluginRoot, "src/generated/bot-api-tools.json"),
   inventory: resolve(pluginRoot, "bot-api/methods.generated.json"),
+  deferredDoc: resolve(pluginRoot, "bot-api/deferred-methods.md"),
 };
 const CATALOG_SCHEMA_VERSION = 1;
 const KINDS = new Set(["read", "write"]);
@@ -501,8 +502,12 @@ function validateReview(review, snapshot) {
     if (!(method in snapshot.methods)) throw new Error(`Deferred method ${method} is not in the snapshot.`);
     if (isProtected(method)) throw new Error(`Deferred method ${method} is protected and must not be listed under deferred.`);
     if (method in native) throw new Error(`Deferred method ${method} is provided by a native tool.`);
-    if (typeof entry?.group !== "string" || !entry.group.trim() || typeof entry?.reason !== "string" || !entry.reason.trim()) {
-      throw new Error(`Deferred method ${method} must declare non-empty "group" and "reason".`);
+    if (
+      typeof entry?.group !== "string" || !entry.group.trim() ||
+      typeof entry?.reason !== "string" || !entry.reason.trim() ||
+      typeof entry?.reviewCondition !== "string" || !entry.reviewCondition.trim()
+    ) {
+      throw new Error(`Deferred method ${method} must declare non-empty "group", "reason", and "reviewCondition".`);
     }
   }
   for (const method of Object.keys(native)) {
@@ -535,7 +540,11 @@ export function generate(snapshot, review) {
       state = "native";
     } else if (deferredEntry) {
       state = "deferred";
-      deferredReasons[method] = { group: deferredEntry.group, reason: deferredEntry.reason };
+      deferredReasons[method] = {
+        group: deferredEntry.group,
+        reason: deferredEntry.reason,
+        reviewCondition: deferredEntry.reviewCondition,
+      };
     } else {
       state = "unreviewed";
     }
@@ -546,33 +555,65 @@ export function generate(snapshot, review) {
   tools.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
   const catalog = { schemaVersion: CATALOG_SCHEMA_VERSION, source, tools };
   const inventory = { schemaVersion: CATALOG_SCHEMA_VERSION, source, counts, status, omittedParameters, deferred: deferredReasons };
+  const deferredEntries = Object.entries(deferredReasons);
+  const deferredLines = [
+    "# Deferred Telegram Bot API Methods",
+    "",
+    `Generated from \`bot-api/reviewed-methods.json\` against pinned Bot API \`${source.botApiVersion}\` (\`${source.sha256.slice(0, 12)}…\`).`,
+    "",
+    `Total Bot API methods: \`${methods.length}\` (\`native: ${counts.native}\`, \`protected: ${counts.protected}\`, \`approved: ${counts.approved}\`, \`deferred: ${counts.deferred}\`, \`unreviewed: ${counts.unreviewed}\`).`,
+    "",
+    "Deferred methods are audited and intentionally excluded from `src/generated/bot-api-tools.json`. High-risk fund transfers, credential APIs, admin/moderation mutations, Business delegation, and private-message reads are never opened by method-name prefix and require individual review under the listed condition.",
+    "",
+    "| Method | Group | Deferral Reason | Review Condition |",
+    "| --- | --- | --- | --- |",
+    ...deferredEntries.map(
+      ([method, entry]) =>
+        `| \`${method}\` | \`${entry.group}\` | ${entry.reason.replace(/\|/g, "\\|")} | ${entry.reviewCondition.replace(/\|/g, "\\|")} |`,
+    ),
+    "",
+  ];
   return {
     catalog: `${JSON.stringify(catalog, null, 2)}\n`,
     inventory: `${JSON.stringify(inventory, null, 2)}\n`,
+    deferredDoc: deferredLines.join("\n"),
   };
 }
 
 export function parseArguments(argv) {
   const paths = { ...DEFAULTS };
   let check = false;
+  let customOutput = false;
+  let explicitDeferredDoc = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--check") {
       check = true;
+    } else if (argument === "--deferred-doc" && argv[index + 1] !== undefined) {
+      paths.deferredDoc = argv[index + 1];
+      explicitDeferredDoc = true;
+      index += 1;
     } else if (argument.startsWith("--") && argument.slice(2) in paths && argv[index + 1] !== undefined) {
-      paths[argument.slice(2)] = argv[index + 1];
+      const key = argument.slice(2);
+      paths[key] = argv[index + 1];
+      if (key === "catalog" || key === "inventory") customOutput = true;
+      if (key === "deferredDoc") explicitDeferredDoc = true;
       index += 1;
     } else {
       throw new Error(`Unexpected argument "${argument}".`);
     }
   }
-  return { paths, check };
+  return { paths, check, includeDeferredDoc: explicitDeferredDoc || !customOutput };
 }
 
 const main = () => {
-  const { paths, check } = parseArguments(process.argv.slice(2));
+  const { paths, check, includeDeferredDoc } = parseArguments(process.argv.slice(2));
   const output = generate(JSON.parse(readFileSync(paths.snapshot, "utf8")), JSON.parse(readFileSync(paths.reviewed, "utf8")));
-  const targets = [[paths.catalog, output.catalog], [paths.inventory, output.inventory]];
+  const targets = [
+    [paths.catalog, output.catalog],
+    [paths.inventory, output.inventory],
+    ...(includeDeferredDoc ? [[paths.deferredDoc, output.deferredDoc]] : []),
+  ];
   if (check) {
     const stale = targets.filter(([path, text]) => {
       try {

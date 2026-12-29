@@ -231,26 +231,29 @@ and `close` are never generated or callable).
 
 All 194 methods in the pinned Bot API 10.5 snapshot are audited in
 `bot-api/reviewed-methods.json` and recorded in `bot-api/methods.generated.json`
-(`9` native, `6` protected, `61` reviewed generated, `118` explicitly deferred,
-`0` unreviewed):
+(`9` native, `6` protected, `60` reviewed generated, `119` explicitly deferred,
+`0` unreviewed; see the complete item-by-item table in
+[bot-api/deferred-methods.md](./bot-api/deferred-methods.md)):
 
-- **Monetization (3):** `send_paid_media` (`file_id`-only `photo`/`video`, `starCount` `1`–`25000`, optional `payload` & `replyMarkup`), `create_chat_subscription_invite_link` (`subscriptionPeriod: 2592000`, `subscriptionPrice: 1–10000`), `edit_chat_subscription_invite_link`.
+- **Monetization (3):** `send_paid_media` (`file_id`-only `photo`/`video`, `starCount` `1`–`25000`, optional `payload` & `replyMarkup`), `create_chat_subscription_invite_link` (`subscriptionPeriod: 2592000`, `subscriptionPrice: 1–10000`), `edit_chat_subscription_invite_link`. (Verified offline with mock Bot API only; live Star/monetization flows require separate authorization.)
 - **Buttons & Interactive (4):** `answer_callback_query`, `edit_message_reply_markup` (supports `chatId`+`messageId` or `inlineMessageId`), `answer_inline_query` (`article` + cached `file_id` media + `InlineQueryResultsButton`), `answer_web_app_query`.
-- **Delivery, Media & Operations (26):** `send_media_group` (2–10 `file_id` items), `send_video`, `send_audio`, `send_voice`, `send_animation`, `send_video_note`, `send_sticker` (all `file_id`-only, rejecting URLs/upload handles), `send_location`, `send_venue`, `send_contact`, `send_dice`, `copy_message`, `copy_messages`, `forward_message`, `forward_messages`, `edit_message_caption`, `delete_messages`, `stop_poll`, `pin_chat_message`, `unpin_chat_message`, `send_chat_action`, `get_chat_member`, `get_chat_administrators`, `get_my_commands`, `set_my_commands`, `delete_my_commands`.
+- **Delivery, Media & Operations (25):** `send_media_group` (2–10 `file_id` items), `send_video`, `send_audio`, `send_voice`, `send_animation`, `send_video_note`, `send_sticker` (all `file_id`-only, rejecting URLs/upload handles), `send_location`, `send_venue`, `send_contact`, `send_dice`, `copy_message`, `copy_messages` (`messageIds`: 1–100 strictly increasing), `forward_message`, `forward_messages` (`messageIds`: 1–100 strictly increasing), `edit_message_caption`, `stop_poll`, `pin_chat_message`, `unpin_chat_message`, `send_chat_action`, `get_chat_member`, `get_chat_administrators`, `get_my_commands`, `set_my_commands` (up to 100 commands), `delete_my_commands`.
 - **Forum Topics (9):** `create_forum_topic`, `edit_forum_topic`, `edit_general_forum_topic`, `close_forum_topic`, `reopen_forum_topic`, `delete_forum_topic`, `close_general_forum_topic`, `reopen_general_forum_topic`, `hide_general_forum_topic`, `unhide_general_forum_topic` (plus `get_forum_topic_icon_stickers`).
 - **Safe Reads (8):** `get_user_profile_photos`, `get_user_chat_boosts`, `get_sticker_set`, `get_custom_emoji_stickers`, `get_forum_topic_icon_stickers`, `get_my_name`, `get_my_description`, `get_my_short_description`.
 
 #### Deferred Bot API 10.5 Methods
 
-High-risk and specialized method groups are explicitly audited under `"deferred"`
-in `bot-api/reviewed-methods.json` (never generated or callable; never opened by
-method-name prefix):
+All 119 deferred methods are audited item-by-item (method name, group, deferral
+reason, and review condition) in
+[bot-api/deferred-methods.md](./bot-api/deferred-methods.md) and
+`bot-api/reviewed-methods.json`. Deferred methods are never generated or
+callable and high-risk capabilities are never opened by method-name prefix:
 
 | Deferred group | Representative methods | Deferral reason |
 | --- | --- | --- |
 | `gifts-and-funds` | `transferBusinessAccountStars`, `sendGift`, `giftPremiumSubscription`, `convertGiftToStars`, `upgradeGift`, `transferGift`, `deleteBusinessAccountGift` | Irreversible Star spending or asset transfers require independent financial risk review. |
 | `credentials-and-managed-bots` | `getManagedBotToken`, `replaceManagedBotToken`, `getManagedBotAccessSettings`, `setManagedBotAccessSettings` | Returns or rotates bot token secrets / delegation controls; must not traverse model outputs. |
-| `group-admin` | `promoteChatMember`, `setMyDefaultAdministratorRights`, `banChatMember`, `restrictChatMember`, `setChatPermissions`, `leaveChat`, `approveChatJoinRequest`, `createChatInviteLink`, `revokeChatInviteLink`, `unpinAll*` | Admin privilege escalation, member moderation, and chat access-control mutations require separate authorization review. |
+| `group-admin` | `promoteChatMember`, `setMyDefaultAdministratorRights`, `banChatMember`, `restrictChatMember`, `setChatPermissions`, `deleteMessages`, `leaveChat`, `approveChatJoinRequest`, `createChatInviteLink`, `revokeChatInviteLink`, `unpinAll*` | Admin privilege escalation, bulk deletion, member moderation, and chat access-control mutations require separate authorization review. |
 | `business` | `getBusinessConnection`, `getBusinessAccount*`, `readBusinessMessage`, `deleteBusinessMessages`, `setBusinessAccount*`, `sendChecklist`, `postStory`/`editStory`/`deleteStory` | Telegram Business delegation and Stories require dedicated `business_connection_id` scoping and threat modeling. |
 | `stickers` | `uploadStickerFile`, `createNewStickerSet`, `addStickerToSet`, `setSticker*`, `deleteSticker*` | Sticker pack authoring requires multipart uploads and `InputSticker` authoring outside the `file_id`-only boundary. |
 | `bot-settings`, `media-extended`, `interactive-extended`, `ephemeral`, `widgets-and-rich`, `games-and-passport` | `setMyName`/`setMyProfilePhoto`, `editMessageMedia`, `sendWidget`, `sendRichMessage`, `deleteEphemeralMessage`, `sendGame`, `setPassportDataErrors` | Bot-wide profile mutations, raw HTML widgets, ephemeral/rich/game/passport workflows require separate schema or compliance review. |

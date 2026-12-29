@@ -585,6 +585,11 @@ function assertMessageIdsArray(toolName: string, value: unknown): void {
   if (!Array.isArray(value) || value.length === 0 || value.length > 100 || !value.every(isPositiveId)) {
     throw new InvalidParams(`${toolName}.messageIds must contain 1 to 100 positive integers.`);
   }
+  for (let i = 1; i < value.length; i += 1) {
+    if ((value[i] as number) <= (value[i - 1] as number)) {
+      throw new InvalidParams(`${toolName}.messageIds must be in strictly increasing order.`);
+    }
+  }
 }
 
 /**
@@ -692,9 +697,6 @@ export function prepareBotApiRequest(
       return body;
     case "forwardMessages":
       assertMessageIdsArray("forward_messages", body.message_ids);
-      return body;
-    case "deleteMessages":
-      assertMessageIdsArray("delete_messages", body.message_ids);
       return body;
     case "getChatMember":
     case "getUserChatBoosts":
