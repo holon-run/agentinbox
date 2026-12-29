@@ -760,6 +760,14 @@ function extractPaymentDetails(
       ...(orderInfo === undefined ? {} : { orderInfo }),
     };
   }
+  if (updateType === "purchased_paid_media") {
+    const from = record(payload.from);
+    return {
+      kind: "purchased_paid_media",
+      ...(typeof from?.id === "number" && Number.isSafeInteger(from.id) ? { fromUserId: from.id } : {}),
+      ...(typeof payload.paid_media_payload === "string" ? { paidMediaPayload: payload.paid_media_payload } : {}),
+    };
+  }
   const successfulPayment = record(message.successful_payment);
   if (successfulPayment) {
     const from = record(message.from);

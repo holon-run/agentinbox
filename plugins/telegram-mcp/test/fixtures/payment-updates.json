@@ -124,6 +124,17 @@
       }
     }
   },
+  "purchasedPaidMedia": {
+    "update_id": 5008,
+    "purchased_paid_media": {
+      "from": {
+        "id": 42,
+        "is_bot": false,
+        "first_name": "TestBuyer"
+      },
+      "paid_media_payload": "paid-media:album-1001"
+    }
+  },
   "otherChatSuccessfulPayment": {
     "update_id": 5007,
     "message": {

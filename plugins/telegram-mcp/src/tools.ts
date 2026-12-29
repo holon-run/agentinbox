@@ -1,5 +1,11 @@
 import { basename } from "node:path";
 import type { RecordValue, TelegramBotApi } from "./bot_api";
+import {
+  convertInlineKeyboardMarkup,
+  convertReplyMarkup,
+  INLINE_KEYBOARD_MARKUP_SCHEMA,
+  REPLY_MARKUP_SCHEMA,
+} from "./bot_api_shapes";
 import { InvalidParams } from "./errors";
 import { isChatId, isPositiveId } from "./events";
 import { isSafeFileName, type AttachmentStore } from "./files";
@@ -44,6 +50,7 @@ export const TOOLS: ToolDescriptor[] = [
         messageThreadId,
         parseMode,
         disableNotification,
+        replyMarkup: REPLY_MARKUP_SCHEMA,
       },
     },
   },
@@ -59,6 +66,7 @@ export const TOOLS: ToolDescriptor[] = [
         messageId,
         text: { type: "string", minLength: 1 },
         parseMode,
+        replyMarkup: INLINE_KEYBOARD_MARKUP_SCHEMA,
       },
     },
   },
@@ -112,6 +120,7 @@ export const TOOLS: ToolDescriptor[] = [
         messageThreadId,
         parseMode,
         disableNotification,
+        replyMarkup: REPLY_MARKUP_SCHEMA,
       },
     },
   },
@@ -161,6 +170,9 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
       if (args.disableNotification !== undefined && typeof args.disableNotification !== "boolean") {
         throw new InvalidParams("Invalid disableNotification.");
       }
+      const replyMarkup = args.replyMarkup === undefined
+        ? undefined
+        : convertReplyMarkup(args.replyMarkup, "send_message.replyMarkup");
       return api.sendMessage({
         chat_id: chat,
         text: text(args.text, "send_message"),
@@ -168,6 +180,7 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
         ...(thread === undefined ? {} : { message_thread_id: thread }),
         ...(mode === undefined ? {} : { parse_mode: mode }),
         ...(args.disableNotification === undefined ? {} : { disable_notification: args.disableNotification }),
+        ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
       });
     }
     case "edit_message": {
@@ -175,11 +188,15 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
       if (!isChatId(chat)) throw new InvalidParams("edit_message requires a valid chatId.");
       if (!isPositiveId(args.messageId)) throw new InvalidParams("edit_message requires a valid messageId.");
       const mode = parse(args.parseMode);
+      const replyMarkup = args.replyMarkup === undefined
+        ? undefined
+        : convertInlineKeyboardMarkup(args.replyMarkup, "edit_message.replyMarkup");
       return api.editMessageText({
         chat_id: chat,
         message_id: args.messageId,
         text: text(args.text, "edit_message"),
         ...(mode === undefined ? {} : { parse_mode: mode }),
+        ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
       });
     }
     case "delete_message": {
@@ -223,6 +240,9 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
       if (args.disableNotification !== undefined && typeof args.disableNotification !== "boolean") {
         throw new InvalidParams("Invalid disableNotification.");
       }
+      const replyMarkup = args.replyMarkup === undefined
+        ? undefined
+        : convertReplyMarkup(args.replyMarkup, "send_document.replyMarkup");
       const file = await files.uploadPath(args.filePath);
       return {
         ...await api.sendDocument(file, {
@@ -234,6 +254,7 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
           ...(args.messageThreadId === undefined ? {} : { message_thread_id: args.messageThreadId }),
           ...(mode === undefined ? {} : { parse_mode: mode }),
           ...(args.disableNotification === undefined ? {} : { disable_notification: args.disableNotification }),
+          ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
         }),
         fileName: basename(file),
       };

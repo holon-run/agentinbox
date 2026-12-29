@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { MAX_DOWNLOAD_BYTES, TelegramBotApi, type RecordValue } from "../src/bot_api";
+import { GENERATED_TOOLS } from "../src/bot_api_tools";
 import {
   computeSubscriptionCursorScope,
   encodePushCursor,
@@ -117,9 +118,7 @@ test("discovers push-only SEP events extension without legacy consumption metada
     assert.deepEqual(tools.map((tool: any) => tool.name), [
       "send_message", "edit_message", "delete_message", "get_chat",
       "set_message_reaction", "send_document", "download_file",
-      "answer_pre_checkout_query", "answer_shipping_query", "create_invoice_link",
-      "edit_user_star_subscription", "get_my_star_balance", "get_star_transactions",
-      "refund_star_payment", "send_invoice", "send_photo", "send_poll",
+      ...GENERATED_TOOLS.map((tool) => tool.name),
     ]);
 
     for (const removedMethod of ["events/resolve", "events/collect", "events/poll", "events/push"]) {
