@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -16,7 +16,7 @@ import {
   SUBSCRIPTION_ID_META_KEY,
   type TelegramEventsOptions,
 } from "../src/events";
-import { AttachmentStore, defaultAttachmentDir } from "../src/files";
+import { AttachmentStore, defaultAttachmentDir, MAX_UPLOAD_BYTES } from "../src/files";
 import { createServer } from "../src/server";
 import { FairStdioWriter } from "../src/writer";
 import { EventEmitter } from "node:events";
@@ -117,7 +117,7 @@ test("discovers push-only SEP events extension without legacy consumption metada
     const tools = ((await call("tools/list"))?.result as any).tools;
     assert.deepEqual(tools.map((tool: any) => tool.name), [
       "send_message", "edit_message", "delete_message", "get_chat",
-      "set_message_reaction", "send_document", "download_file",
+      "set_message_reaction", "send_document", "send_photo", "download_file",
       ...GENERATED_TOOLS.map((tool) => tool.name),
     ]);
 
@@ -745,8 +745,315 @@ test("uploads a document from the attachment directory and refuses other paths",
   for (const filePath of ["../escape.txt", join(root, "missing.txt"), join(root, "notes.txt", "..", "..", "escape.txt")]) {
     const rejected = await call("tools/call", { name: "send_document", arguments: { chatId: 9, filePath } });
     assert.equal((rejected.result as any).isError, true, filePath);
+    const errorText = (rejected.result as any).content[0].text as string;
+    assert.ok(!errorText.includes(root), `error must not leak attachment directory path: ${errorText}`);
+    assert.ok(!errorText.includes(TOKEN), `error must not leak bot token: ${errorText}`);
   }
   assert.equal(forms.length, 1);
+});
+
+test("send_photo uploads local PNG and JPEG files via multipart/form-data with all photo options", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "telegram-photo-upload-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03]);
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const pngPath = join(root, "preview.png");
+  const jpegPath = join(root, "photo.jpg");
+  await writeFile(pngPath, pngBytes);
+  await writeFile(jpegPath, jpegBytes);
+
+  const forms: FormData[] = [];
+  let seq = 100;
+  const api: typeof fetch = async (url, init) => {
+    assert.equal(url, `http://localhost:3415/bot-api/bot${TOKEN}/sendPhoto`);
+    assert.ok(init?.body instanceof FormData, "send_photo filePath must send multipart/form-data");
+    forms.push(init.body);
+    seq += 1;
+    return envelope({
+      message_id: seq,
+      chat: { id: 9 },
+      ...(seq === 101 ? { message_thread_id: 3 } : {}),
+      photo: [
+        { file_id: `PHOTO-SMALL-${seq}`, width: 90, height: 90 },
+        { file_id: `PHOTO-LARGE-${seq}`, width: 800, height: 600 },
+      ],
+    });
+  };
+
+  const call = setupWithFiles(api, { ...env, TELEGRAM_ATTACHMENT_DIR: root });
+
+  // PNG upload via relative path with all supported sendPhoto options
+  const pngSent = await call("tools/call", {
+    name: "send_photo",
+    arguments: {
+      chatId: 9,
+      filePath: "preview.png",
+      caption: "设计预览",
+      parseMode: "HTML",
+      messageThreadId: 3,
+      showCaptionAboveMedia: true,
+      hasSpoiler: true,
+      disableNotification: true,
+      protectContent: true,
+      replyMarkup: { inlineKeyboard: [[{ text: "Approve", callbackData: "approve:1" }]] },
+    },
+  });
+  assert.equal((pngSent.result as any).isError, undefined);
+  assert.deepEqual((pngSent.result as any).structuredContent, {
+    chatId: 9,
+    messageId: 101,
+    messageThreadId: 3,
+    photoFileId: "PHOTO-LARGE-101",
+    fileName: "preview.png",
+  });
+  const pngForm = forms[0];
+  assert.equal(pngForm.get("chat_id"), "9");
+  assert.equal(pngForm.get("caption"), "设计预览");
+  assert.equal(pngForm.get("parse_mode"), "HTML");
+  assert.equal(pngForm.get("message_thread_id"), "3");
+  assert.equal(pngForm.get("show_caption_above_media"), "true");
+  assert.equal(pngForm.get("has_spoiler"), "true");
+  assert.equal(pngForm.get("disable_notification"), "true");
+  assert.equal(pngForm.get("protect_content"), "true");
+  assert.deepEqual(JSON.parse(String(pngForm.get("reply_markup"))), {
+    inline_keyboard: [[{ text: "Approve", callback_data: "approve:1" }]],
+  });
+  const pngPart = pngForm.get("photo");
+  assert.ok(pngPart instanceof File, "photo field must be uploaded file bytes, not a path string");
+  assert.equal(pngPart.name, "preview.png");
+  assert.equal(pngPart.type, "image/png");
+  assert.deepEqual(Buffer.from(await pngPart.arrayBuffer()), pngBytes);
+
+  // JPEG upload via absolute path inside attachment directory
+  const jpegSent = await call("tools/call", {
+    name: "send_photo",
+    arguments: {
+      chatId: "@design_channel",
+      filePath: jpegPath,
+      caption: "JPEG preview",
+    },
+  });
+  assert.equal((jpegSent.result as any).isError, undefined);
+  assert.deepEqual((jpegSent.result as any).structuredContent, {
+    chatId: 9,
+    messageId: 102,
+    photoFileId: "PHOTO-LARGE-102",
+    fileName: "photo.jpg",
+  });
+  const jpegForm = forms[1];
+  assert.equal(jpegForm.get("chat_id"), "@design_channel");
+  assert.equal(jpegForm.get("caption"), "JPEG preview");
+  const jpegPart = jpegForm.get("photo");
+  assert.ok(jpegPart instanceof File, "photo field must be uploaded file bytes, not a path string");
+  assert.equal(jpegPart.name, "photo.jpg");
+  assert.equal(jpegPart.type, "image/jpeg");
+  assert.deepEqual(Buffer.from(await jpegPart.arrayBuffer()), jpegBytes);
+  assert.equal(forms.length, 2);
+});
+
+test("send_photo supports file_id regression, enforces photo/filePath mutual exclusivity, and rejects remote URLs", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "telegram-photo-args-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "preview.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  const requests: Array<{ url: string; contentType: string | null; body: RecordValue }> = [];
+  const api: typeof fetch = async (url, init) => {
+    assert.ok(!(init?.body instanceof FormData), "file_id mode must use JSON request body");
+    const headers = new Headers(init?.headers);
+    requests.push({
+      url: String(url),
+      contentType: headers.get("content-type"),
+      body: JSON.parse(String(init?.body)) as RecordValue,
+    });
+    return envelope({
+      message_id: 201,
+      chat: { id: -100999 },
+      message_thread_id: 7,
+      photo: [{ file_id: "AgADBQAD-x_9", width: 640, height: 480 }],
+    });
+  };
+
+  const call = setupWithFiles(api, { ...env, TELEGRAM_ATTACHMENT_DIR: root });
+
+  // Existing file_id regression with all options preserved
+  const sent = await call("tools/call", {
+    name: "send_photo",
+    arguments: {
+      chatId: "@channel",
+      photo: "AgADBQAD-x_9",
+      caption: "Existing photo",
+      parseMode: "Markdown",
+      messageThreadId: 7,
+      showCaptionAboveMedia: false,
+      hasSpoiler: true,
+      disableNotification: true,
+      protectContent: true,
+      replyMarkup: { forceReply: true, selective: true },
+    },
+  });
+  assert.equal((sent.result as any).isError, undefined);
+  assert.deepEqual((sent.result as any).structuredContent, {
+    chatId: -100999,
+    messageId: 201,
+    messageThreadId: 7,
+    photoFileId: "AgADBQAD-x_9",
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, `http://localhost:3415/bot-api/bot${TOKEN}/sendPhoto`);
+  assert.equal(requests[0].contentType, "application/json");
+  assert.deepEqual(requests[0].body, {
+    chat_id: "@channel",
+    photo: "AgADBQAD-x_9",
+    caption: "Existing photo",
+    parse_mode: "Markdown",
+    message_thread_id: 7,
+    show_caption_above_media: false,
+    has_spoiler: true,
+    disable_notification: true,
+    protect_content: true,
+    reply_markup: { force_reply: true, selective: true },
+  });
+
+  // Mutual exclusivity, URLs, upload handles, and invalid options rejected before hitting Bot API
+  for (const [label, args] of [
+    ["both photo and filePath", { chatId: 9, photo: "AgADBQAD-x_9", filePath: "preview.png" }],
+    ["neither photo nor filePath", { chatId: 9 }],
+    ["https URL", { chatId: 9, photo: "https://example.com/preview.png" }],
+    ["http URL", { chatId: 9, photo: "http://example.com/preview.jpg" }],
+    ["upload handle", { chatId: 9, photo: "attach://photo" }],
+    ["padded URL", { chatId: 9, photo: " https://example.com/preview.png" }],
+    ["empty photo", { chatId: 9, photo: "" }],
+    ["oversized file_id", { chatId: 9, photo: "a".repeat(513) }],
+    ["empty filePath", { chatId: 9, filePath: "   " }],
+    ["invalid parseMode", { chatId: 9, photo: "AgADBQAD-x_9", parseMode: "PlainText" }],
+    ["caption too long", { chatId: 9, photo: "AgADBQAD-x_9", caption: "x".repeat(1025) }],
+    ["unsupported arg", { chatId: 9, photo: "AgADBQAD-x_9", botToken: TOKEN }],
+  ] as const) {
+    const rejected = await call("tools/call", { name: "send_photo", arguments: args });
+    assert.equal((rejected.result as any).isError, true, label);
+    const errorText = (rejected.result as any).content[0].text as string;
+    assert.ok(!errorText.includes(TOKEN), `${label}: must not leak token`);
+    assert.ok(!errorText.includes(root), `${label}: must not leak host path`);
+  }
+  assert.equal(requests.length, 1);
+});
+
+test("send_photo enforces attachment directory bounds without leaking local paths or bot token", async (t) => {
+  const outer = await realpath(await mkdtemp(join(tmpdir(), "telegram-photo-bounds-")));
+  t.after(() => rm(outer, { recursive: true, force: true }));
+  const root = join(outer, "attachments");
+  await mkdir(root);
+  const outsideFile = join(outer, "secret-outside.png");
+  await writeFile(outsideFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  await writeFile(join(root, "empty.png"), Buffer.alloc(0));
+  const oversizedPath = join(root, "oversized.png");
+  await writeFile(oversizedPath, Buffer.alloc(0));
+  await truncate(oversizedPath, MAX_UPLOAD_BYTES + 1);
+  await mkdir(join(root, "subdir"));
+  let symlinkCreated = false;
+  try {
+    await symlink(outsideFile, join(root, "escape-link.png"));
+    symlinkCreated = true;
+  } catch {
+    // Symlinks unavailable in this environment; still test all other boundary cases.
+  }
+
+  let networkCalls = 0;
+  const call = setupWithFiles(async () => {
+    networkCalls += 1;
+    return assert.fail("boundary rejections must happen before any network request");
+  }, { ...env, TELEGRAM_ATTACHMENT_DIR: root });
+
+  const cases: Array<[string, string]> = [
+    ["relative traversal", "../secret-outside.png"],
+    ["absolute outside path", outsideFile],
+    ["missing file", "missing.png"],
+    ["empty file", "empty.png"],
+    ["oversized >50 MiB file", "oversized.png"],
+    ["directory path", "subdir"],
+    ["remote URL in filePath", "https://example.com/preview.png"],
+  ];
+  if (symlinkCreated) {
+    cases.push(["symlink escape", "escape-link.png"]);
+  }
+
+  for (const [label, filePath] of cases) {
+    const rejected = await call("tools/call", { name: "send_photo", arguments: { chatId: 9, filePath } });
+    assert.equal((rejected.result as any).isError, true, label);
+    const errorText = (rejected.result as any).content[0].text as string;
+    assert.ok(!errorText.includes(root), `${label}: must not leak attachment directory (${errorText})`);
+    assert.ok(!errorText.includes(outer), `${label}: must not leak parent directory (${errorText})`);
+    assert.ok(!errorText.includes("secret-outside.png"), `${label}: must not leak target filename (${errorText})`);
+    assert.ok(!errorText.includes(TOKEN), `${label}: must not leak bot token (${errorText})`);
+  }
+  assert.equal(networkCalls, 0);
+});
+
+test("send_photo reports upload failures without leaking secrets or falling back to sendDocument", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "telegram-photo-fail-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const photoPath = join(root, "preview.png");
+  await writeFile(photoPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+  const cases: Array<[string, typeof fetch, RegExp]> = [
+    [
+      "HTTP 500",
+      async () => new Response(`upstream failed for ${TOKEN} at ${photoPath}`, { status: 500 }),
+      /sendPhoto failed \(HTTP 500\)/,
+    ],
+    [
+      "ok:false rejection",
+      async () => Response.json({ ok: false, description: `bad photo ${TOKEN} ${photoPath}` }),
+      /sendPhoto was rejected/,
+    ],
+    [
+      "transport error (ambiguous delivery)",
+      async () => { throw new Error(`socket reset https://api.telegram.org/bot${TOKEN}/sendPhoto ${photoPath}`); },
+      /sendPhoto transport failed; delivery is unknown and the request was not retried\./,
+    ],
+    [
+      "unreadable response body (ambiguous delivery)",
+      async () => new Response(new ReadableStream<Uint8Array>({
+        pull(controller) { controller.error(new TypeError("terminated")); },
+      }), { status: 200 }),
+      /sendPhoto response body could not be read; delivery is unknown and the request was not retried\./,
+    ],
+    [
+      "invalid JSON (ambiguous delivery)",
+      async () => new Response("not-json", { status: 200 }),
+      /sendPhoto returned invalid JSON; delivery is unknown and the request was not retried\./,
+    ],
+    [
+      "missing message_id acknowledgement",
+      async () => envelope({ chat: { id: 9 } }),
+      /sendPhoto returned an invalid message acknowledgement/,
+    ],
+    [
+      "unsafe response echoing token",
+      async () => envelope({ message_id: 99, chat: { id: 9 }, photo: [{ file_id: `echo-${TOKEN}` }] }),
+      /sendPhoto returned an unsafe result/,
+    ],
+  ];
+
+  for (const [label, handler, expectedMessage] of cases) {
+    const methods: string[] = [];
+    const call = setupWithFiles(async (url, init) => {
+      methods.push(String(url).split("/").at(-1)!);
+      return handler(url, init);
+    }, { ...env, TELEGRAM_ATTACHMENT_DIR: root });
+    const response = await call("tools/call", {
+      name: "send_photo",
+      arguments: { chatId: 9, filePath: photoPath, caption: "Preview" },
+    });
+    const result = response.result as any;
+    assert.equal(result.isError, true, label);
+    assert.equal(result.structuredContent, undefined, label);
+    const errorText = result.content[0].text as string;
+    assert.match(errorText, expectedMessage, label);
+    assert.ok(!errorText.includes(TOKEN), `${label}: error must not leak bot token`);
+    assert.ok(!errorText.includes(root), `${label}: error must not leak local path`);
+    assert.deepEqual(methods, ["sendPhoto"], `${label}: must attempt sendPhoto once and never fall back to sendDocument`);
+  }
 });
 
 test("file tools use and create a default attachment directory when none is configured", async (t) => {
@@ -797,6 +1104,7 @@ test("the default attachment directory refuses a symlink that escapes the temp r
   const { result } = await call("tools/call", { name: "download_file", arguments: { fileId: "FILE-1" } });
   assert.equal((result as any).isError, true);
   assert.match((result as any).content[0].text, /default attachment directory/);
+  assert.ok(!(result as any).content[0].text.includes(tempRoot));
   assert.equal(requests, 0);
 });
 

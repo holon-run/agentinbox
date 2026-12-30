@@ -74,7 +74,7 @@ export class AttachmentStore {
       if (!details.isFile() || details.size === 0 || details.size > MAX_UPLOAD_BYTES) throw new Error();
       return file;
     } catch {
-      throw new InvalidParams(`File must be a non-empty regular file no larger than 50 MiB inside ${base}.`);
+      throw new InvalidParams("File must be a non-empty regular file no larger than 50 MiB inside the attachment directory.");
     }
   }
 
@@ -94,7 +94,7 @@ export class AttachmentStore {
       return base;
     } catch {
       throw new InvalidParams(this.#configured === undefined
-        ? `Unable to use the default attachment directory ${this.#root}; set TELEGRAM_ATTACHMENT_DIR to an existing directory to choose another location.`
+        ? "Unable to use the default attachment directory; set TELEGRAM_ATTACHMENT_DIR to an existing directory to choose another location."
         : "TELEGRAM_ATTACHMENT_DIR must be an existing directory.");
     }
   }

@@ -16,7 +16,7 @@ export const PLUGIN_TEST_BASELINES = Object.freeze({
   gitea: 13,
   github: 175,
   ntfy: 60,
-  telegram: 42,
+  telegram: 54,
   wecom: 13,
 });
 

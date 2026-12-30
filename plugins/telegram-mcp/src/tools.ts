@@ -3,6 +3,7 @@ import type { RecordValue, TelegramBotApi } from "./bot_api";
 import {
   convertInlineKeyboardMarkup,
   convertReplyMarkup,
+  FILE_ID_PATTERN,
   INLINE_KEYBOARD_MARKUP_SCHEMA,
   REPLY_MARKUP_SCHEMA,
 } from "./bot_api_shapes";
@@ -15,7 +16,7 @@ const ATTACHMENT_DIR_HINT =
 
 export type ToolName =
   | "send_message" | "edit_message" | "delete_message" | "get_chat"
-  | "set_message_reaction" | "send_document" | "download_file";
+  | "set_message_reaction" | "send_document" | "send_photo" | "download_file";
 
 export interface ToolDescriptor {
   name: ToolName;
@@ -120,6 +121,36 @@ export const TOOLS: ToolDescriptor[] = [
         messageThreadId,
         parseMode,
         disableNotification,
+        replyMarkup: REPLY_MARKUP_SCHEMA,
+      },
+    },
+  },
+  {
+    name: "send_photo",
+    description: `Send a photo with the installed Telegram bot. Provide exactly one of photo (an existing Telegram file_id; remote URLs are rejected) or filePath (a local PNG/JPEG file inside the attachment directory; ${ATTACHMENT_DIR_HINT}).`,
+    inputSchema: {
+      type: "object",
+      required: ["chatId"],
+      additionalProperties: false,
+      properties: {
+        chatId,
+        photo: {
+          type: "string",
+          minLength: 1,
+          description: "Existing Telegram photo file_id (mutually exclusive with filePath; remote URLs and upload handles are rejected).",
+        },
+        filePath: {
+          type: "string",
+          minLength: 1,
+          description: `Local photo file path inside the attachment directory (${ATTACHMENT_DIR_HINT}; mutually exclusive with photo).`,
+        },
+        caption: { type: "string", maxLength: 1024 },
+        parseMode: { enum: ["MarkdownV2", "HTML", "Markdown"] },
+        messageThreadId,
+        showCaptionAboveMedia: { type: "boolean" },
+        hasSpoiler: { type: "boolean" },
+        disableNotification,
+        protectContent: { type: "boolean" },
         replyMarkup: REPLY_MARKUP_SCHEMA,
       },
     },
@@ -256,6 +287,66 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
           ...(args.disableNotification === undefined ? {} : { disable_notification: args.disableNotification }),
           ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
         }),
+        fileName: basename(file),
+      };
+    }
+    case "send_photo": {
+      const chat = args.chatId;
+      if (!isChatId(chat)) throw new InvalidParams("send_photo requires a valid chatId.");
+      const hasPhoto = args.photo !== undefined;
+      const hasFilePath = args.filePath !== undefined;
+      if (hasPhoto === hasFilePath) {
+        throw new InvalidParams("send_photo requires exactly one of photo or filePath.");
+      }
+      if (hasPhoto && (typeof args.photo !== "string" || !FILE_ID_PATTERN.test(args.photo))) {
+        throw new InvalidParams("Invalid send_photo.photo.");
+      }
+      if (hasFilePath && (typeof args.filePath !== "string" || !args.filePath.trim())) {
+        throw new InvalidParams("Invalid send_photo.filePath.");
+      }
+      const caption = args.caption;
+      if (caption !== undefined && (typeof caption !== "string" || caption.length > 1024)) {
+        throw new InvalidParams("Invalid caption.");
+      }
+      const mode = args.parseMode;
+      if (mode !== undefined && mode !== "MarkdownV2" && mode !== "HTML" && mode !== "Markdown") {
+        throw new InvalidParams("Invalid parseMode.");
+      }
+      if (args.messageThreadId !== undefined && !isPositiveId(args.messageThreadId)) {
+        throw new InvalidParams("Invalid messageThreadId.");
+      }
+      if (args.showCaptionAboveMedia !== undefined && typeof args.showCaptionAboveMedia !== "boolean") {
+        throw new InvalidParams("Invalid showCaptionAboveMedia.");
+      }
+      if (args.hasSpoiler !== undefined && typeof args.hasSpoiler !== "boolean") {
+        throw new InvalidParams("Invalid hasSpoiler.");
+      }
+      if (args.disableNotification !== undefined && typeof args.disableNotification !== "boolean") {
+        throw new InvalidParams("Invalid disableNotification.");
+      }
+      if (args.protectContent !== undefined && typeof args.protectContent !== "boolean") {
+        throw new InvalidParams("Invalid protectContent.");
+      }
+      const replyMarkup = args.replyMarkup === undefined
+        ? undefined
+        : convertReplyMarkup(args.replyMarkup, "send_photo.replyMarkup");
+      const options: RecordValue = {
+        chat_id: chat,
+        ...(caption === undefined ? {} : { caption }),
+        ...(mode === undefined ? {} : { parse_mode: mode }),
+        ...(args.messageThreadId === undefined ? {} : { message_thread_id: args.messageThreadId }),
+        ...(args.showCaptionAboveMedia === undefined ? {} : { show_caption_above_media: args.showCaptionAboveMedia }),
+        ...(args.hasSpoiler === undefined ? {} : { has_spoiler: args.hasSpoiler }),
+        ...(args.disableNotification === undefined ? {} : { disable_notification: args.disableNotification }),
+        ...(args.protectContent === undefined ? {} : { protect_content: args.protectContent }),
+        ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
+      };
+      if (hasPhoto) {
+        return api.sendPhoto({ ...options, photo: args.photo });
+      }
+      const file = await files.uploadPath(args.filePath as string);
+      return {
+        ...await api.sendPhotoFile(file, options),
         fileName: basename(file),
       };
     }

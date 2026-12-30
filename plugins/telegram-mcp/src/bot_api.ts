@@ -1,5 +1,5 @@
 import { openAsBlob } from "node:fs";
-import { basename } from "node:path";
+import { basename, extname } from "node:path";
 import generatedCatalog from "./generated/bot-api-tools.json";
 import { collectPaymentSecrets, resolvePaymentProviderToken } from "./payments";
 
@@ -50,7 +50,7 @@ export class BotApiIdentityError extends BotApiError {
 
 type BotMethod =
   | "getMe" | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
-  | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "getFile";
+  | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "sendPhoto" | "getFile";
 
 export class BotApiHttpError extends BotApiError {
   constructor(readonly method: BotMethod, status: number, readonly retryAfterMs?: number) {
@@ -380,6 +380,88 @@ export class TelegramBotApi {
     };
   }
 
+  #containsSecret(text: string): boolean {
+    for (const secret of this.#secrets) {
+      if (text.includes(secret)) return true;
+    }
+    return false;
+  }
+
+  #parseSendPhotoResult(raw: unknown, chatId: unknown): RecordValue {
+    const result = record(raw);
+    if (!result || !Number.isSafeInteger(result.message_id)) {
+      throw new BotApiError("Telegram sendPhoto returned an invalid message acknowledgement.", undefined, true);
+    }
+    const chat = record(result.chat);
+    const resolvedChatId = typeof chat?.id === "number" || typeof chat?.id === "string" ? chat.id : chatId;
+    if (typeof resolvedChatId === "string" && this.#containsSecret(resolvedChatId)) {
+      throw new BotApiError("Telegram sendPhoto returned an unsafe result.");
+    }
+    let photoFileId: string | undefined;
+    if (Array.isArray(result.photo)) {
+      for (let index = result.photo.length - 1; index >= 0; index -= 1) {
+        const candidate = record(result.photo[index])?.file_id;
+        if (typeof candidate === "string" && candidate.length > 0) {
+          if (this.#containsSecret(candidate)) {
+            throw new BotApiError("Telegram sendPhoto returned an unsafe result.");
+          }
+          photoFileId = candidate;
+          break;
+        }
+      }
+    }
+    return {
+      chatId: resolvedChatId,
+      messageId: result.message_id,
+      ...(Number.isSafeInteger(result.message_thread_id) ? { messageThreadId: result.message_thread_id } : {}),
+      ...(photoFileId === undefined ? {} : { photoFileId }),
+    };
+  }
+
+  #rethrowUnknownDelivery(error: unknown): never {
+    if (error instanceof BotApiError && error.deliveryUnknown) {
+      throw new BotApiError(
+        `${error.message.replace(/\.$/, "")}; delivery is unknown and the request was not retried.`,
+        error.status,
+        true,
+      );
+    }
+    throw error;
+  }
+
+  async sendPhoto(body: RecordValue): Promise<RecordValue> {
+    let raw: unknown;
+    try {
+      raw = await this.#request("sendPhoto", body);
+    } catch (error) {
+      this.#rethrowUnknownDelivery(error);
+    }
+    return this.#parseSendPhotoResult(raw, body.chat_id);
+  }
+
+  async sendPhotoFile(filePath: string, body: RecordValue): Promise<RecordValue> {
+    const form = new FormData();
+    for (const [key, value] of Object.entries(body)) {
+      if (value === undefined) continue;
+      form.set(key, typeof value === "string" ? value : JSON.stringify(value));
+    }
+    const contentType = photoContentType(filePath);
+    let blob: Blob;
+    try {
+      blob = await openAsBlob(filePath, contentType === undefined ? undefined : { type: contentType });
+    } catch {
+      throw new BotApiError("Telegram sendPhoto could not read the attachment.");
+    }
+    form.set("photo", blob, basename(filePath));
+    let raw: unknown;
+    try {
+      raw = await this.#post("sendPhoto", form, undefined, AbortSignal.timeout(TRANSFER_TIMEOUT_MS));
+    } catch (error) {
+      this.#rethrowUnknownDelivery(error);
+    }
+    return this.#parseSendPhotoResult(raw, body.chat_id);
+  }
+
   async getFile(fileId: string): Promise<RecordValue> {
     const result = record(await this.#request("getFile", { file_id: fileId }));
     const filePath = result?.file_path;
@@ -423,6 +505,22 @@ export class TelegramBotApi {
     }
     if (bytes.byteLength > MAX_DOWNLOAD_BYTES) throw new BotApiError("Telegram file download exceeded the 20 MiB limit.");
     return new Uint8Array(bytes);
+  }
+}
+
+function photoContentType(filePath: string): string | undefined {
+  switch (extname(filePath).toLowerCase()) {
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".webp":
+      return "image/webp";
+    case ".gif":
+      return "image/gif";
+    default:
+      return undefined;
   }
 }
 

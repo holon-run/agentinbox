@@ -2,7 +2,7 @@
 
 Generated from `bot-api/reviewed-methods.json` against pinned Bot API `10.5` (`f20247405b88…`).
 
-Total Bot API methods: `194` (`native: 9`, `protected: 6`, `approved: 60`, `deferred: 119`, `unreviewed: 0`).
+Total Bot API methods: `194` (`native: 10`, `protected: 6`, `approved: 59`, `deferred: 119`, `unreviewed: 0`).
 
 Deferred methods are audited and intentionally excluded from `src/generated/bot-api-tools.json`. High-risk fund transfers, credential APIs, admin/moderation mutations, Business delegation, and private-message reads are never opened by method-name prefix and require individual review under the listed condition.
 
