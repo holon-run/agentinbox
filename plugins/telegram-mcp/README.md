@@ -426,7 +426,8 @@ is really its own before transferring: the resolved path must stay inside the te
 root, belong to the current user, and be mode `0700`. A pre-created symlink or a
 foreign directory is refused instead of followed.
 
-Uploads must be regular files inside the directory: nonempty and at most 50 MiB.
+Uploads must be regular files inside the directory: nonempty and at most 50 MiB
+for `send_document` (10 MiB for `send_photo`).
 Downloads create a new file directly inside it, never overwrite an existing file,
 and stop at the Bot API's 20 MiB download limit; `fileName` must be a single path
 component. Download results report the resolved file path; tool errors never

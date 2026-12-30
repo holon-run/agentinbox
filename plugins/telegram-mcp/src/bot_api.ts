@@ -392,25 +392,23 @@ export class TelegramBotApi {
     if (!result || !Number.isSafeInteger(result.message_id)) {
       throw new BotApiError("Telegram sendPhoto returned an invalid message acknowledgement.", undefined, true);
     }
-    const chat = record(result.chat);
-    const resolvedChatId = typeof chat?.id === "number" || typeof chat?.id === "string" ? chat.id : chatId;
-    if (typeof resolvedChatId === "string" && this.#containsSecret(resolvedChatId)) {
+    if (this.#containsSecret(JSON.stringify(result))) {
       throw new BotApiError("Telegram sendPhoto returned an unsafe result.");
     }
+    const chat = record(result.chat);
+    const resolvedChatId = typeof chat?.id === "number" || typeof chat?.id === "string" ? chat.id : chatId;
     let photoFileId: string | undefined;
     if (Array.isArray(result.photo)) {
       for (let index = result.photo.length - 1; index >= 0; index -= 1) {
         const candidate = record(result.photo[index])?.file_id;
         if (typeof candidate === "string" && candidate.length > 0) {
-          if (this.#containsSecret(candidate)) {
-            throw new BotApiError("Telegram sendPhoto returned an unsafe result.");
-          }
           photoFileId = candidate;
           break;
         }
       }
     }
     return {
+      ...result,
       chatId: resolvedChatId,
       messageId: result.message_id,
       ...(Number.isSafeInteger(result.message_thread_id) ? { messageThreadId: result.message_thread_id } : {}),

@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { AttachmentError, InvalidParams } from "./errors";
 
-/** Bot API: a bot may upload files up to 50 MiB and download files up to 20 MiB. */
+/** Bot API: a bot may upload files up to 50 MiB (10 MiB for photos) and download files up to 20 MiB. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const MAX_PHOTO_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 /**
  * Transfers are transient staging, so the plugin-owned default lives in the OS temp
@@ -62,7 +63,7 @@ export class AttachmentStore {
     this.#root = this.#configured ?? defaultAttachmentDir(env);
   }
 
-  async uploadPath(input: string): Promise<string> {
+  async uploadPath(input: string, maxBytes = MAX_UPLOAD_BYTES): Promise<string> {
     const base = await this.#resolveDirectory();
     try {
       // Resolve first, then confine: the input may reach the directory through a symlinked
@@ -71,10 +72,11 @@ export class AttachmentStore {
       const file = await realpath(resolve(base, input));
       if (!isWithin(base, file)) throw new Error();
       const details = await stat(file);
-      if (!details.isFile() || details.size === 0 || details.size > MAX_UPLOAD_BYTES) throw new Error();
+      if (!details.isFile() || details.size === 0 || details.size > maxBytes) throw new Error();
       return file;
     } catch {
-      throw new InvalidParams("File must be a non-empty regular file no larger than 50 MiB inside the attachment directory.");
+      const limitLabel = maxBytes % (1024 * 1024) === 0 ? `${maxBytes / (1024 * 1024)} MiB` : `${maxBytes} bytes`;
+      throw new InvalidParams(`File must be a non-empty regular file no larger than ${limitLabel} inside the attachment directory.`);
     }
   }
 

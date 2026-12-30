@@ -9,7 +9,7 @@ import {
 } from "./bot_api_shapes";
 import { InvalidParams } from "./errors";
 import { isChatId, isPositiveId } from "./events";
-import { isSafeFileName, type AttachmentStore } from "./files";
+import { isSafeFileName, MAX_PHOTO_UPLOAD_BYTES, type AttachmentStore } from "./files";
 
 const ATTACHMENT_DIR_HINT =
   "default: a plugin-owned directory under the OS temp directory, override with TELEGRAM_ATTACHMENT_DIR";
@@ -344,7 +344,7 @@ export async function callTool(name: ToolName, args: RecordValue, api: TelegramB
       if (hasPhoto) {
         return api.sendPhoto({ ...options, photo: args.photo });
       }
-      const file = await files.uploadPath(args.filePath as string);
+      const file = await files.uploadPath(args.filePath as string, MAX_PHOTO_UPLOAD_BYTES);
       return {
         ...await api.sendPhotoFile(file, options),
         fileName: basename(file),

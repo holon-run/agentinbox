@@ -16,7 +16,7 @@ import {
   SUBSCRIPTION_ID_META_KEY,
   type TelegramEventsOptions,
 } from "../src/events";
-import { AttachmentStore, defaultAttachmentDir, MAX_UPLOAD_BYTES } from "../src/files";
+import { AttachmentStore, defaultAttachmentDir, MAX_PHOTO_UPLOAD_BYTES, MAX_UPLOAD_BYTES } from "../src/files";
 import { createServer } from "../src/server";
 import { FairStdioWriter } from "../src/writer";
 import { EventEmitter } from "node:events";
@@ -800,6 +800,13 @@ test("send_photo uploads local PNG and JPEG files via multipart/form-data with a
   });
   assert.equal((pngSent.result as any).isError, undefined);
   assert.deepEqual((pngSent.result as any).structuredContent, {
+    message_id: 101,
+    chat: { id: 9 },
+    message_thread_id: 3,
+    photo: [
+      { file_id: "PHOTO-SMALL-101", width: 90, height: 90 },
+      { file_id: "PHOTO-LARGE-101", width: 800, height: 600 },
+    ],
     chatId: 9,
     messageId: 101,
     messageThreadId: 3,
@@ -835,6 +842,12 @@ test("send_photo uploads local PNG and JPEG files via multipart/form-data with a
   });
   assert.equal((jpegSent.result as any).isError, undefined);
   assert.deepEqual((jpegSent.result as any).structuredContent, {
+    message_id: 102,
+    chat: { id: 9 },
+    photo: [
+      { file_id: "PHOTO-SMALL-102", width: 90, height: 90 },
+      { file_id: "PHOTO-LARGE-102", width: 800, height: 600 },
+    ],
     chatId: 9,
     messageId: 102,
     photoFileId: "PHOTO-LARGE-102",
@@ -867,15 +880,19 @@ test("send_photo supports file_id regression, enforces photo/filePath mutual exc
     });
     return envelope({
       message_id: 201,
-      chat: { id: -100999 },
+      chat: { id: -100999, type: "channel" },
       message_thread_id: 7,
-      photo: [{ file_id: "AgADBQAD-x_9", width: 640, height: 480 }],
+      caption: "Existing photo",
+      photo: [
+        { file_id: "AgADBQAD-small", width: 90, height: 90 },
+        { file_id: "AgADBQAD-x_9", width: 640, height: 480 },
+      ],
     });
   };
 
   const call = setupWithFiles(api, { ...env, TELEGRAM_ATTACHMENT_DIR: root });
 
-  // Existing file_id regression with all options preserved
+  // Existing file_id regression: both legacy Telegram Message fields and normalized fields are readable
   const sent = await call("tools/call", {
     name: "send_photo",
     arguments: {
@@ -892,12 +909,28 @@ test("send_photo supports file_id regression, enforces photo/filePath mutual exc
     },
   });
   assert.equal((sent.result as any).isError, undefined);
-  assert.deepEqual((sent.result as any).structuredContent, {
+  const content = (sent.result as any).structuredContent;
+  assert.deepEqual(content, {
+    message_id: 201,
+    chat: { id: -100999, type: "channel" },
+    message_thread_id: 7,
+    caption: "Existing photo",
+    photo: [
+      { file_id: "AgADBQAD-small", width: 90, height: 90 },
+      { file_id: "AgADBQAD-x_9", width: 640, height: 480 },
+    ],
     chatId: -100999,
     messageId: 201,
     messageThreadId: 7,
     photoFileId: "AgADBQAD-x_9",
   });
+  // Verify both legacy and normalized field access on the same response
+  assert.equal(content.message_id, 201);
+  assert.equal(content.messageId, 201);
+  assert.equal(content.chat.id, -100999);
+  assert.equal(content.chatId, -100999);
+  assert.equal(content.photo[1].file_id, "AgADBQAD-x_9");
+  assert.equal(content.photoFileId, "AgADBQAD-x_9");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, `http://localhost:3415/bot-api/bot${TOKEN}/sendPhoto`);
   assert.equal(requests[0].contentType, "application/json");
@@ -936,6 +969,19 @@ test("send_photo supports file_id regression, enforces photo/filePath mutual exc
     assert.ok(!errorText.includes(root), `${label}: must not leak host path`);
   }
   assert.equal(requests.length, 1);
+
+  // Full secret check also rejects leaked tokens in any Message field for legacy photo (file_id) calls
+  const leakyCall = setupWithFiles(
+    async () => envelope({ message_id: 202, chat: { id: 9 }, caption: `leaked ${TOKEN}` }),
+    { ...env, TELEGRAM_ATTACHMENT_DIR: root },
+  );
+  const leakyRes = await leakyCall("tools/call", {
+    name: "send_photo",
+    arguments: { chatId: 9, photo: "AgADBQAD-x_9" },
+  });
+  assert.equal((leakyRes.result as any).isError, true);
+  assert.match((leakyRes.result as any).content[0].text, /sendPhoto returned an unsafe result/);
+  assert.ok(!(leakyRes.result as any).content[0].text.includes(TOKEN));
 });
 
 test("send_photo enforces attachment directory bounds without leaking local paths or bot token", async (t) => {
@@ -946,9 +992,15 @@ test("send_photo enforces attachment directory bounds without leaking local path
   const outsideFile = join(outer, "secret-outside.png");
   await writeFile(outsideFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   await writeFile(join(root, "empty.png"), Buffer.alloc(0));
-  const oversizedPath = join(root, "oversized.png");
-  await writeFile(oversizedPath, Buffer.alloc(0));
-  await truncate(oversizedPath, MAX_UPLOAD_BYTES + 1);
+  const overPhotoLimitPath = join(root, "oversized-10mib.png");
+  await writeFile(overPhotoLimitPath, Buffer.alloc(0));
+  await truncate(overPhotoLimitPath, MAX_PHOTO_UPLOAD_BYTES + 1);
+  const twelveMiBPath = join(root, "twelve-mib.png");
+  await writeFile(twelveMiBPath, Buffer.alloc(0));
+  await truncate(twelveMiBPath, 12 * 1024 * 1024);
+  const oversizedDocPath = join(root, "oversized-50mib.bin");
+  await writeFile(oversizedDocPath, Buffer.alloc(0));
+  await truncate(oversizedDocPath, MAX_UPLOAD_BYTES + 1);
   await mkdir(join(root, "subdir"));
   let symlinkCreated = false;
   try {
@@ -969,7 +1021,9 @@ test("send_photo enforces attachment directory bounds without leaking local path
     ["absolute outside path", outsideFile],
     ["missing file", "missing.png"],
     ["empty file", "empty.png"],
-    ["oversized >50 MiB file", "oversized.png"],
+    ["oversized >10 MiB photo", "oversized-10mib.png"],
+    ["12 MiB photo rejected before upload", "twelve-mib.png"],
+    ["oversized >50 MiB file", "oversized-50mib.bin"],
     ["directory path", "subdir"],
     ["remote URL in filePath", "https://example.com/preview.png"],
   ];
@@ -981,11 +1035,21 @@ test("send_photo enforces attachment directory bounds without leaking local path
     const rejected = await call("tools/call", { name: "send_photo", arguments: { chatId: 9, filePath } });
     assert.equal((rejected.result as any).isError, true, label);
     const errorText = (rejected.result as any).content[0].text as string;
+    assert.match(errorText, /10 MiB/, `${label}: photo limit should report 10 MiB`);
     assert.ok(!errorText.includes(root), `${label}: must not leak attachment directory (${errorText})`);
     assert.ok(!errorText.includes(outer), `${label}: must not leak parent directory (${errorText})`);
     assert.ok(!errorText.includes("secret-outside.png"), `${label}: must not leak target filename (${errorText})`);
     assert.ok(!errorText.includes(TOKEN), `${label}: must not leak bot token (${errorText})`);
   }
+  assert.equal(networkCalls, 0);
+
+  // Document uploads keep the 50 MiB limit: 12 MiB is allowed for send_document, >50 MiB is still rejected.
+  const store = new AttachmentStore({ ...env, TELEGRAM_ATTACHMENT_DIR: root });
+  assert.equal(await store.uploadPath("twelve-mib.png"), twelveMiBPath);
+  const docOver50 = await call("tools/call", { name: "send_document", arguments: { chatId: 9, filePath: "oversized-50mib.bin" } });
+  assert.equal((docOver50.result as any).isError, true);
+  assert.match((docOver50.result as any).content[0].text, /50 MiB/);
+  assert.ok(!(docOver50.result as any).content[0].text.includes(root));
   assert.equal(networkCalls, 0);
 });
 
@@ -1029,8 +1093,13 @@ test("send_photo reports upload failures without leaking secrets or falling back
       /sendPhoto returned an invalid message acknowledgement/,
     ],
     [
-      "unsafe response echoing token",
+      "unsafe response echoing token in photo file_id",
       async () => envelope({ message_id: 99, chat: { id: 9 }, photo: [{ file_id: `echo-${TOKEN}` }] }),
+      /sendPhoto returned an unsafe result/,
+    ],
+    [
+      "unsafe response echoing token in message caption",
+      async () => envelope({ message_id: 99, chat: { id: 9 }, caption: `secret ${TOKEN}` }),
       /sendPhoto returned an unsafe result/,
     ],
   ];
