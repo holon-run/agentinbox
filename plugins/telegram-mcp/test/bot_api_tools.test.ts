@@ -20,7 +20,7 @@ import { createServer } from "../src/server";
 const pluginRoot = resolve(__dirname, "..");
 const TOKEN = "123456:fake-test-telegram-token";
 const env = { TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_BASE: "http://localhost:3415/bot-api/" };
-const NATIVE_TOOLS = ["send_message", "edit_message", "delete_message", "get_chat", "set_message_reaction", "send_document", "download_file"];
+const NATIVE_TOOLS = ["send_message", "edit_message", "delete_message", "get_chat", "set_message_reaction", "send_document", "send_photo", "download_file"];
 const rpc = (method: string, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 const readJson = (relativePath: string): any => JSON.parse(readFileSync(join(pluginRoot, relativePath), "utf8"));
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -30,7 +30,7 @@ const review = readJson("bot-api/reviewed-methods.json");
 const catalog = readJson("src/generated/bot-api-tools.json");
 const toolByName = new Map<string, GeneratedTool>(catalog.tools.map((tool: GeneratedTool) => [tool.name, tool]));
 const sendPoll = toolByName.get("send_poll")!;
-const sendPhoto = toolByName.get("send_photo")!;
+const sendVideo = toolByName.get("send_video")!;
 
 function generate(snapshotValue: unknown, reviewValue: unknown, dir: string) {
   const paths = {
@@ -58,7 +58,7 @@ const EXPECTED_GENERATED_TOOLS = catalog.tools.map((tool: GeneratedTool) => tool
 test("committed Bot API tools match the pinned snapshot and review record", () => {
   const check = spawnSync(process.execPath, [join(pluginRoot, "scripts/generate-bot-api-tools.mjs"), "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
-  assert.equal(catalog.tools.length, 60);
+  assert.equal(catalog.tools.length, 59);
   assert.deepEqual(catalog.tools.map((tool: GeneratedTool) => tool.method), Object.keys(review.reviewed).sort());
   assert.deepEqual(GENERATED_TOOLS.map((tool) => tool.name), EXPECTED_GENERATED_TOOLS);
 });
@@ -70,10 +70,10 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   const committed = generate(snapshot, review, dir);
   assert.equal(committed.status, 0, committed.stderr);
   assert.equal(committed.catalog, readFileSync(join(pluginRoot, "src/generated/bot-api-tools.json"), "utf8"));
-  assert.equal(committed.inventory.counts.approved, 60);
+  assert.equal(committed.inventory.counts.approved, 59);
   assert.equal(committed.inventory.counts.deferred, 119);
   assert.equal(committed.inventory.counts.protected, 6);
-  assert.equal(committed.inventory.counts.native, 9);
+  assert.equal(committed.inventory.counts.native, 10);
   assert.equal(committed.inventory.counts.unreviewed, 0);
   assert.equal(committed.inventory.status.getUpdates, "protected");
   assert.equal(committed.inventory.status.setWebhook, "protected");
@@ -82,6 +82,7 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   assert.equal(committed.inventory.status.logOut, "protected");
   assert.equal(committed.inventory.status.close, "protected");
   assert.equal(committed.inventory.status.sendMessage, "native");
+  assert.equal(committed.inventory.status.sendPhoto, "native");
   assert.equal(committed.inventory.status.getChatMember, "approved");
   assert.equal(committed.inventory.status.sendInvoice, "approved");
   assert.equal(committed.inventory.status.refundStarPayment, "approved");
@@ -91,16 +92,16 @@ test("generator exposes only reviewed methods and parameters and keeps document 
   assert.equal(committed.inventory.status.deleteMessages, "deferred");
   assert.equal(committed.inventory.deferred.transferBusinessAccountStars.group, "gifts-and-funds");
   assert.ok(committed.inventory.deferred.transferBusinessAccountStars.reviewCondition.length > 0);
-  assert.ok(committed.inventory.omittedParameters.sendPhoto.includes("allow_paid_broadcast"));
+  assert.ok(committed.inventory.omittedParameters.sendVideo.includes("allow_paid_broadcast"));
   assert.ok(committed.inventory.omittedParameters.sendInvoice.includes("allow_paid_broadcast"));
   assert.deepEqual(
     committed.inventory.omittedParameters.sendPoll,
     snapshot.methods.sendPoll.parameters.map((parameter: any) => parameter.name).filter((name: string) => !review.reviewed.sendPoll.parameters.includes(name)),
   );
-  assert.deepEqual(sendPhoto.request.map((field) => field.api), review.reviewed.sendPhoto.parameters);
-  assert.deepEqual(sendPhoto.inputSchema.required, ["chatId", "photo"]);
-  assert.equal(sendPhoto.request.find((field) => field.name === "photo")?.shape, "file_id");
-  assert.doesNotMatch((sendPhoto.inputSchema.properties.photo as any).description, /HTTP URL|multipart/);
+  assert.deepEqual(sendVideo.request.map((field) => field.api), review.reviewed.sendVideo.parameters);
+  assert.deepEqual(sendVideo.inputSchema.required, ["chatId", "video"]);
+  assert.equal(sendVideo.request.find((field) => field.name === "video")?.shape, "file_id");
+  assert.doesNotMatch((sendVideo.inputSchema.properties.video as any).description, /HTTP URL|multipart/);
   const sendInvoice = toolByName.get("send_invoice")!;
   assert.ok(sendInvoice.request.some((field) => field.name === "providerTokenRef" && field.api === "provider_token" && field.shape === "provider_token_ref"));
   assert.equal("providerToken" in sendInvoice.inputSchema.properties, false);
@@ -133,7 +134,7 @@ test("generator exposes only reviewed methods and parameters and keeps document 
     (copy) => { copy.reviewed.sendPoll.parameters = copy.reviewed.sendPoll.parameters.filter((name: string) => name !== "question"); },
     /omits required parameter "question"/,
   );
-  reject((copy) => { copy.reviewed.sendPhoto.parameters = []; }, /Type override for sendPhoto\.photo names a parameter that is not exposed/);
+  reject((copy) => { copy.reviewed.sendVideo.parameters = []; }, /Type override for sendVideo\.video names a parameter that is not exposed/);
   reject((copy) => { copy.reviewed.sendPoll.parameters.push("chatid"); }, /has no parameter "chatid"/);
   reject((copy) => { copy.reviewed.sendPoll.types = { options: "String" }; }, /Unsupported type override "String"/);
   reject((copy) => { copy.reviewed.sendPoll.types = { question: "ProviderTokenRef" }; }, /cannot be applied to parameter "question"/);
@@ -235,8 +236,8 @@ test("generated requests map reviewed arguments to Bot API parameters and reject
     is_anonymous: false,
     country_codes: ["US"],
   });
-  assert.deepEqual(buildGeneratedRequest(sendPhoto, { chatId: "@channel", photo: "AgADBQAD" }), { chat_id: "@channel", photo: "AgADBQAD" });
-  assert.deepEqual(buildGeneratedRequest(sendPhoto, { chatId: 5, photo: "abc" }), { chat_id: 5, photo: "abc" });
+  assert.deepEqual(buildGeneratedRequest(sendVideo, { chatId: "@channel", video: "AgADBQAD" }), { chat_id: "@channel", video: "AgADBQAD" });
+  assert.deepEqual(buildGeneratedRequest(sendVideo, { chatId: 5, video: "abc" }), { chat_id: 5, video: "abc" });
 
   const rejects = (tool: GeneratedTool, args: RecordValue, expected: RegExp) => {
     assert.throws(() => buildGeneratedRequest(tool, args), (error: unknown) => error instanceof InvalidParams && expected.test(error.message));
@@ -253,14 +254,14 @@ test("generated requests map reviewed arguments to Bot API parameters and reject
   rejects(sendPoll, { chatId: 1, question: "?", options: [{ text: "A" }, { textParseMode: "HTML" }] }, /send_poll\.options\[1\] requires text\./);
   rejects(sendPoll, { ...poll, correctOptionIds: ["0"] }, /Invalid send_poll\.correctOptionIds\[0\]\./);
   rejects(sendPoll, { ...poll, openPeriod: 5.5 }, /Invalid send_poll\.openPeriod\./);
-  rejects(sendPhoto, { chatId: 5, photo: "https://example.com/a.png" }, /Invalid send_photo\.photo\./);
-  rejects(sendPhoto, { chatId: 5, photo: "" }, /Invalid send_photo\.photo\./);
+  rejects(sendVideo, { chatId: 5, video: "https://example.com/a.mp4" }, /Invalid send_video\.video\./);
+  rejects(sendVideo, { chatId: 5, video: "" }, /Invalid send_video\.video\./);
   // A file_id is opaque base64url text: never an upload handle, a URL, or padded input.
-  for (const photo of ["attach://photo", " ", " https://example.com/a.png", "a".repeat(513)]) {
-    rejects(sendPhoto, { chatId: 5, photo }, /Invalid send_photo\.photo\./);
+  for (const video of ["attach://video", " ", " https://example.com/a.mp4", "a".repeat(513)]) {
+    rejects(sendVideo, { chatId: 5, video }, /Invalid send_video\.video\./);
   }
-  assert.deepEqual(buildGeneratedRequest(sendPhoto, { chatId: 5, photo: "AgADBQAD-x_9" }), { chat_id: 5, photo: "AgADBQAD-x_9" });
-  rejects(sendPhoto, { chatId: 5 }, /send_photo requires photo\./);
+  assert.deepEqual(buildGeneratedRequest(sendVideo, { chatId: 5, video: "AgADBQAD-x_9" }), { chat_id: 5, video: "AgADBQAD-x_9" });
+  rejects(sendVideo, { chatId: 5 }, /send_video requires video\./);
 });
 
 test("generated tools reject upload handles, URLs, and padded file IDs before any request is sent", async () => {
@@ -269,10 +270,10 @@ test("generated tools reject upload handles, URLs, and padded file IDs before an
     calls.push(String(url));
     return Response.json({ ok: true, result: { message_id: 1 } });
   });
-  for (const photo of ["attach://photo", " ", " https://example.com/a.png"]) {
+  for (const video of ["attach://video", " ", " https://example.com/a.mp4"]) {
     await assert.rejects(
-      callGeneratedTool(sendPhoto, { chatId: 1, photo }, api),
-      (error: unknown) => error instanceof InvalidParams && /Invalid send_photo\.photo\./.test(error.message),
+      callGeneratedTool(sendVideo, { chatId: 1, video }, api),
+      (error: unknown) => error instanceof InvalidParams && /Invalid send_video\.video\./.test(error.message),
     );
   }
   assert.deepEqual(calls, []);
@@ -288,9 +289,9 @@ test("a generated write whose response body fails after HTTP 200 reports unknown
     }), { status: 200 });
   });
   await assert.rejects(
-    callGeneratedTool(sendPhoto, { chatId: 1, photo: "abc" }, api),
+    callGeneratedTool(sendVideo, { chatId: 1, video: "abc" }, api),
     (error: unknown) => error instanceof BotApiError
-      && /sendPhoto response body could not be read; delivery is unknown and the request was not retried\./.test(error.message),
+      && /sendVideo response body could not be read; delivery is unknown and the request was not retried\./.test(error.message),
   );
   assert.equal(attempts, 1);
 });
@@ -300,19 +301,19 @@ test("callGenerated distinguishes an unreadable body from invalid JSON and rejec
     pull(controller) { controller.error(new TypeError("terminated")); },
   }), { status: 200 }));
   await assert.rejects(
-    unreadable.callGenerated("sendPhoto", {}),
-    (error: unknown) => error instanceof BotApiTransportError && /sendPhoto response body could not be read\./.test(error.message),
+    unreadable.callGenerated("sendVideo", {}),
+    (error: unknown) => error instanceof BotApiTransportError && /sendVideo response body could not be read\./.test(error.message),
   );
 
   const garbage = new TelegramBotApi(env, async () => new Response("not json", { status: 200 }));
-  const parseError = await garbage.callGenerated("sendPhoto", {}).then(() => undefined, (error: unknown) => error);
+  const parseError = await garbage.callGenerated("sendVideo", {}).then(() => undefined, (error: unknown) => error);
   assert.ok(parseError instanceof BotApiError && !(parseError instanceof BotApiTransportError));
-  assert.match(parseError.message, /sendPhoto returned invalid JSON\./);
+  assert.match(parseError.message, /sendVideo returned invalid JSON\./);
   assert.equal(parseError.deliveryUnknown, true);
 
   for (const body of [{ ok: true }, { ok: true, result: null }]) {
     const empty = new TelegramBotApi(env, async () => Response.json(body));
-    await assert.rejects(empty.callGenerated("sendPhoto", {}), /sendPhoto returned a success response without a result\./);
+    await assert.rejects(empty.callGenerated("sendVideo", {}), /sendVideo returned a success response without a result\./);
   }
 });
 
@@ -325,17 +326,18 @@ test("callGenerated refuses unreviewed methods, sends one request, and drops res
   const api = new TelegramBotApi(env, transport);
   await assert.rejects(api.callGenerated("getChatMemberCount", {}), /getChatMemberCount is not an available Bot API method\./);
   await assert.rejects(api.callGenerated("deleteWebhook", {}), /deleteWebhook is not an available Bot API method\./);
+  await assert.rejects(api.callGenerated("sendPhoto", {}), /sendPhoto is not an available Bot API method\./);
   assert.equal(calls.length, 0);
-  assert.deepEqual(await api.callGenerated("sendPhoto", { chat_id: 5, photo: "abc" }), { message_id: 7, chat: { id: 5 } });
+  assert.deepEqual(await api.callGenerated("sendVideo", { chat_id: 5, video: "abc" }), { message_id: 7, chat: { id: 5 } });
   assert.equal(calls.length, 1);
-  assert.ok(calls[0].url.endsWith("/sendPhoto"));
-  assert.deepEqual(calls[0].body, { chat_id: 5, photo: "abc" });
+  assert.ok(calls[0].url.endsWith("/sendVideo"));
+  assert.deepEqual(calls[0].body, { chat_id: 5, video: "abc" });
   assert.deepEqual(
-    await new TelegramBotApi(env, async () => Response.json({ ok: true, result: true })).callGenerated("sendPhoto", {}),
+    await new TelegramBotApi(env, async () => Response.json({ ok: true, result: true })).callGenerated("sendVideo", {}),
     { result: true },
   );
   const leaky = new TelegramBotApi(env, async () => Response.json({ ok: true, result: { text: `token ${TOKEN}` } }));
-  await assert.rejects(leaky.callGenerated("sendPhoto", {}), /sendPhoto returned an unsafe result\./);
+  await assert.rejects(leaky.callGenerated("sendVideo", {}), /sendVideo returned an unsafe result\./);
   assert.throws(
     () => new TelegramBotApi(env, fetch, { requestTimeoutMs: 0 }),
     /Telegram request timeout is invalid\./,
@@ -351,8 +353,8 @@ test("a generated write that times out reports unknown delivery and is not retri
     });
   }, { requestTimeoutMs: 30 });
   await assert.rejects(
-    callGeneratedTool(sendPhoto, { chatId: 1, photo: "abc" }, api),
-    (error: unknown) => error instanceof BotApiError && /sendPhoto transport failed; delivery is unknown and the request was not retried\./.test(error.message),
+    callGeneratedTool(sendVideo, { chatId: 1, video: "abc" }, api),
+    (error: unknown) => error instanceof BotApiError && /sendVideo transport failed; delivery is unknown and the request was not retried\./.test(error.message),
   );
   assert.equal(attempts, 1);
 });

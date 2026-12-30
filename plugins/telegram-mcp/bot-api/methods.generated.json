@@ -6,9 +6,9 @@
     "url": "https://core.telegram.org/bots/api"
   },
   "counts": {
-    "approved": 60,
+    "approved": 59,
     "deferred": 119,
-    "native": 9,
+    "native": 10,
     "protected": 6,
     "unreviewed": 0
   },
@@ -148,7 +148,7 @@
     "sendMessage": "native",
     "sendMessageDraft": "deferred",
     "sendPaidMedia": "approved",
-    "sendPhoto": "approved",
+    "sendPhoto": "native",
     "sendPoll": "approved",
     "sendRichMessage": "deferred",
     "sendRichMessageDraft": "deferred",
@@ -341,16 +341,6 @@
       "direct_messages_topic_id",
       "caption_entities",
       "allow_paid_broadcast",
-      "suggested_post_parameters",
-      "reply_parameters"
-    ],
-    "sendPhoto": [
-      "business_connection_id",
-      "direct_messages_topic_id",
-      "ephemeral_message_parameters",
-      "caption_entities",
-      "allow_paid_broadcast",
-      "message_effect_id",
       "suggested_post_parameters",
       "reply_parameters"
     ],

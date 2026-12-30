@@ -26,7 +26,7 @@ see [File transfers](#file-transfers).
 | `TELEGRAM_BOT_TOKEN` | Required for `events/stream` and tools. Identifies one Bot per plugin instance. |
 | `TELEGRAM_API_BASE` | Optional trusted Bot API base URL (default `https://api.telegram.org`). |
 | `TELEGRAM_ALLOWED_UPDATES` | Optional installation-level upstream `allowed_updates` scope (JSON array or comma-separated Telegram update types; default `[]`, which forwards `allowed_updates: []` for Telegram's default update set—excluding opt-in types like `chat_member`, `message_reaction`, and `message_reaction_count` unless explicitly listed). Fixed per instance; subscriptions can only narrow to a subset. |
-| `TELEGRAM_ATTACHMENT_DIR` | Optional existing absolute host-controlled directory for `send_document` and `download_file`. |
+| `TELEGRAM_ATTACHMENT_DIR` | Optional existing absolute host-controlled directory for `send_photo`, `send_document`, and `download_file`. |
 | `TELEGRAM_LONG_POLL_TIMEOUT_SECS` | Optional `getUpdates` long-poll `timeout` in seconds (default `25`, range `0`–`50`). |
 | `TELEGRAM_GET_UPDATES_LIMIT` | Optional `getUpdates` batch limit (default `100`, range `1`–`100`). |
 | `TELEGRAM_LIVE_BUFFER_CAPACITY` | Optional in-process ring buffer size for same-epoch catch-up (default `512`, range `1`–`10000`). |
@@ -182,6 +182,7 @@ Every tool calls the Bot API with the installed bot. Use the event's
 | `get_chat` | `chatId` as a numeric ID or `@username`. Returns the chat type, title, username, description, forum flag, and member count when Telegram provides them. |
 | `set_message_reaction` | `chatId`, `messageId`, optional `emoji` and `isBig`. Omitting `emoji` clears the bot's reactions; the Bot API allows non-premium bots one reaction per message. |
 | `send_document` | `chatId`, `filePath`, optional `caption`, `replyToMessageId`, `messageThreadId`, `parseMode`, `disableNotification`, and `replyMarkup`. Uploads a local file as a multipart document. |
+| `send_photo` | `chatId`, and exactly one of `photo` (an existing Telegram `file_id`; remote URLs are rejected) or `filePath` (a local PNG/JPEG file inside the attachment directory, uploaded via `multipart/form-data`), plus optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, `protectContent`, and `replyMarkup`. |
 | `download_file` | `fileId`, optional `fileName`. Resolves `getFile` and saves the bytes into the attachment directory. Returns the absolute path, size, and file ID. |
 
 The reply fails rather than falling back to a new message if Telegram cannot
@@ -224,14 +225,13 @@ and `close` are never generated or callable).
 | `get_star_transactions` | read | Lists the bot's Telegram Star transactions in chronological order with optional `offset` (`>= 0`) and `limit` (`1`–`100`) for ledger reconciliation. |
 | `refund_star_payment` | write | Refunds a settled Telegram Stars payment by `userId` and `telegramPaymentChargeId`. Sent once; never auto-retried on ambiguous failure. |
 | `edit_user_star_subscription` | write | Cancels (`isCanceled: true`) or re-enables (`isCanceled: false`) renewal of a user's Telegram Stars subscription by `userId` and `telegramPaymentChargeId`. |
-| `send_photo` | write | `chatId`, `photo` as the `file_id` of a photo already on Telegram's servers (uploads and URLs are rejected), optional `caption`, `parseMode`, `messageThreadId`, `showCaptionAboveMedia`, `hasSpoiler`, `disableNotification`, `protectContent`, and `replyMarkup`. |
 | `send_poll` | write | `chatId`, `question`, and `options` (1-12 items, each with `text`), optional `type` (`quiz` or `regular`), `isAnonymous`, `allowsMultipleAnswers`, `correctOptionIds`, `explanation`, `openPeriod`, `closeDate`, `isClosed`, `countryCodes`, `messageThreadId`, `disableNotification`, `protectContent`, and `replyMarkup`. |
 
 #### Additional Reviewed Bot API 10.5 Tool Groups (Open by Default)
 
 All 194 methods in the pinned Bot API 10.5 snapshot are audited in
 `bot-api/reviewed-methods.json` and recorded in `bot-api/methods.generated.json`
-(`9` native, `6` protected, `60` reviewed generated, `119` explicitly deferred,
+(`10` native, `6` protected, `59` reviewed generated, `119` explicitly deferred,
 `0` unreviewed; see the complete item-by-item table in
 [bot-api/deferred-methods.md](./bot-api/deferred-methods.md)):
 
@@ -426,12 +426,13 @@ is really its own before transferring: the resolved path must stay inside the te
 root, belong to the current user, and be mode `0700`. A pre-created symlink or a
 foreign directory is refused instead of followed.
 
-Uploads must be regular files inside the directory: nonempty and at most 50 MiB.
+Uploads must be regular files inside the directory: nonempty and at most 50 MiB
+for `send_document` (10 MiB for `send_photo`).
 Downloads create a new file directly inside it, never overwrite an existing file,
 and stop at the Bot API's 20 MiB download limit; `fileName` must be a single path
-component. Tool errors and download results report the resolved directory path.
-The plugin rejects host paths outside this directory and never reports the bot
-token in an error.
+component. Download results report the resolved file path; tool errors never
+expose local host paths or the bot token. The plugin rejects host paths outside
+this directory.
 
 ## Verification
 

@@ -10,6 +10,7 @@
     "getChatMemberCount": "get_chat",
     "setMessageReaction": "set_message_reaction",
     "sendDocument": "send_document",
+    "sendPhoto": "send_photo",
     "getFile": "download_file"
   },
   "reviewed": {
@@ -547,25 +548,6 @@
       ],
       "types": {
         "media": "InputPaidMediaList",
-        "reply_markup": "ReplyMarkup"
-      }
-    },
-    "sendPhoto": {
-      "kind": "write",
-      "parameters": [
-        "chat_id",
-        "message_thread_id",
-        "photo",
-        "caption",
-        "parse_mode",
-        "show_caption_above_media",
-        "has_spoiler",
-        "disable_notification",
-        "protect_content",
-        "reply_markup"
-      ],
-      "types": {
-        "photo": "FileId",
         "reply_markup": "ReplyMarkup"
       }
     },
