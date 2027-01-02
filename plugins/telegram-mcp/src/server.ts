@@ -32,6 +32,7 @@ import {
   type TelegramEventsOptions,
 } from "./events";
 import { AttachmentStore } from "./files";
+import { parsePreCheckoutOrderSourceConfig } from "./pre_checkout";
 import { callTool, TOOL_BY_NAME, TOOLS } from "./tools";
 import {
   DirectFrameDispatcher,
@@ -420,6 +421,7 @@ export function createServer(
             const botApi = api();
             const installAllowedUpdates = parseEnvAllowedUpdates(botApi.env);
             assertAllowedUpdatesWithinScope(parsed.allowedUpdates, installAllowedUpdates);
+            parsePreCheckoutOrderSourceConfig(botApi.env);
             const identity = await ensureVerifiedIdentity(botApi);
             if (opening.cancelled || streamsClosed || serverClosed || !dispatcher.isHealthy()) {
               return null;
@@ -461,9 +463,18 @@ export function createServer(
           try {
             const args = params.arguments === undefined ? {} : record(params.arguments);
             if (!args) throw new InvalidParams("Telegram tool requires arguments.");
+            const botApi = api();
+            if (name === "answer_pre_checkout_query") {
+              const orderSourceConfig = parsePreCheckoutOrderSourceConfig(botApi.env);
+              if (orderSourceConfig !== null) {
+                throw new BotApiError(
+                  "Manual answer_pre_checkout_query is disabled because automatic pre-checkout answering is configured for this bot instance.",
+                );
+              }
+            }
             const result = native
-              ? await callTool(native.name, args, api(), filesFactory())
-              : await callGeneratedTool(generated!, args, api());
+              ? await callTool(native.name, args, botApi, filesFactory())
+              : await callGeneratedTool(generated!, args, botApi);
             return ok({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
           } catch (error) {
             return ok({ isError: true, content: [{ type: "text", text: errorText(error) }] });
@@ -490,6 +501,7 @@ export function createServer(
   return {
     handle,
     diagnostics: () => events?.diagnostics() ?? null,
+    waitForPreCheckoutIdle: () => events?.waitForPreCheckoutIdle() ?? Promise.resolve(),
     closeStreams,
     close: () => {
       if (serverClosed) return;

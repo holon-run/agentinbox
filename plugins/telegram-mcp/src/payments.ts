@@ -50,6 +50,10 @@ export function collectPaymentSecrets(env: NodeJS.ProcessEnv): string[] {
   if (isValidSecretToken(single)) {
     secrets.add(single);
   }
+  const orderSourceToken = env.TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_TOKEN;
+  if (isValidSecretToken(orderSourceToken)) {
+    secrets.add(orderSourceToken);
+  }
   const rawMap = env.TELEGRAM_PAYMENT_PROVIDER_TOKENS;
   if (rawMap !== undefined) {
     try {
@@ -340,8 +344,10 @@ export interface ExpectedPaymentOrder {
   currency: string;
   /** Expected total amount in smallest currency units (excluding flexible shipping add-ons). */
   amount: number;
-  /** Expected Telegram payer user_id; when set, mismatched payers are rejected. */
+  /** Expected Telegram payer user_id; when set (or required), mismatched payers are rejected. */
   expectedUserId?: number;
+  /** Order expiration timestamp in wall-clock epoch ms; when set (or required), expired orders are rejected. */
+  expiresAtMs?: number;
   /** Allowed flexible shipping option price deltas by shipping_option_id. */
   shippingOptionAmounts?: Readonly<Record<string, number>>;
 }
@@ -352,6 +358,43 @@ export interface PreCheckoutDecision {
   errorMessage?: string;
 }
 
+export type PreCheckoutEvaluationReasonCode =
+  | "approved"
+  | "invalid_query"
+  | "order_not_found"
+  | "order_not_pending"
+  | "order_expired"
+  | "payer_mismatch"
+  | "currency_mismatch"
+  | "amount_mismatch"
+  | "shipping_option_invalid"
+  | "shipping_option_unexpected"
+  | "binding_mismatch"
+  | "invalid_order_response"
+  | "order_source_http_error"
+  | "order_source_error"
+  | "lookup_timeout";
+
+export interface PreCheckoutEvaluationResult {
+  decision: PreCheckoutDecision;
+  reasonCode: PreCheckoutEvaluationReasonCode;
+  /** Validated order expiration timestamp (epoch ms) when present on the resolved order. */
+  orderExpiresAtMs?: number;
+}
+
+/**
+ * Classified lookup failure thrown by an order-source adapter so `evaluatePreCheckoutQueryDetailed`
+ * preserves an accurate internal reason code while returning only fixed user-facing copy.
+ */
+export class OrderLookupFailureError extends Error {
+  constructor(
+    readonly reasonCode: PreCheckoutEvaluationReasonCode,
+    message = "Order verification failed.",
+  ) {
+    super(message);
+  }
+}
+
 export interface EvaluatePreCheckoutOptions {
   /** Timestamp when the pre_checkout_query update was observed (ms). */
   observedAtMs?: number;
@@ -359,8 +402,244 @@ export interface EvaluatePreCheckoutOptions {
   nowMs?: number;
   /** Clock function (ms) evaluated before lookup and again before approval; overrides `nowMs`. */
   now?: () => number;
+  /** Wall-clock function (ms) used to evaluate `order.expiresAtMs`; defaults to `now`/`nowMs`/`Date.now`. */
+  wallNow?: () => number;
   /** Max elapsed time before rejecting as timed out; defaults to 8000ms inside Telegram's 10s limit. */
   deadlineMs?: number;
+  /** Require `order.expectedUserId` to be present and bound to the payer. */
+  requireExpectedUserId?: boolean;
+  /** Require `order.expiresAtMs` to be present and unexpired before approving. */
+  requireExpiresAtMs?: boolean;
+  /** Optional timer scheduler for deterministic clock testing; defaults to `setTimeout`. */
+  scheduleTimeout?: (fn: () => void, ms: number) => unknown;
+  /** Optional timer clearer for deterministic clock testing; defaults to `clearTimeout`. */
+  clearScheduledTimeout?: (handle: unknown) => void;
+}
+
+const VALID_ORDER_STATUSES = new Set<string>(["pending", "paid", "canceled", "expired"]);
+
+export const PRE_CHECKOUT_ERROR_MESSAGES = {
+  timeout: "Checkout verification timed out. Please retry your payment.",
+  incompleteQuery: "Incomplete checkout details.",
+  verificationFailed: "Order verification failed. Please retry your payment.",
+  notFound: "Order was not found.",
+  notPending: "Order is no longer available for payment.",
+  expired: "Order has expired.",
+  payerMismatch: "This invoice belongs to another user.",
+  currencyMismatch: "Payment currency does not match the order.",
+  invalidShippingOption: "Selected shipping option is not valid for this order.",
+  unexpectedShippingOption: "Unexpected shipping option for this order.",
+  amountMismatch: "Payment amount does not match the order.",
+} as const;
+
+/**
+ * Deterministic, LLM-free pre-checkout verifier returning both the Telegram decision and a closed
+ * internal reason code. Enforces safe integer math, optional/required payer and expiry bindings,
+ * lookup timeout bounding, and pre-approval deadline re-checks.
+ */
+export async function evaluatePreCheckoutQueryDetailed(
+  rawQuery: unknown,
+  lookupOrder: (
+    invoicePayload: string,
+    signal?: AbortSignal,
+  ) => ExpectedPaymentOrder | undefined | Promise<ExpectedPaymentOrder | undefined>,
+  options: EvaluatePreCheckoutOptions = {},
+): Promise<PreCheckoutEvaluationResult | null> {
+  const query = record(rawQuery);
+  const queryId = typeof query?.id === "string" && query.id.trim().length > 0 ? query.id : undefined;
+  if (!query || !queryId) return null;
+
+  const reject = (
+    reasonCode: PreCheckoutEvaluationReasonCode,
+    errorMessage: string,
+  ): PreCheckoutEvaluationResult => ({
+    decision: {
+      preCheckoutQueryId: queryId,
+      ok: false,
+      errorMessage,
+    },
+    reasonCode,
+  });
+
+  const clock = options.now ?? (options.nowMs !== undefined ? () => options.nowMs! : Date.now);
+  const wallClock = options.wallNow ?? clock;
+  const scheduleTimeout = options.scheduleTimeout ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearScheduledTimeout =
+    options.clearScheduledTimeout ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const deadlineMs = options.deadlineMs ?? DEFAULT_PRE_CHECKOUT_DEADLINE_MS;
+  const startedAtMs = clock();
+  if (
+    !Number.isFinite(deadlineMs) ||
+    deadlineMs <= 0 ||
+    !Number.isFinite(startedAtMs) ||
+    (options.observedAtMs !== undefined && !Number.isFinite(options.observedAtMs))
+  ) {
+    return reject("lookup_timeout", PRE_CHECKOUT_ERROR_MESSAGES.timeout);
+  }
+  const deadlineAtMs = (options.observedAtMs ?? startedAtMs) + deadlineMs;
+  if (startedAtMs >= deadlineAtMs) {
+    return reject("lookup_timeout", PRE_CHECKOUT_ERROR_MESSAGES.timeout);
+  }
+
+  const from = record(query.from);
+  const payerId = typeof from?.id === "number" && Number.isSafeInteger(from.id) && from.id > 0
+    ? from.id
+    : undefined;
+  const currency = typeof query.currency === "string" && query.currency.length > 0 ? query.currency : undefined;
+  const totalAmount =
+    typeof query.total_amount === "number" && Number.isSafeInteger(query.total_amount) && query.total_amount > 0
+      ? query.total_amount
+      : undefined;
+  const invoicePayload = typeof query.invoice_payload === "string" && query.invoice_payload.length > 0
+    ? query.invoice_payload
+    : undefined;
+  if (
+    query.shipping_option_id !== undefined &&
+    (typeof query.shipping_option_id !== "string" || query.shipping_option_id.length === 0)
+  ) {
+    return reject("invalid_query", PRE_CHECKOUT_ERROR_MESSAGES.incompleteQuery);
+  }
+  const shippingOptionId = typeof query.shipping_option_id === "string" ? query.shipping_option_id : undefined;
+
+  if (payerId === undefined || !currency || totalAmount === undefined || !invoicePayload) {
+    return reject("invalid_query", PRE_CHECKOUT_ERROR_MESSAGES.incompleteQuery);
+  }
+
+  const remainingMs = deadlineAtMs - clock();
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return reject("lookup_timeout", PRE_CHECKOUT_ERROR_MESSAGES.timeout);
+  }
+
+  const controller = new AbortController();
+  const lookupPromise = Promise.resolve().then(() => lookupOrder(invoicePayload, controller.signal));
+  // Prevent unhandled rejections if lookupOrder settles after the timeout wins the race.
+  lookupPromise.catch(() => undefined);
+
+  let timer: unknown;
+  let lookupResult:
+    | { status: "resolved"; order: ExpectedPaymentOrder | undefined }
+    | { status: "timeout" }
+    | { status: "error"; error: unknown };
+  try {
+    lookupResult = await Promise.race([
+      lookupPromise.then(
+        (order) => ({ status: "resolved" as const, order }),
+        (error) => ({ status: "error" as const, error }),
+      ),
+      new Promise<{ status: "timeout" }>((resolve) => {
+        timer = scheduleTimeout(() => {
+          controller.abort();
+          resolve({ status: "timeout" });
+        }, Math.max(1, Math.ceil(remainingMs)));
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearScheduledTimeout(timer);
+  }
+
+  if (lookupResult.status === "timeout") {
+    return reject("lookup_timeout", PRE_CHECKOUT_ERROR_MESSAGES.timeout);
+  }
+  if (lookupResult.status === "error") {
+    if (lookupResult.error instanceof OrderLookupFailureError) {
+      if (lookupResult.error.reasonCode === "order_not_found") {
+        return reject("order_not_found", PRE_CHECKOUT_ERROR_MESSAGES.notFound);
+      }
+      if (lookupResult.error.reasonCode === "lookup_timeout") {
+        return reject("lookup_timeout", PRE_CHECKOUT_ERROR_MESSAGES.timeout);
+      }
+      return reject(lookupResult.error.reasonCode, PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+    }
+    return reject("order_source_error", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+  }
+
+  const order = lookupResult.order;
+  if (!order) {
+    return reject("order_not_found", PRE_CHECKOUT_ERROR_MESSAGES.notFound);
+  }
+  if (typeof order.status !== "string" || !VALID_ORDER_STATUSES.has(order.status)) {
+    return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+  }
+  if (order.status !== "pending") {
+    return reject("order_not_pending", PRE_CHECKOUT_ERROR_MESSAGES.notPending);
+  }
+  if (options.requireExpectedUserId && order.expectedUserId === undefined) {
+    return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+  }
+  if (order.expectedUserId !== undefined) {
+    if (typeof order.expectedUserId !== "number" || !Number.isSafeInteger(order.expectedUserId) || order.expectedUserId <= 0) {
+      return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+    }
+    if (order.expectedUserId !== payerId) {
+      return reject("payer_mismatch", PRE_CHECKOUT_ERROR_MESSAGES.payerMismatch);
+    }
+  }
+  if (typeof order.currency !== "string" || !ISO_CURRENCY_PATTERN.test(order.currency)) {
+    return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+  }
+  if (order.currency !== currency) {
+    return reject("currency_mismatch", PRE_CHECKOUT_ERROR_MESSAGES.currencyMismatch);
+  }
+  if (typeof order.amount !== "number" || !Number.isSafeInteger(order.amount) || order.amount <= 0) {
+    return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+  }
+
+  let expectedTotal = order.amount;
+  if (order.shippingOptionAmounts !== undefined) {
+    const shippingMap = record(order.shippingOptionAmounts);
+    if (!shippingMap) {
+      return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+    }
+    for (const [key, delta] of Object.entries(shippingMap)) {
+      if (key.length === 0 || typeof delta !== "number" || !Number.isSafeInteger(delta) || delta < 0) {
+        return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+      }
+    }
+    if (!shippingOptionId || !Object.hasOwn(shippingMap, shippingOptionId)) {
+      return reject("shipping_option_invalid", PRE_CHECKOUT_ERROR_MESSAGES.invalidShippingOption);
+    }
+    const shippingDelta = shippingMap[shippingOptionId] as number;
+    if (shippingDelta > Number.MAX_SAFE_INTEGER - order.amount) {
+      return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+    }
+    expectedTotal = order.amount + shippingDelta;
+    if (!Number.isSafeInteger(expectedTotal) || expectedTotal <= 0) {
+      return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+    }
+  } else if (shippingOptionId !== undefined) {
+    return reject("shipping_option_unexpected", PRE_CHECKOUT_ERROR_MESSAGES.unexpectedShippingOption);
+  }
+
+  if (totalAmount !== expectedTotal) {
+    return reject("amount_mismatch", PRE_CHECKOUT_ERROR_MESSAGES.amountMismatch);
+  }
+
+  let validatedExpiresAtMs: number | undefined;
+  if (options.requireExpiresAtMs && order.expiresAtMs === undefined) {
+    return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+  }
+  if (order.expiresAtMs !== undefined) {
+    if (typeof order.expiresAtMs !== "number" || !Number.isSafeInteger(order.expiresAtMs) || order.expiresAtMs <= 0) {
+      return reject("invalid_order_response", PRE_CHECKOUT_ERROR_MESSAGES.verificationFailed);
+    }
+    validatedExpiresAtMs = order.expiresAtMs;
+    const currentWallMs = wallClock();
+    if (!Number.isFinite(currentWallMs) || currentWallMs >= validatedExpiresAtMs) {
+      return reject("order_expired", PRE_CHECKOUT_ERROR_MESSAGES.expired);
+    }
+  }
+
+  // Re-check remaining budget immediately before approving so a late lookup never returns ok: true.
+  const finishedAtMs = clock();
+  if (!Number.isFinite(finishedAtMs) || finishedAtMs >= deadlineAtMs) {
+    return reject("lookup_timeout", PRE_CHECKOUT_ERROR_MESSAGES.timeout);
+  }
+
+  return {
+    decision: { preCheckoutQueryId: queryId, ok: true },
+    reasonCode: "approved",
+    ...(validatedExpiresAtMs === undefined ? {} : { orderExpiresAtMs: validatedExpiresAtMs }),
+  };
 }
 
 /**
@@ -377,119 +656,6 @@ export async function evaluatePreCheckoutQuery(
   ) => ExpectedPaymentOrder | undefined | Promise<ExpectedPaymentOrder | undefined>,
   options: EvaluatePreCheckoutOptions = {},
 ): Promise<PreCheckoutDecision | null> {
-  const query = record(rawQuery);
-  const queryId = typeof query?.id === "string" && query.id.trim().length > 0 ? query.id : undefined;
-  if (!query || !queryId) return null;
-
-  const reject = (errorMessage: string): PreCheckoutDecision => ({
-    preCheckoutQueryId: queryId,
-    ok: false,
-    errorMessage,
-  });
-
-  const clock = options.now ?? (options.nowMs !== undefined ? () => options.nowMs! : Date.now);
-  const deadlineMs = options.deadlineMs ?? DEFAULT_PRE_CHECKOUT_DEADLINE_MS;
-  const startedAtMs = clock();
-  if (
-    !Number.isFinite(deadlineMs) ||
-    deadlineMs <= 0 ||
-    !Number.isFinite(startedAtMs) ||
-    (options.observedAtMs !== undefined && !Number.isFinite(options.observedAtMs))
-  ) {
-    return reject("Checkout verification timed out. Please retry your payment.");
-  }
-  const deadlineAtMs = (options.observedAtMs ?? startedAtMs) + deadlineMs;
-  if (startedAtMs >= deadlineAtMs) {
-    return reject("Checkout verification timed out. Please retry your payment.");
-  }
-
-  const from = record(query.from);
-  const payerId = typeof from?.id === "number" && Number.isSafeInteger(from.id) ? from.id : undefined;
-  const currency = typeof query.currency === "string" ? query.currency : undefined;
-  const totalAmount = typeof query.total_amount === "number" && Number.isSafeInteger(query.total_amount)
-    ? query.total_amount
-    : undefined;
-  const invoicePayload = typeof query.invoice_payload === "string" && query.invoice_payload.length > 0
-    ? query.invoice_payload
-    : undefined;
-  const shippingOptionId = typeof query.shipping_option_id === "string" ? query.shipping_option_id : undefined;
-
-  if (payerId === undefined || !currency || totalAmount === undefined || !invoicePayload) {
-    return reject("Incomplete checkout details.");
-  }
-
-  const remainingMs = deadlineAtMs - clock();
-  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
-    return reject("Checkout verification timed out. Please retry your payment.");
-  }
-
-  const controller = new AbortController();
-  const lookupPromise = Promise.resolve().then(() => lookupOrder(invoicePayload, controller.signal));
-  // Prevent unhandled rejections if lookupOrder settles after the timeout wins the race.
-  lookupPromise.catch(() => undefined);
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let lookupResult:
-    | { status: "resolved"; order: ExpectedPaymentOrder | undefined }
-    | { status: "timeout" }
-    | { status: "error" };
-  try {
-    lookupResult = await Promise.race([
-      lookupPromise.then(
-        (order) => ({ status: "resolved" as const, order }),
-        () => ({ status: "error" as const }),
-      ),
-      new Promise<{ status: "timeout" }>((resolve) => {
-        timer = setTimeout(() => {
-          controller.abort();
-          resolve({ status: "timeout" });
-        }, Math.max(1, Math.ceil(remainingMs)));
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-
-  if (lookupResult.status === "timeout") {
-    return reject("Checkout verification timed out. Please retry your payment.");
-  }
-  if (lookupResult.status === "error") {
-    return reject("Order verification failed. Please retry your payment.");
-  }
-
-  const order = lookupResult.order;
-  if (!order) {
-    return reject("Order was not found.");
-  }
-  if (order.status !== "pending") {
-    return reject("Order is no longer available for payment.");
-  }
-  if (order.expectedUserId !== undefined && order.expectedUserId !== payerId) {
-    return reject("This invoice belongs to another user.");
-  }
-  if (order.currency !== currency) {
-    return reject("Payment currency does not match the order.");
-  }
-
-  let expectedTotal = order.amount;
-  if (order.shippingOptionAmounts !== undefined) {
-    if (!shippingOptionId || !Object.hasOwn(order.shippingOptionAmounts, shippingOptionId)) {
-      return reject("Selected shipping option is not valid for this order.");
-    }
-    expectedTotal += order.shippingOptionAmounts[shippingOptionId];
-  } else if (shippingOptionId !== undefined) {
-    return reject("Unexpected shipping option for this order.");
-  }
-
-  if (totalAmount !== expectedTotal) {
-    return reject("Payment amount does not match the order.");
-  }
-
-  // Re-check remaining budget immediately before approving so a late lookup never returns ok: true.
-  const finishedAtMs = clock();
-  if (!Number.isFinite(finishedAtMs) || finishedAtMs >= deadlineAtMs) {
-    return reject("Checkout verification timed out. Please retry your payment.");
-  }
-
-  return { preCheckoutQueryId: queryId, ok: true };
+  const result = await evaluatePreCheckoutQueryDetailed(rawQuery, lookupOrder, options);
+  return result?.decision ?? null;
 }

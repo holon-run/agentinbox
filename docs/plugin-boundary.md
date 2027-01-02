@@ -30,6 +30,28 @@ advance a cursor even when it returns no matching events. The host must
 durably accept the page before advancing past it and tolerate replay if
 interrupted. A tool timeout after submission does not prove a write failed.
 
+### Narrow Real-Time Protocol Callbacks (Telegram Payment Pre-Checkout)
+
+Telegram requires `answerPreCheckoutQuery` within 10 seconds of emitting a
+`pre_checkout_query`, which cannot wait on asynchronous Agent turns. As an
+explicit, narrow protocol-callback boundary, `telegram-mcp` may answer live
+`pre_checkout_query` updates directly when **both** of the following hold:
+
+- The operator explicitly configures a fixed, read-only HTTPS order-source
+  endpoint and independent credential for that bot instance.
+- The host keeps an active bot-level payment subscription on
+  `telegram.bot.updates` (`allowedUpdates` explicitly listing
+  `pre_checkout_query`, with no `chatId`/`chatIds`).
+
+This boundary only decides whether Telegram may proceed with collecting a
+payment; it does not initiate payments, issue refunds, add an order database or
+second inbox, start polling without an active subscription, or represent
+payment settlement (`successful_payment` remains the settlement signal, and the
+host still owns subscription lifecycle, durable event ingestion, and
+fulfillment). Unconfigured instances stay in manual tool mode; configured
+instances exclusively own `answerPreCheckoutQuery` and reject manual calls to
+avoid duplicate responders.
+
 ## Consequences
 
 - Test, pack and version each plugin independently. A published Runtime

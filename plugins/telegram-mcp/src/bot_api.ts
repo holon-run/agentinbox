@@ -50,7 +50,8 @@ export class BotApiIdentityError extends BotApiError {
 
 type BotMethod =
   | "getMe" | "getUpdates" | "sendMessage" | "editMessageText" | "deleteMessage"
-  | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "sendPhoto" | "getFile";
+  | "getChat" | "getChatMemberCount" | "setMessageReaction" | "sendDocument" | "sendPhoto" | "getFile"
+  | "answerPreCheckoutQuery";
 
 export class BotApiHttpError extends BotApiError {
   constructor(readonly method: BotMethod, status: number, readonly retryAfterMs?: number) {
@@ -236,6 +237,18 @@ export class TelegramBotApi {
       }
     }
     return result;
+  }
+
+  /**
+   * Sends `answerPreCheckoutQuery` once with an explicit caller-controlled AbortSignal
+   * so automatic pre-checkout responses strictly cancel I/O when the remaining budget expires.
+   */
+  async answerPreCheckoutQuery(body: RecordValue, signal?: AbortSignal): Promise<void> {
+    const requestSignal = signal ?? AbortSignal.timeout(this.#requestTimeoutMs);
+    const raw = await this.#request("answerPreCheckoutQuery", body, requestSignal, signal);
+    if (raw !== true) {
+      throw new BotApiError("Telegram answerPreCheckoutQuery returned an unexpected result.", undefined, true);
+    }
   }
 
   /** Side-effect-free upstream identity verification against Telegram Bot API `getMe`. */
