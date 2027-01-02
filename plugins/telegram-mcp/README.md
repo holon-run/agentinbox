@@ -38,6 +38,8 @@ see [File transfers](#file-transfers).
 | `TELEGRAM_POST_ABORT_CONFLICT_DELAYS_MS` | Optional comma-separated bounded retry delays in milliseconds (default `1000,2000`, max 4 entries) used only on the first `getUpdates` after a local last-stream abort to tolerate upstream drain races before reporting `GET_UPDATES_CONFLICT`. |
 | `TELEGRAM_PAYMENT_PROVIDER_TOKEN` | Optional host-configured third-party payment provider token (from `@BotFather`) used when `send_invoice` / `create_invoice_link` uses a non-`XTR` currency without `providerTokenRef`. Omit for Telegram Stars (`XTR`). Never passed through model arguments, tool responses, or logs. |
 | `TELEGRAM_PAYMENT_PROVIDER_TOKENS` | Optional JSON object mapping safe reference names (`^[A-Za-z0-9_-]{1,64}$`) to third-party payment provider tokens for multi-provider installations (selected via `providerTokenRef`). Fails closed on invalid JSON or unsafe keys/values; never exposed to model arguments or logs. |
+| `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_URL` | Optional fixed `https://` endpoint for automatic read-only `pre_checkout_query` verification (no embedded credentials, no redirects, strict TLS certificate validation). Must be paired with `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_TOKEN`; partial or invalid configuration fails closed. |
+| `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_TOKEN` | Optional independent read-only Bearer token for `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_URL` (must differ from `TELEGRAM_BOT_TOKEN`). Never sent to Telegram, tool responses, or logs. |
 | `TELEGRAM_STDOUT_DRAIN_TIMEOUT_MS` | Optional watchdog timeout in milliseconds (default `30000`, range `1`–`2147483647`) when stdout remains backpressured without `drain`. |
 
 > **Migration note (`TELEGRAM_BOT_API_TOOLS` / `TELEGRAM_BOT_API_TOOLS_WRITE`):** Both legacy environment switches have been removed. All reviewed Bot API tools (including payments, refunds, and subscription edits) are open by default with no environment switches required. If either variable is still present in the connector environment, the plugin emits a one-time secret-free migration warning on stderr and does **not** restrict tool visibility or calls; use host-level tool grants to restrict which tools an agent may call.
@@ -316,14 +318,109 @@ Your existing per-chat streams (`{ "chatId": 42 }`) continue to receive
 `allowed_updates: []` scope; if you set `TELEGRAM_ALLOWED_UPDATES` explicitly,
 include `"message"`, `"pre_checkout_query"`, and—for physical goods—`"shipping_query"`.)
 
-### Fast Pre-Checkout Handler (<10s, No LLM Queue)
+### Optional Automatic Pre-Checkout Responder (<10s, No Agent Queue)
 
 Telegram requires `answerPreCheckoutQuery` within **10 seconds** of sending
-`pre_checkout_query`. Do **not** queue `pre_checkout_query` behind an LLM turn
-and do **not** default to `ok: true`. Run a dedicated fast subscriber on the
-`payment-queries` stream that checks order state, payer ID, currency, total
-amount (plus shipping option), and remaining time budget before calling
-`answer_pre_checkout_query`:
+`pre_checkout_query`. Waiting for an Agent turn or MCP consumer can miss that
+deadline. `telegram-mcp` provides an optional in-process responder that reuses
+the single shared `getUpdates` loop and validates orders against a fixed
+read-only HTTPS order source without waiting for Agent consumption or stdout
+drain.
+
+#### Configuration & Subscription Activation
+
+Configure both environment variables on the bot instance (leaving both unset
+keeps the existing manual `answer_pre_checkout_query` mode; partial or invalid
+configuration fails closed on `events/stream` and `answer_pre_checkout_query`):
+
+```sh
+TELEGRAM_BOT_TOKEN="<bot-token>"
+TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_URL="https://orders.example.com/v1/telegram/pre-checkout"
+TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_TOKEN="<readonly-order-source-bearer-token>"
+```
+
+The responder does **not** self-start polling. It accepts new live
+`pre_checkout_query` updates only while the instance has at least one active
+bot-level payment subscription on `telegram.bot.updates` that explicitly lists
+`"pre_checkout_query"` in `allowedUpdates` and sets neither `chatId` nor
+`chatIds` (see the `payment-queries` subscription above). Cancelling the last
+eligible payment subscription stops accepting new queries immediately while
+letting already-accepted in-flight queries finish within their original budget.
+
+#### Read-Only Order Source Contract & Budgets
+
+For each live `pre_checkout_query`, the plugin sends a read-only `POST` JSON
+request to `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_URL` with
+`Authorization: Bearer <TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_TOKEN>` and strictly
+three fields (`botId` and `environment` come from the verified `getMe` /
+`TelegramBotApi` instance context, never from event data):
+
+```json
+{
+  "botId": "123456",
+  "environment": "api.telegram.org",
+  "invoicePayload": "order:stars-1001"
+}
+```
+
+- **Transport isolation:** Strict HTTPS certificate verification, redirects
+  forbidden, URL credentials forbidden, response size capped (64 KiB), and
+  neither `TELEGRAM_BOT_TOKEN` nor payer PII/shipping addresses are sent to the
+  order source.
+- **200 JSON response:** Must echo `botId`, `environment`, and `invoicePayload`
+  and return `status` (`"pending" | "paid" | "canceled" | "expired"`),
+  `expectedUserId` (positive safe integer), `currency` (3-letter ISO code or
+  `"XTR"`), `amount` (positive safe integer in smallest currency units),
+  `expiresAtMs` (epoch ms), and optional `shippingOptionAmounts` (map of
+  shipping option ID to non-negative safe integer delta).
+- **Fail-closed verification:** Reuses `src/payments.ts` to verify exact
+  `botId`/`environment`/`invoicePayload` echo, `status === "pending"`, payer
+  `from.id === expectedUserId`, currency, safe integer total including any
+  matching shipping option, and `Date.now() < expiresAtMs` immediately before
+  sending. Unknown (`404`), non-`200`, malformed, mismatched, expired, timed-out,
+  or failing lookups are never approved; when time remains in the budget, the
+  plugin rejects with fixed user-facing copy and never forwards upstream error
+  text.
+- **Monotonic 8-second total budget:** Measured on a monotonic clock from batch
+  receipt: at most **3 seconds** for the order lookup, with the remaining budget
+  for `answerPreCheckoutQuery`. In-flight I/O is cancelled on timeout; queuing
+  does not reset the budget, and exhausted queries send no outbound request.
+  Telegram's 10-second limit starts when Telegram emits the query, so network or
+  disconnect backlog cannot guarantee delivery.
+- **Single responder, bounded dedupe & redacted audit logs:** On a configured
+  instance, the automatic responder exclusively owns `answerPreCheckoutQuery`—
+  manual `answer_pre_checkout_query` tool calls return an explicit error without
+  making outbound requests. Queries are reserved synchronously by
+  `(environment, botId, queryId)` before async work in a bounded in-process
+  table covering in-flight execution plus at least **60 seconds** after
+  completion without evicting unexpired entries (full capacity drops new queries
+  and logs overload). Ambiguous write failures (`unknown`) are never retried and
+  never followed by a reverse answer. Structured JSON lines on `stderr` log only
+  a salted correlation digest, decision, reason code, dedupe state, send outcome
+  (`sent`, `failed`, `unknown`, `not_sent`), and durations—never raw IDs,
+  payloads, payer PII, or credentials.
+
+#### First-Poll, Replay, Limitations & Rollback
+
+- **First poll & replay:** Live newly normalized updates trigger the responder
+  once per update before per-stream fan-out without blocking subsequent updates
+  or offset advancement. Ring-buffer cursor replay, reconnect catch-up, and
+  downstream ACKs never trigger automatic answers.
+- **Limitations:** Read-only lookup does not provide cross-query atomic
+  inventory reservation or cross-restart deduplication. **Approving
+  `pre_checkout_query` does NOT mean payment succeeded or funds settled**—always
+  verify `successful_payment` and fulfill idempotently by payment charge ID.
+- **Rollback to manual mode:** Cancel the payment subscription (or drain live
+  traffic), inspect `stderr` audit logs for any in-flight `unknown` send
+  outcomes and reconcile against `successful_payment` / `get_star_transactions`,
+  remove `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_URL` and
+  `TELEGRAM_PRE_CHECKOUT_ORDER_SOURCE_TOKEN`, and restart the plugin instance.
+
+#### Manual Fast Pre-Checkout Helper (Unconfigured Mode)
+
+When no automatic order source is configured, you can still use
+`evaluatePreCheckoutQuery` from an external subscriber on the `payment-queries`
+stream and call the `answer_pre_checkout_query` tool manually:
 
 ```ts
 import { evaluatePreCheckoutQuery } from "@holon-run/agentinbox-plugin-telegram/dist/src/payments";
@@ -462,6 +559,13 @@ Bot API 10.5 payment methods, Stars (`XTR`) and fiat validation, host-configured
 verification, write-timeout no-retry behavior, permission errors, and all 4
 sanitized payment event shapes (`test/fixtures/payment-updates.json`) over the
 shared `telegram.bot.updates` loop without live network calls or real charges.
+`test/pre_checkout_auto_answer.test.ts` verifies the optional automatic
+pre-checkout responder (config fail-closed rules, subscription eligibility and
+cancellation drain, ring-buffer replay isolation, monotonic 8s/3s budgets with
+controllable clocks, real HTTPS strict TLS/no-redirect/byte-cap checks,
+mismatch/integer-safety rejections, single-responder exclusivity, bounded
+non-evicting >=60s dedupe, overload handling, stderr redaction, and built-stdio
+execution under paused Agent consumption and blocked stdout).
 `test/p1_bot_api.test.ts` covers P1 monetization (`send_paid_media`,
 `purchased_paid_media`, subscription invite links), `replyMarkup` on native and
 generated tools, callback/inline/WebApp answers, media/delivery/commands/forum

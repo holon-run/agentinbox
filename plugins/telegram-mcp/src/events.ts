@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   BotApiAbortedError,
@@ -12,6 +13,12 @@ import {
   type VerifiedBotIdentity,
 } from "./bot_api";
 import { StructuredRpcError } from "./errors";
+import {
+  parsePreCheckoutOrderSourceConfig,
+  PreCheckoutAutoResponder,
+  type PreCheckoutAutoAnswerOptions,
+  type PreCheckoutResponderDiagnostics,
+} from "./pre_checkout";
 import type { FrameDispatcher, PulledStreamFrame } from "./writer";
 
 export const EVENT_NAME = "telegram.bot.updates";
@@ -161,6 +168,8 @@ export interface BoundSubscription {
   canonicalFilter: CanonicalSubscriptionFilter;
   scope: string;
   matches: (event: NormalizedTelegramEvent) => boolean;
+  /** True iff subscription has no chatId/chatIds and explicitly lists `pre_checkout_query` in allowedUpdates. */
+  explicitPreCheckoutSubscription: boolean;
   cursor?: DecodedPushCursor;
   maxAgeMs?: number;
   heartbeatMs?: number;
@@ -177,6 +186,7 @@ export interface TelegramEventsOptions {
   backoffMaxMs?: number;
   postAbortConflictDelaysMs?: readonly number[];
   now?: () => number;
+  preCheckout?: PreCheckoutAutoAnswerOptions;
 }
 
 export interface TelegramLiveDiagnostics {
@@ -194,6 +204,9 @@ export interface TelegramLiveDiagnostics {
   conflictCount: number;
   backoffCount: number;
   failedBatchCount: number;
+  preCheckoutAutoAnswerConfigured: boolean;
+  preCheckoutEligibleStreams: number;
+  preCheckout?: PreCheckoutResponderDiagnostics;
 }
 
 interface StreamEntry {
@@ -203,6 +216,7 @@ interface StreamEntry {
   readonly scope: string;
   readonly epoch: string;
   readonly matches: (event: NormalizedTelegramEvent) => boolean;
+  readonly explicitPreCheckoutSubscription: boolean;
   readonly heartbeatMs: number;
   pendingActive: RecordValue | null;
   readonly eventQueue: RecordValue[];
@@ -710,12 +724,15 @@ export function bindSubscription(
     canonicalFilter,
   );
   const cursor = parsed.rawCursor === undefined ? undefined : decodePushCursor(parsed.rawCursor, scope);
+  const explicitPreCheckoutSubscription =
+    parsed.chatIds === undefined && parsed.allowedUpdates.includes("pre_checkout_query");
 
   return {
     name: parsed.name,
     canonicalFilter,
     scope,
     matches,
+    explicitPreCheckoutSubscription,
     cursor,
     maxAgeMs: parsed.maxAgeMs,
     heartbeatMs: parsed.heartbeatMs,
@@ -1001,6 +1018,8 @@ export class TelegramEvents {
   private readonly backoffMaxMs: number;
   private readonly postAbortConflictDelaysMs: readonly number[];
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
+  private readonly preCheckoutResponder: PreCheckoutAutoResponder | null;
 
   private epoch: string | null = null;
   private liveGeneration = 0;
@@ -1054,6 +1073,15 @@ export class TelegramEvents {
     this.backoffMaxMs = Math.max(configuredBackoffMax, this.backoffInitialMs);
     this.postAbortConflictDelaysMs = options.postAbortConflictDelaysMs ?? parsePostAbortConflictDelays(env);
     this.now = options.now ?? Date.now;
+    this.monotonicNow = options.preCheckout?.monotonicNow ?? (() => performance.now());
+    const orderSourceConfig = parsePreCheckoutOrderSourceConfig(env);
+    this.preCheckoutResponder = orderSourceConfig
+      ? new PreCheckoutAutoResponder(orderSourceConfig, {
+          wallNow: this.now,
+          monotonicNow: this.monotonicNow,
+          ...options.preCheckout,
+        })
+      : null;
     this.dispatcher.setStreamPuller((streamKey) => this.pullStreamFrame(streamKey));
   }
 
@@ -1128,6 +1156,7 @@ export class TelegramEvents {
         scope: bound.scope,
         epoch,
         matches: bound.matches,
+        explicitPreCheckoutSubscription: bound.explicitPreCheckoutSubscription,
         heartbeatMs: grantedHeartbeatMs,
         pendingActive: buildActiveNotification(requestId, activeCursor, grantedHeartbeatMs, false),
         eventQueue: [],
@@ -1224,6 +1253,7 @@ export class TelegramEvents {
       scope: bound.scope,
       epoch: this.epoch,
       matches: bound.matches,
+      explicitPreCheckoutSubscription: bound.explicitPreCheckoutSubscription,
       heartbeatMs: grantedHeartbeatMs,
       pendingActive: buildActiveNotification(requestId, activeCursor, grantedHeartbeatMs, truncated),
       eventQueue: replayEntries.map((item) =>
@@ -1259,13 +1289,19 @@ export class TelegramEvents {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.preCheckoutResponder?.close();
     for (const entry of [...this.streams.values()]) {
       this.cleanupStreamEntry(entry);
     }
     this.stopEpoch({ resetOffset: true });
   }
 
+  waitForPreCheckoutIdle(): Promise<void> {
+    return this.preCheckoutResponder?.waitForInFlight() ?? Promise.resolve();
+  }
+
   diagnostics(): TelegramLiveDiagnostics {
+    const preCheckout = this.preCheckoutResponder?.diagnostics();
     return {
       liveStatus: this.liveStatus,
       activeStreams: this.streams.size,
@@ -1281,7 +1317,21 @@ export class TelegramEvents {
       conflictCount: this.conflictCount,
       backoffCount: this.backoffCount,
       failedBatchCount: this.failedBatchCount,
+      preCheckoutAutoAnswerConfigured: this.preCheckoutResponder !== null,
+      preCheckoutEligibleStreams: this.countEligiblePreCheckoutStreams(),
+      ...(preCheckout === undefined ? {} : { preCheckout }),
     };
+  }
+
+  private countEligiblePreCheckoutStreams(): number {
+    if (this.epoch === null) return 0;
+    let count = 0;
+    for (const entry of this.streams.values()) {
+      if (!entry.closed && entry.epoch === this.epoch && entry.explicitPreCheckoutSubscription) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private pullStreamFrame(streamKey: string): PulledStreamFrame | null {
@@ -1418,6 +1468,7 @@ export class TelegramEvents {
    * failing item without skipping past it.
    */
   private processBatch(generation: number, identity: VerifiedBotIdentity, batch: unknown[]): boolean {
+    const batchReceivedMonoMs = this.monotonicNow();
     let lastBatchUpdateId: number | undefined;
     for (const rawItem of batch) {
       if (this.closed || generation !== this.liveGeneration || this.epoch === null || this.streams.size === 0) {
@@ -1459,6 +1510,22 @@ export class TelegramEvents {
       this.buffer.push({ sequence: seq, event });
       if (this.buffer.length > this.capacity) {
         this.buffer.shift();
+      }
+
+      // Register live pre_checkout_query auto-answer once after validation/normalization and
+      // before per-stream fan-out; never await or block subsequent updates or offset advancement.
+      if (
+        this.preCheckoutResponder !== null &&
+        event.updateType === "pre_checkout_query" &&
+        this.countEligiblePreCheckoutStreams() > 0
+      ) {
+        this.preCheckoutResponder.register({
+          api: this.api,
+          identity,
+          updateId: id,
+          rawQuery: item.pre_checkout_query,
+          batchReceivedMonoMs,
+        });
       }
 
       const currentEpoch = this.epoch;
